@@ -164,7 +164,7 @@ impl<I: Io> Seq<'_, I> {
 impl Scope {
     /// Pulse FORCE on the shared mux word, preserving every other bit. The owner calls this on an armed capture.
     /// This does not arm, reset or acknowledge a trigger. The capture still uses its ordinary gate (G-ACQ-29).
-    pub fn force(&mut self, io: &mut impl Io) {
+    pub(super) fn force(&mut self, io: &mut impl Io) {
         self.with(io, |q| {
             q.s.s205c |= trig::FORCE;
             q.w(trig::MODE, q.s.s205c);
@@ -175,7 +175,7 @@ impl Scope {
 
     /// Change the edge filter with nothing armed, using the validated setting of the active source and its effective
     /// waveform gain. Coupling changes program bypass and IIR; either change recomputes both comparator words.
-    pub fn set_edge_filter(&mut self, io: &mut impl Io, filter: EdgeFilter, settings: &Settings, gain: f64) {
+    pub(super) fn set_edge_filter(&mut self, io: &mut impl Io, filter: EdgeFilter, settings: &Settings, gain: f64) {
         if self.edge_filter == filter {
             return;
         }

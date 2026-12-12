@@ -73,6 +73,8 @@ mod mode;
 mod pair;
 mod retained;
 pub use retained::check_retained_page;
+mod session;
+pub use session::{Armed, Configured, Session};
 mod shape;
 #[cfg(test)]
 use shape::test_shape;
@@ -80,8 +82,8 @@ pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 mod timing;
 mod words;
-use pair::{pair_filter_mask, pair_filters};
-pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
+use pair::{pair_filter_mask, pair_filters, start_pair};
+pub use pair::{Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
 use words::{AcquisitionDelay, ProcessingPulse, ReadoutDelay, ScuControl};
 
@@ -955,11 +957,8 @@ pub struct Report {
     pub census: Option<[super::bringup::CensusReads; start::UNITS]>,
 }
 
-/// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
-/// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
-/// from it with another capture, a stop, another sweep, offset, trigger level, vertical or horizontal setting
-/// (`Scope::capture`, `gate`, `read`, `stop`, `sweep`, `set_offset`, `set_level`, `change`, `horizontal`), in this
-/// process or, handed over (`handover`), in another.
+/// Copyable register snapshot: the ADC start's FPGA words (`Fpga`) and the acquisition, trigger and SCU shadows.
+/// It carries whole words and the settings used to compose them, not ownership of the board (`Session`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub shape: AcquisitionShape,
@@ -1462,7 +1461,7 @@ pub fn run(
 /// with `census`), at `h`'s view. The report, and the shadows with the view to go on from (`Scope`), or Err with the
 /// reason after a failure (a horizontal setting that `view` refuses before any write). `fpga` follows the start's
 /// words as `run` updates them.
-pub fn start(
+fn start(
     io: &mut impl Io,
     cal: &Cal,
     settings: &Settings,
@@ -1490,7 +1489,7 @@ impl Scope {
     }
 
     /// Change the edge slope with no capture armed, retaining the current trigger coupling and levels.
-    pub fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
+    fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
         self.with(io, |s| s.edge(slope));
     }
 
@@ -1504,25 +1503,25 @@ impl Scope {
 
     /// A capture of `frames` from frame index `base` (the status clear, the full stop, then the record sequence and
     /// run), as each capture of `run`.
-    pub fn capture(&mut self, io: &mut impl Io, range: CaptureRange) {
+    fn capture(&mut self, io: &mut impl Io, range: CaptureRange) {
         self.with(io, |s| s.capture(range))
     }
 
     /// One look at the readable-frame gate for the capture armed at `base` with `frames`: the frames readable (Some,
     /// at most `frames`), None while the gate is clear, Err for a gate with indices outside the armed range (`poll`'s
     /// check, without its wait or limit).
-    pub fn gate<I: Io>(&mut self, io: &mut I, range: CaptureRange) -> Result<Option<u32>, String> {
+    fn gate<I: Io>(&mut self, io: &mut I, range: CaptureRange) -> Result<Option<u32>, String> {
         self.with(io, |s| Seq::<I>::readable(range, s.gate_read()))
     }
 
     /// The poll of `run`: the gate looked at every `POLL_WAIT_US` until frames are readable, Err after
     /// `TRIGGER_LIMIT_US`.
-    pub fn poll(&mut self, io: &mut impl Io, range: CaptureRange) -> Result<(u32, u64), String> {
+    fn poll(&mut self, io: &mut impl Io, range: CaptureRange) -> Result<(u32, u64), String> {
         self.with(io, |s| s.poll(range))
     }
 
     /// The full stop, the playback of frames `base` to `base + n - 1` and one read of them, as `run` reads.
-    pub fn read(&mut self, io: &mut impl Io, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
+    fn read(&mut self, io: &mut impl Io, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
         self.with(io, |s| s.read(range, points))
     }
 
@@ -1561,7 +1560,7 @@ impl Scope {
 
     /// The sweep: AUTO's enable (0x226c bit 0) and its interval and timeout at the view `v`'s time base, as the
     /// configuration writes them before an arm.
-    pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep, v: &View) {
+    fn sweep(&mut self, io: &mut impl Io, sweep: Sweep, v: &View) {
         self.with(io, |s| s.auto(sweep, v.h.timebase_fs))
     }
 
@@ -1574,7 +1573,8 @@ impl Scope {
     /// the shadow of 0x1000 holds bit 8 or a bit the start does not own (`check_before`). Call it with no capture
     /// armed. The view of `h`, to capture and read with from then on (its frame cap and frames per capture change with
     /// the depth: the next capture starts at bank 0), or Err with the reason.
-    pub fn horizontal(
+    #[cfg(test)]
+    fn horizontal(
         &mut self,
         io: &mut impl Io,
         h: &Horizontal,
@@ -1585,7 +1585,8 @@ impl Scope {
         self.horizontal_for(io, h, (*w, band), None, sweep)
     }
 
-    pub fn horizontal_for(
+    #[cfg(test)]
+    fn horizontal_for(
         &mut self,
         io: &mut impl Io,
         h: &Horizontal,
@@ -1597,7 +1598,7 @@ impl Scope {
     }
 
     /// Apply a prepared horizontal setting with the requested processing.
-    pub fn horizontal_for_mode(
+    fn horizontal_for_mode(
         &mut self,
         io: &mut impl Io,
         (h, processing): (&Horizontal, Processing),
@@ -1625,7 +1626,8 @@ impl Scope {
     /// is not the DAC record's or bit 8 is set. Call it with no capture armed: 0x1000 is the acquisition's word too. The
     /// DAC code, or Err with the reason: after a failed DAC write the bracket is closed again (0x1000 as before the
     /// change) and no level is written, and the caller stops the board.
-    pub fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
+    #[cfg(test)]
+    fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
         if dac.key != s.vertical.scale_nv {
             return Err("the offset DAC's record is not of the setting's scale".into());
         }
@@ -1641,13 +1643,8 @@ impl Scope {
 
     /// The trigger level `s.level_nv` at the offset `s.offset_nv`: CH4's level pairs (`levels`, with the effective gain
     /// `gain`). Nothing is written when `s` is outside its limits (`check_settings` with `limit_nv`). The words written.
-    pub fn set_level(
-        &mut self,
-        io: &mut impl Io,
-        gain: f64,
-        limit_nv: i64,
-        s: &Settings,
-    ) -> Result<(u32, u32), String> {
+    #[cfg(test)]
+    fn set_level(&mut self, io: &mut impl Io, gain: f64, limit_nv: i64, s: &Settings) -> Result<(u32, u32), String> {
         self.edge_filter.coupling.check(s, limit_nv)?;
         let (a, b) = self.edge_filter.levels(s, gain).words();
         self.with(io, |q| q.levels(a, b));
@@ -1668,7 +1665,8 @@ impl Scope {
     /// and bandwidth, the range application refuses or a front-end write would be refused by `check_before` (bit 8 of
     /// 0x1000 set among them). Call it with no capture armed. Err with the reason: after a failed front-end write or
     /// gear line the bracket is closed again, nothing more is written, and the caller stops the board.
-    pub fn change(
+    #[cfg(test)]
+    fn change(
         &mut self,
         io: &mut impl Io,
         afe: &mut [u16; 0x40],
@@ -1679,7 +1677,8 @@ impl Scope {
     }
 
     /// As `change`, for one of the configured inputs. Pair writes preserve the other input's vertical words.
-    pub fn change_channel(
+    #[cfg(test)]
+    fn change_channel(
         &mut self,
         io: &mut impl Io,
         channel: SingleChannel,
@@ -1692,7 +1691,7 @@ impl Scope {
     }
 
     /// Apply a vertical change to the physical input that owns the AFE shadow.
-    pub fn change_input(
+    fn change_input(
         &mut self,
         io: &mut impl Io,
         afe: &mut AfeShadow,
@@ -1704,7 +1703,7 @@ impl Scope {
 
     /// Apply a vertical change in the destination trigger's coordinates. The caller follows with the trigger update
     /// if its source or filter changed; it alone refreshes the comparator words in that case.
-    pub fn change_channel_filtered(
+    fn change_channel_filtered(
         &mut self,
         io: &mut impl Io,
         channel: SingleChannel,
@@ -3695,6 +3694,196 @@ mod tests {
         assert!(scope.change(&mut b, &mut afe, (&first, &test_cal()), (&to, &to_cal)).is_err());
         assert_eq!(b.log.last(), Some(&('w', 0x1000, s1000)));
         assert!(!b.log[n..].iter().any(|x| x.1 == trig::LEVEL_A[3] || x.1 == 0x14c8 || (x.0 == 'a' && x.1 == 0x28)));
+    }
+
+    fn with_lock<T>(name: &str, run: impl FnOnce(crate::mho::lock::Lock, &std::path::Path) -> T) -> T {
+        let dir = std::env::temp_dir().join(format!("oos-mho-session-{name}-{}", std::process::id()));
+        let path = dir.join("board.lock");
+        let lock = crate::mho::lock::take(&path, name).unwrap();
+        let result = run(lock, &path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        result
+    }
+
+    fn stop_for_handover(scope: &mut Scope, board: &mut Board, view: &View) {
+        scope.capture(board, CaptureRange::new(view.cap, 0, NonZeroU32::MIN).unwrap());
+        scope.stop(board);
+    }
+
+    #[test]
+    fn cleanup_is_owed_before_configure_and_until_publication_succeeds() {
+        use crate::mho::{bringup, lock};
+        with_lock("cleanup", |board_lock, path| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let original = "the first rail request failed";
+            let mut rails = Vec::new();
+            let off = session.shutdown(None::<&mut Board>, || {
+                assert!(lock::take(path, "another writer").is_err());
+                bringup::power_down(
+                    &mut |rail, on| {
+                        assert!(!on);
+                        rails.push(rail.to_string());
+                        Err(format!("{rail} failure"))
+                    },
+                    &mut |_| {},
+                )
+            });
+            let detail = off.unwrap_err();
+            let outcome = format!("{original}; {detail}");
+            assert_eq!(rails, bringup::CYCLE_OFF);
+            for why in [original, bringup::CYCLE_OFF[0], bringup::CYCLE_OFF[1]] {
+                assert!(outcome.contains(why), "{outcome}");
+            }
+            assert!(session.shutdown(None::<&mut Board>, || panic!("no second shutdown")).is_err());
+            assert!(session.configured().is_err());
+        });
+
+        for publish in [false, true] {
+            with_lock("publish", |board_lock, path| {
+                let mut session = Session::new(board_lock);
+                session.require_power_cleanup().unwrap();
+                assert!(session.accept_handover(Scope::default(), &FIRST_HORIZONTAL).is_err());
+                let mut board = Board::default();
+                let mut scope = configured(&mut board, &settings());
+                stop_for_handover(&mut scope, &mut board, &view(&FIRST_HORIZONTAL).unwrap());
+                session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+                let result = session.publish(|_| {
+                    assert!(lock::take(path, "another writer").is_err());
+                    if publish {
+                        Ok(())
+                    } else {
+                        Err("publish failure".into())
+                    }
+                });
+                let mut board = Board::default();
+                let mut rails = Vec::new();
+                let off = session.shutdown(Some(&mut board), || {
+                    bringup::power_down(
+                        &mut |rail, _| {
+                            rails.push(rail.to_string());
+                            (rail != bringup::CYCLE_OFF[0]).then_some(()).ok_or("first off failure".into())
+                        },
+                        &mut |_| {},
+                    )
+                });
+                assert!(off.is_err());
+                if publish {
+                    assert!(result.is_ok() && rails.is_empty() && board.log.is_empty());
+                } else {
+                    assert_eq!(result.unwrap_err(), "publish failure");
+                    assert_eq!(rails, bringup::CYCLE_OFF);
+                    assert!(off.unwrap_err().contains("first off failure"));
+                    assert_eq!(writes_to(&board, acq::scu::CTRL).last(), Some(&0));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_afe_or_gear_error_retires_the_session_before_cleanup() {
+        use crate::mho::bringup;
+        let from = settings();
+        let to = Settings { vertical: Vertical { scale_nv: 100_000_000, ..FIRST }, ..from };
+        let cal = test_cal();
+        let to_cal = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [0; 7], [0; 5]);
+        for gear in [false, true] {
+            with_lock("failed-input", |board_lock, _| {
+                let mut board = Board::default();
+                let (mut scope, afe) = configured_afe(&mut board, &from);
+                stop_for_handover(&mut scope, &mut board, &view(&FIRST_HORIZONTAL).unwrap());
+                let mut afe = AfeShadow::new(AnalogChannel::Ch4, afe);
+                let mut session = Session::new(board_lock);
+                session.require_power_cleanup().unwrap();
+                session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+                board.afe_fail = (!gear).then_some(0x23);
+                board.gear_fail = gear;
+                let e = session
+                    .configured()
+                    .unwrap()
+                    .change_input(&mut board, &mut afe, (&from, &cal), (&to, &to_cal, EdgeFilter::default()))
+                    .unwrap_err();
+                assert!(e.contains(if gear { "gear:" } else { "register 0x23" }));
+                assert!(e.contains("the bracket closed again"));
+                assert!(session.configured().is_err());
+                assert!(session.publish(|_| panic!("no hand-over after a failed AFE or gear write")).is_err());
+                let mut rails = Vec::new();
+                let off = session.shutdown(Some(&mut board), || {
+                    bringup::power_down(
+                        &mut |rail, _| {
+                            rails.push(rail.to_string());
+                            Ok(())
+                        },
+                        &mut |_| {},
+                    )
+                });
+                assert!(off.is_ok());
+                assert_eq!(rails, bringup::CYCLE_OFF);
+                assert_eq!(writes_to(&board, acq::scu::CTRL).last(), Some(&0));
+            });
+        }
+    }
+
+    #[test]
+    fn owned_startup_io_is_stopped_and_released_before_rail_cleanup() {
+        struct OwnedIo<'a>(Board, &'a std::cell::Cell<bool>);
+        impl Bus for OwnedIo<'_> {
+            fn wr(&mut self, offset: u32, word: u32) {
+                self.0.wr(offset, word);
+            }
+            fn rd(&mut self, offset: u32) -> u32 {
+                self.0.rd(offset)
+            }
+        }
+        impl start::Io for OwnedIo<'_> {
+            fn sleep_us(&mut self, us: u64) {
+                self.0.sleep_us(us);
+            }
+            fn now_us(&mut self) -> u64 {
+                self.0.now_us()
+            }
+        }
+        impl Io for OwnedIo<'_> {
+            fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
+                self.0.afe_write(chip, reg, value)
+            }
+            fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
+                self.0.gear(chip, code)
+            }
+            fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+                self.0.c2h(bytes)
+            }
+        }
+        impl Drop for OwnedIo<'_> {
+            fn drop(&mut self) {
+                assert_eq!(writes_to(&self.0, acq::scu::CTRL).last(), Some(&0));
+                self.1.set(true);
+            }
+        }
+        with_lock("release-io", |board_lock, path| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let mut board = Board::default();
+            let mut scope = configured(&mut board, &settings());
+            let view = view(&FIRST_HORIZONTAL).unwrap();
+            stop_for_handover(&mut scope, &mut board, &view);
+            session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+            let mut board = Board::default();
+            let wrong_bank = CaptureRange::new(view.cap + 1, 0, NonZeroU32::MIN).unwrap();
+            assert!(session.arm(&mut board, wrong_bank).is_err());
+            assert!(board.log.is_empty());
+            let right = CaptureRange::new(view.cap, 0, NonZeroU32::MIN).unwrap();
+            session.arm(&mut board, right).unwrap();
+            assert!(session.configured().is_err());
+            let dropped = std::cell::Cell::new(false);
+            let cleanup = session.shutdown_releasing(Some(OwnedIo(board, &dropped)), || {
+                assert!(dropped.get());
+                assert!(crate::mho::lock::take(path, "another writer").is_err());
+                Ok("shutdown requested".into())
+            });
+            assert!(cleanup.is_ok());
+        });
     }
 
     // Break it catches: a smaller scale with an offset beyond its limit written (the range or the DAC), the clamped

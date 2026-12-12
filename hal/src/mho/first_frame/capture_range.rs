@@ -16,6 +16,7 @@ use std::num::NonZeroU32;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureRange {
+    bank_size: NonZeroU32,
     base: u32,
     end: u32,
 }
@@ -23,10 +24,16 @@ pub struct CaptureRange {
 impl CaptureRange {
     pub fn new(bank_size: u32, base: u32, count: NonZeroU32) -> Result<Self, &'static str> {
         let end = base.checked_add(count.get() - 1).ok_or("invalid playback range")?;
-        if bank_size == 0 || base / bank_size >= 2 || base / bank_size != end / bank_size {
+        let bank_size = NonZeroU32::new(bank_size).ok_or("invalid playback range")?;
+        let bank = base / bank_size;
+        if bank >= 2 || bank != end / bank_size {
             return Err("invalid playback range");
         }
-        Ok(Self { base, end })
+        Ok(Self { bank_size, base, end })
+    }
+
+    pub(super) fn bank_size(self) -> u32 {
+        self.bank_size.get()
     }
 
     pub fn base(self) -> u32 {
@@ -50,7 +57,7 @@ impl CaptureRange {
         if count == 0 || count > self.count() {
             return Err("invalid playback range");
         }
-        Ok(Self { base: self.base, end: self.base + (count - 1) })
+        Ok(Self { end: self.base + (count - 1), ..self })
     }
 }
 

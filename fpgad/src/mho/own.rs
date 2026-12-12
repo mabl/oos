@@ -204,7 +204,7 @@ fn run_start(args: &[String]) -> i32 {
         return 0;
     }
     // the board's lock before the first line is requested (the straps), held for the run
-    let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
+    let Some(lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
     let inputs = match inputs(args, settings, h, shape) {
         Ok(i) => i,
         Err(e) => {
@@ -224,9 +224,9 @@ fn run_start(args: &[String]) -> i32 {
     if !super::forget_handover("RESULT: refused") {
         return 2;
     }
-    let mut powered = false;
-    let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
-    match start(&inputs, &mut powered, &mut configured) {
+    let mut session = ff::Session::new(lock);
+    let mut configured = None;
+    match start(&inputs, &mut session, &mut configured) {
         Ok(()) => {
             println!(
                 "{}",
@@ -241,15 +241,15 @@ fn run_start(args: &[String]) -> i32 {
             0
         }
         Err((step, e)) => {
-            let off = if powered {
-                if let Some((mut scope, mut io)) = configured.take() {
-                    scope.stop(&mut io);
-                    println!("mho-start: the acquisition stopped");
-                }
-                supplies_off().unwrap_or_else(|e| e)
-            } else {
-                "nothing was switched on".into()
-            };
+            let had_target = configured.is_some();
+            let off = session
+                .shutdown_releasing(configured.take(), || {
+                    if had_target {
+                        println!("mho-start: the acquisition stopped");
+                    }
+                    supplies_off()
+                })
+                .unwrap_or_else(|e| e);
             println!("RESULT: the own start stopped at {}: {}; {}", step, e, off);
             1
         }
@@ -381,20 +381,19 @@ fn inputs(
     })
 }
 
-/// The steps in order, each announced; the first that fails ends them with its name and reason. `powered` is set once
-/// the supplies are switched on, `configured` holds the first target's shadows and the board's access once it is
-/// configured (so that a failure can stop the acquisition first).
+/// The steps in order, each announced. Shutdown is owed before the first supply request, and the I/O
+/// mapping is available for a stop once there is a configured target to stop.
 fn start(
     i: &Inputs,
-    powered: &mut bool,
-    configured: &mut Option<(ff::Scope, bu::FirstIo)>,
+    session: &mut ff::Session,
+    configured: &mut Option<bu::FirstIo>,
 ) -> Result<(), (&'static str, String)> {
     let step = |name: &'static str| {
         println!("---- {}", name);
         move |e: String| (name, e)
     };
     let e = step("power");
-    *powered = true;
+    session.require_power_cleanup().map_err(|why| e(why.into()))?;
     bu::power(&[b::line::ADC_POWER, b::line::AFE_POWER]).map_err(e)?;
     let e = step("clock");
     bu::clock(&i.words, &i.source).map_err(e)?;
@@ -432,18 +431,17 @@ fn start(
         afe: afe_init::GpioBus::open().map_err(&e)?,
         gear: std::array::from_fn(|_| None),
     };
-    let (scope, view, afe) = first_target(i, &mut io, &chips, &mut shadows, &mut fpga).map_err(&e)?;
-    let configured = configured.insert((scope, io));
+    let (view, afe) = first_target(session, i, &mut io, &chips, &mut shadows, &mut fpga).map_err(&e)?;
+    let io = configured.insert(io);
     let e = step("self-test");
-    let (scope, io) = (&mut configured.0, &mut configured.1);
-    let (frames, us) = self_test(scope, io, &view).map_err(&e)?;
+    let (frames, us) = self_test(session, io, &view).map_err(&e)?;
     let status = io.rd(ff::spu::SCU_MASK);
-    scope.stop(io);
+    session.request_stop(io).map_err(|why| e(why.into()))?;
     println!(
         "mho-start: self-test frame: {} of 1 readable {} ms after the arm, {} bytes, decoded; the acquisition stopped",
         frames.len(),
         us / 1000,
-        ff::frame_bytes(view.points, scope.lanes())
+        ff::frame_bytes(view.points, session.snapshot().lanes())
     );
     println!(
         "mho-start: 0x4020 with the sweep AUTO reads bit 7 {} and bit 11 {} (read back following the sweep under stock; \
@@ -455,61 +453,62 @@ fn start(
     let front = i.cal.selection().channel;
     let selected = if ch == front { &i.cal } else { i.pair.as_ref().expect("active trigger") };
     let other = i.pair.as_ref().map(|cal| if ch == front { cal } else { &i.cal });
-    let state = handover::State {
-        boot: i.boot.clone(),
-        serial: i.serial,
-        hw_code: i.code,
-        model: i.model.clone(),
-        selector: i.cal.selection().selector,
-        cal: i.files.clone(),
-        settings: i.settings,
-        horizontal: i.horizontal,
-        gain: ff::wpu(selected.record.gain).effective,
-        dac: ff::OffsetDac::of(selected),
-        extra_cal: std::array::from_fn(|c| {
+    session
+        .publish(|scope| {
+            handover::write(
+                Path::new(handover::STATE),
+                &handover::State {
+                    boot: i.boot.clone(),
+                    serial: i.serial,
+                    hw_code: i.code,
+                    model: i.model.clone(),
+                    selector: i.cal.selection().selector,
+                    cal: i.files.clone(),
+                    settings: i.settings,
+                    horizontal: i.horizontal,
+                    gain: ff::wpu(selected.record.gain).effective,
+                    dac: ff::OffsetDac::of(selected),
+                    extra_cal: std::array::from_fn(|c| {
             other.filter(|cal| cal.selection().channel == c)
                 .map(|cal| (ff::wpu(cal.record.gain).effective, ff::OffsetDac::of(cal)))
         }),
-        scope: *scope,
-        adc: shadows,
-        afe,
-        gear: std::array::from_fn(|c| {
-            if c == front {
-                Some(ff::GEAR_HIZ[i.cal.input() + 1])
-            } else if c == ff::CHANNEL {
-                i.pair.as_ref().map(|cal| ff::GEAR_HIZ[cal.input() + 1])
-            } else {
-                None
-            }
-        }),
-        taken: None,
-    };
-    handover::write(Path::new(handover::STATE), &state).map_err(e)?;
+                    scope,
+                    adc: shadows,
+                    afe,
+                    gear: std::array::from_fn(|c| {
+                        if c == front {
+                            Some(ff::GEAR_HIZ[i.cal.input() + 1])
+                        } else if c == ff::CHANNEL {
+                            i.pair.as_ref().map(|cal| ff::GEAR_HIZ[cal.input() + 1])
+                        } else {
+                            None
+                        }
+                    }),
+                    taken: None,
+                },
+            )
+        })
+        .map_err(e)?;
     println!("mho-start: the board's state handed over in {} (RAM, root's alone)", handover::STATE);
     Ok(())
 }
 
 fn first_target(
+    session: &mut ff::Session,
     i: &Inputs,
     io: &mut bu::FirstIo,
     chips: &[afe_init::Chip],
     shadows: &mut adc_start::Shadows,
     fpga: &mut adc_start::Fpga,
-) -> Result<(ff::Scope, ff::View, [[u16; 26]; 4]), String> {
+) -> Result<(ff::View, [[u16; 26]; 4]), String> {
     let front = i.shape.physical_input(0).expect("first input");
     let ch = front.index();
     let shadow =
         |c: usize| chips.get(c).map(|c| ff::afe_shadows(&c.words)).ok_or_else(|| format!("CH{} was not set up", c + 1));
-    let afe = shadow(ch)?;
+    let afe = ff::AfeShadow::from_registers(front, &shadow(ch)?);
     if let Some(cal) = &i.pair {
-        let mut words = [[0; 0x40]; 2];
-        for (c, a) in [afe, shadow(ff::CHANNEL)?].into_iter().enumerate() {
-            for (reg, word) in a {
-                words[c][reg as usize] = word;
-            }
-        }
-        let mut shadow = std::array::from_fn(|i| ff::AfeShadow::new(ff::PAIR_CHANNELS[i], words[i]));
-        let (scope, view) = ff::start_pair(
+        let mut shadow = [afe, ff::AfeShadow::from_registers(ff::AnalogChannel::Ch4, &shadow(ff::CHANNEL)?)];
+        let view = session.start_pair(
             io,
             (i.shape.trigger(), [(&i.cal, &i.settings), (cal, &i.settings)]),
             &i.horizontal,
@@ -521,15 +520,13 @@ fn first_target(
         for (c, channel) in ff::PAIR_CHANNELS.into_iter().enumerate() {
             all[channel.index()] = handover::AFE_REGS.map(|r| shadow[c].words()[r as usize]);
         }
-        return Ok((scope, view, all));
+        return Ok((view, all));
     }
-    let (report, res) =
-        ff::start(io, &i.cal, &i.settings, &i.horizontal, shadows, fpga, &afe, &ff::Overrides::default(), false);
+    let (report, res) = session.start_single(io, (&i.cal, &i.settings, &i.horizontal), (shadows, fpga), &afe);
     for l in ff::report_lines(&report, false) {
         println!("mho-start: {}", l);
     }
-    let (scope, view) = res?;
-    Ok((scope, view, afe_words(chips, &report.afe_input, ch)))
+    Ok((res?, afe_words(chips, &report.afe_input, ch)))
 }
 
 /// The front ends' words of `handover::AFE_REGS`, CH1 first: each chip's after its set-up (`afe_init::shadows_after`
@@ -547,12 +544,13 @@ fn afe_words(chips: &[afe_init::Chip], selected: &[(u8, u16)], channel: usize) -
 
 /// One Single from frame 0 on the configured first target: the capture, the poll (AUTO triggers within its timeout,
 /// so a frame must come within the poll's limit whatever the input), the read of exactly one frame of the view's points.
-fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Result<(Vec<ff::Frame>, u64), String> {
+fn self_test(session: &mut ff::Session, io: &mut bu::FirstIo, v: &ff::View) -> Result<(Vec<ff::Frame>, u64), String> {
     let range = ff::CaptureRange::new(v.cap, 0, std::num::NonZeroU32::MIN)?;
-    scope.capture(io, range);
-    let (n, us) = scope.poll(io, range)?;
-    let frames = scope.read(io, range.prefix(n)?, v.points)?;
-    if frames.len() != 1 || frames[0].codes.len() != v.points as usize * scope.lanes() as usize {
+    session.arm(io, range)?;
+    let mut armed = session.armed()?;
+    let (n, us) = armed.poll(io)?;
+    let frames = armed.read(io, n)?;
+    if frames.len() != 1 || frames[0].codes.len() != v.points as usize * session.snapshot().lanes() as usize {
         return Err(format!("the Single gave {} frame(s), not one of {} points", frames.len(), v.points));
     }
     Ok((frames, us))

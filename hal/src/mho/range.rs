@@ -162,6 +162,16 @@ impl AfeShadow {
         Self { channel, words }
     }
 
+    pub fn from_registers(channel: AnalogChannel, registers: &[(u8, u16)]) -> Self {
+        let mut words = [0; 0x40];
+        for &(reg, value) in registers {
+            if let Some(word) = words.get_mut(reg as usize) {
+                *word = value;
+            }
+        }
+        Self::new(channel, words)
+    }
+
     pub fn words(&self) -> &[u16; 0x40] {
         &self.words
     }

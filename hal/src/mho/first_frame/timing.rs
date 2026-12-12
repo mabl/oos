@@ -50,7 +50,13 @@ impl<I: Io> Seq<'_, I> {
 
 impl Scope {
     /// Set holdoff with nothing armed, then refresh both AUTO timers at the current time base.
-    pub fn set_holdoff(&mut self, io: &mut impl Io, time_fs: i64, sweep: Sweep, v: &View) -> Result<(), &'static str> {
+    pub(super) fn set_holdoff(
+        &mut self,
+        io: &mut impl Io,
+        time_fs: i64,
+        sweep: Sweep,
+        v: &View,
+    ) -> Result<(), &'static str> {
         check_holdoff(time_fs)?;
         let Femtoseconds(time_fs) = TimerTicks::from_fs(Femtoseconds(time_fs)).to_fs();
         if time_fs != self.holdoff.unwrap_or(HOLDOFF_FS) {

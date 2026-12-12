@@ -514,6 +514,13 @@ that input's mux; the pair decoder instead checks the mode-6 banks. These decode
 access. Each front-end range update checks that its physical input and calibration agree. A gear request sets
 the low lines before the high line, including on the first GPIO claim.
 
+The own session holds the board lock. The copied register snapshot cannot submit settings or acquisition commands.
+The session distinguishes a requested stop, an armed range and a playback request; only an unarmed, configured
+session may change settings. Neither a requested stop nor successful cleanup proves that the board has drained.
+The startup session owes cleanup from the first supply attempt until it publishes the hand-over. A failed
+front-end or gear write retires the session. Failure cleanup requests a stop when the configured mapping is
+available, attempts both ADC and front-end supply requests and reports failures along with the original error.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's

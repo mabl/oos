@@ -52,7 +52,7 @@ impl<I: Io> Seq<'_, I> {
 impl Scope {
     /// End the acquisition session, clearing an active Average after the full stop.
     /// Capture rearm and indexed playback use the internal stop without the Average clear.
-    pub fn stop(&mut self, io: &mut impl Io) {
+    pub(super) fn stop(&mut self, io: &mut impl Io) {
         self.with(io, |s| {
             s.stop();
             if s.s.s1004 & spu::AVERAGE != 0 {
@@ -62,7 +62,7 @@ impl Scope {
     }
 
     /// Reset the FPGA accumulator at a state boundary, never on a RUN-only rearm.
-    pub fn clear_average(&mut self, io: &mut impl Io) {
+    pub(super) fn clear_average(&mut self, io: &mut impl Io) {
         self.with(io, |s| s.clear_average());
     }
 }

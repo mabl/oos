@@ -150,7 +150,7 @@ impl<I: Io> Seq<'_, I> {
 
 /// Configure the admitted pair with the selected comparator. The two AFE shadows and calibration
 /// records are in physical channel order. Publish no scope or AFE state on a failure.
-pub fn start_pair(
+pub(super) fn start_pair(
     io: &mut impl Io,
     (source, channels): (AnalogChannel, [(&Cal, &Settings); 2]),
     h: &Horizontal,
@@ -216,7 +216,8 @@ impl Scope {
     /// acquisition on a trigger demand change even if the capture mask stays
     /// the same. Apply the channel, coarse and fine delay writers in that pass
     /// at the requested horizontal setting, not a fine-only update at the old rate.
-    pub fn pair_trigger(
+    #[cfg(test)]
+    pub(super) fn pair_trigger(
         &mut self,
         io: &mut impl Io,
         (channel, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
@@ -228,7 +229,7 @@ impl Scope {
     }
 
     /// Change the pair's trigger source while retaining the requested acquisition processing.
-    pub fn pair_trigger_mode(
+    pub(super) fn pair_trigger_mode(
         &mut self,
         io: &mut impl Io,
         (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),

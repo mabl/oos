@@ -253,7 +253,7 @@ fn scale_text(nv: i64) -> String {
 /// bank of the next capture, the frames handed over so far, whether a SINGLE's frame was taken.
 struct Own {
     slope: Slope,
-    scope: ff::Scope,
+    session: ff::Session,
     view: ff::View,
     settings: ff::Settings,
     cal: ff::Cal,
@@ -267,8 +267,6 @@ struct Own {
     seq: u64,
     single_done: Option<SingleArm>,
     waiting: bool,
-    /// a capture or its playback was started and not stopped since
-    busy: bool,
     average_clear: u64,
 }
 
@@ -294,10 +292,37 @@ fn wave(s: &ff::Settings, cal: &ff::Cal) -> ff::Wave {
 }
 
 impl Own {
-    /// The loop from the hand-over `s` and CH4's calibration `book` read from the files the start read: Err when the
-    /// calibration does not give the start's offset DAC inputs, effective gain and ADC gain code (0x105c) at its setting
-    /// (files that changed).
-    fn new(s: &handover::State, book: ff::Book, second: Option<ff::Book>) -> Result<Own, String> {
+    fn new(
+        s: &handover::State,
+        book: ff::Book,
+        (cal, view, other): (ff::Cal, ff::View, Option<Other>),
+        session: ff::Session,
+    ) -> Own {
+        Own {
+            slope: Slope::Rising,
+            session,
+            view,
+            settings: s.settings,
+            cal,
+            book,
+            afe: afe_shadow(s, s.scope.shape.physical_input(0).expect("first lane")),
+            probe: 1.0,
+            other,
+            refused: None,
+            bank: 0,
+            seq: 0,
+            single_done: None,
+            waiting: false,
+            average_clear: 0,
+        }
+    }
+
+    /// Refuse a hand-over if the current calibration does not reproduce the startup DAC and gain.
+    fn check_handover(
+        s: &handover::State,
+        book: &ff::Book,
+        second: Option<ff::Book>,
+    ) -> Result<(ff::Cal, ff::View, Option<Other>), String> {
         let cal = book.cal(&s.settings.vertical)?;
         let w = ff::wpu(cal.record.gain);
         let front = s.scope.shape.physical_input(0).expect("first lane").index();
@@ -321,24 +346,11 @@ impl Own {
         if expected(front) != Some((w.effective, ff::OffsetDac::of(&cal))) || coarse != s.scope.fpga.s105c {
             return Err("the calibration files do not give the start's offset DAC inputs and gain".into());
         }
-        Ok(Own {
-            slope: Slope::Rising,
-            scope: s.scope,
-            view: ff::view_for(&s.horizontal, s.scope.pair())?,
-            settings: s.settings,
-            cal,
-            book,
-            afe: afe_shadow(s, s.scope.shape.physical_input(0).expect("first lane")),
-            probe: 1.0,
-            other,
-            refused: None,
-            bank: 0,
-            seq: 0,
-            single_done: None,
-            waiting: false,
-            busy: false,
-            average_clear: 0,
-        })
+        Ok((cal, ff::view_for(&s.horizontal, s.scope.pair())?, other))
+    }
+
+    fn scope(&self) -> ff::Scope {
+        self.session.snapshot()
     }
 
     /// The status line while the thread acquires.
@@ -346,18 +358,18 @@ impl Own {
         let mode = self.view.processing.average_count().map_or_else(String::new, |count| {
             format!("; FPGA Average {count} requested, contributor count not reported")
         });
-        if self.scope.pair() {
+        if self.scope().pair() {
             return format!(
                 "MHO900 (OOS's own start): CH1+CH4, 1 MOhm, {}, {} points/channel, edge trigger on CH{}{mode}",
                 ff::timebase_text(self.view.h.timebase_fs),
                 ff::depth_text(self.view.depth),
-                self.scope.channel().index() + 1
+                self.scope().channel().index() + 1
             );
         }
         let s = &self.settings;
         let v = s.vertical;
         let h = self.view.h;
-        let ch = self.scope.channel().index() + 1;
+        let ch = self.scope().channel().index() + 1;
         format!(
             "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV{mode}",
             match v.coupling {
@@ -389,9 +401,9 @@ impl Own {
         let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
         let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
         let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-        let dt = ff::view_for_mode(&h, self.scope.pair(), w.processing)?.dt;
+        let dt = ff::view_for_mode(&h, self.scope().pair(), w.processing)?.dt;
         let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
-        ff::view_for_mode(&h, self.scope.pair(), w.processing)?;
+        ff::view_for_mode(&h, self.scope().pair(), w.processing)?;
         Ok(h)
     }
 
@@ -415,7 +427,7 @@ impl Own {
         };
         let source_is_ch1 = source == ff::AnalogChannel::Ch1;
         let filter = if source_is_ch1 { a.filter } else { b.filter };
-        let source_changed = self.scope.shape != request.shape;
+        let source_changed = self.scope().shape != request.shape;
         let slope_changed = self.slope != a.slope;
         let horizontal_changed = h != self.view.h || a.processing != self.view.processing;
         let changed = first != self.settings
@@ -423,19 +435,29 @@ impl Own {
             || horizontal_changed
             || source_changed
             || slope_changed
-            || self.scope.edge_filter != filter;
+            || self.scope().edge_filter != filter;
         if changed {
             self.idle(io);
         }
-        self.enter_average(io, a.processing);
+        self.enter_average(io, a.processing)?;
         let other = self.other.as_mut().expect("checked above");
         (self.probe, other.probe) = (a.probe(), b.probe());
         if first != self.settings {
-            self.scope.change_input(io, &mut self.afe, (&self.settings, &self.cal), (&first, &cal, a.filter))?;
+            self.session.configured()?.change_input(
+                io,
+                &mut self.afe,
+                (&self.settings, &self.cal),
+                (&first, &cal, a.filter),
+            )?;
             (self.settings, self.cal) = (first, cal);
         }
         if second != other.settings {
-            self.scope.change_input(io, &mut other.afe, (&other.settings, &other.cal), (&second, &cal4, b.filter))?;
+            self.session.configured()?.change_input(
+                io,
+                &mut other.afe,
+                (&other.settings, &other.cal),
+                (&second, &cal4, b.filter),
+            )?;
             (other.settings, other.cal) = (second, cal4);
         }
         let first = wave(&self.settings, &self.cal);
@@ -443,7 +465,7 @@ impl Own {
         let (s, gain) =
             if source_is_ch1 { (&self.settings, first.0.effective) } else { (&other.settings, second.0.effective) };
         if source_changed {
-            self.view = self.scope.pair_trigger_mode(
+            self.view = self.session.configured()?.pair_trigger(
                 io,
                 (source, a.slope, filter, [&self.settings, &other.settings]),
                 (&h, a.processing),
@@ -451,16 +473,22 @@ impl Own {
                 self.settings.sweep,
             )?;
             self.bank = 0;
-        } else {
-            self.scope.set_edge_filter(io, filter, s, gain);
+        } else if changed {
+            let mut configured = self.session.configured()?;
+            configured.set_edge_filter(io, filter, s, gain);
             if slope_changed {
-                self.scope.slope(io, a.slope);
+                configured.slope(io, a.slope);
             }
         }
         self.slope = a.slope;
         if horizontal_changed && !source_changed {
-            self.view =
-                self.scope.horizontal_for_mode(io, (&h, a.processing), first, Some(second), self.settings.sweep)?;
+            self.view = self.session.configured()?.horizontal(
+                io,
+                (&h, a.processing),
+                first,
+                Some(second),
+                self.settings.sweep,
+            )?;
             self.bank = 0;
         }
         if changed {
@@ -490,7 +518,7 @@ impl Own {
             }
         };
         let horizontal_changed = h != self.view.h || w.processing != self.view.processing;
-        if to == self.settings && !horizontal_changed && w.slope == self.slope && w.filter == self.scope.edge_filter {
+        if to == self.settings && !horizontal_changed && w.slope == self.slope && w.filter == self.scope().edge_filter {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -499,20 +527,25 @@ impl Own {
         }
         self.refused = None;
         self.idle(io);
-        self.enter_average(io, w.processing);
+        self.enter_average(io, w.processing)?;
         if to != self.settings {
-            self.scope.change_input(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal, w.filter))?;
+            self.session.configured()?.change_input(
+                io,
+                &mut self.afe,
+                (&self.settings, &self.cal),
+                (&to, &cal, w.filter),
+            )?;
             (self.settings, self.cal) = (to, cal);
         }
         let (wpu, band) = wave(&self.settings, &self.cal);
-        self.scope.set_edge_filter(io, w.filter, &self.settings, wpu.effective);
+        let mut configured = self.session.configured()?;
+        configured.set_edge_filter(io, w.filter, &self.settings, wpu.effective);
         if w.slope != self.slope {
-            self.scope.slope(io, w.slope);
+            configured.slope(io, w.slope);
             self.slope = w.slope;
         }
         if horizontal_changed {
-            self.view =
-                self.scope.horizontal_for_mode(io, (&h, w.processing), (wpu, band), None, self.settings.sweep)?;
+            self.view = configured.horizontal(io, (&h, w.processing), (wpu, band), None, self.settings.sweep)?;
             self.bank = 0;
         }
         self.waiting = false;
@@ -536,7 +569,7 @@ impl Own {
             return true;
         }
         let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
-        if self.scope.pair() && (a.shape, a.other.map(only_vertical)) != (now.shape, now.other.map(only_vertical)) {
+        if self.scope().pair() && (a.shape, a.other.map(only_vertical)) != (now.shape, now.other.map(only_vertical)) {
             return true;
         }
         match (a.vertical, now.vertical) {
@@ -552,25 +585,25 @@ impl Own {
 
     /// The stop sequence, once, when a capture or its playback was started since the last.
     fn idle(&mut self, io: &mut impl ff::Io) {
-        if std::mem::take(&mut self.busy) {
-            self.scope.stop(io);
-        }
+        self.session.idle(io);
     }
 
-    fn enter_average(&mut self, io: &mut impl ff::Io, next: ff::Processing) {
+    fn enter_average(&mut self, io: &mut impl ff::Io, next: ff::Processing) -> Result<(), &'static str> {
         if self.view.processing.average_count().is_none() && next.average_count().is_some() {
-            self.scope.clear_average(io);
+            self.session.configured()?.clear_average(io);
         }
+        Ok(())
     }
 
     fn follow_timers(&mut self, io: &mut impl ff::Io, sweep: Sweep, holdoff: i64) -> Result<(), &'static str> {
-        let changed = holdoff != self.scope.holdoff.unwrap_or(ff::HOLDOFF_FS);
+        let changed = holdoff != self.scope().holdoff.unwrap_or(ff::HOLDOFF_FS);
         if changed || sweep != self.settings.sweep {
             self.idle(io);
+            let mut configured = self.session.configured()?;
             if changed {
-                self.scope.set_holdoff(io, holdoff, sweep, &self.view)?;
+                configured.set_holdoff(io, holdoff, sweep, &self.view)?;
             } else {
-                self.scope.sweep(io, sweep, &self.view);
+                configured.sweep(io, sweep, &self.view);
             }
             self.settings.sweep = sweep;
         }
@@ -582,7 +615,7 @@ impl Own {
         let scale =
             |s: ff::Settings, probe: f64| (s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9);
         let mut scales = [None; crate::model::NCH];
-        if let Some(ch) = self.scope.shape.physical_input(0) {
+        if let Some(ch) = self.scope().shape.physical_input(0) {
             scales[ch.index()] = Some(scale(self.settings, self.probe));
         }
         if let Some(other) = &self.other {
@@ -621,14 +654,14 @@ impl Own {
             let _ = p.reply.send(Err("the stopped record has changed".into()));
             return Ok(());
         };
-        let lanes = self.scope.lanes() as usize;
-        let lane =
-            self.scope.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
-        if let Err(why) = ff::check_retained_page(r.depth, self.scope.pair(), &p.range) {
+        let scope = self.scope();
+        let lanes = scope.lanes() as usize;
+        let lane = scope.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
+        if let Err(why) = ff::check_retained_page(r.depth, scope.pair(), &p.range) {
             let _ = p.reply.send(Err(why.into()));
             return Ok(());
         }
-        let result = self.scope.read_retained(io, &self.view, r.slot, p.range).map(|f| {
+        let result = self.session.read_retained(io, &self.view, r.slot, p.range).map(|f| {
             let (s, probe) = if lane == 1 {
                 let o = self.other.as_ref().expect("pair settings");
                 (o.settings, o.probe)
@@ -668,7 +701,7 @@ impl Own {
         watch: &mut impl FnMut() -> Result<(), String>,
     ) -> Result<Pass, String> {
         watch()?;
-        let Some(now) = asked(out, self.scope) else {
+        let Some(now) = asked(out, self.scope()) else {
             self.idle(io);
             return Ok(Pass::Held);
         };
@@ -684,7 +717,7 @@ impl Own {
         if single_arm.is_some() && self.single_done == single_arm {
             return Ok(Pass::Held);
         }
-        if self.scope.pair() && (now.vertical.is_none() || now.other.is_none() || self.other.is_none()) {
+        if self.scope().pair() && (now.vertical.is_none() || now.other.is_none() || self.other.is_none()) {
             self.idle(io);
             return Ok(Pass::Held);
         }
@@ -701,14 +734,14 @@ impl Own {
         if let Err(why) = self.check_request(&now) {
             // A successful continuous read leaves playback requested even though its frame has been published.
             self.idle(io);
-            if self.scope.pair() || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
+            if self.scope().pair() || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
                 self.waiting = false;
                 lock(out).status = format!("{}; not applied: {}", self.status(), why);
             }
             return Ok(Pass::Held);
         }
         let before =
-            (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+            (self.scope(), self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
         if now.average_clear != self.average_clear {
             self.average_clear = now.average_clear;
             if now.vertical.is_some_and(|w| w.processing.average_count().is_some()) {
@@ -716,7 +749,7 @@ impl Own {
             }
         }
         self.follow_timers(io, sweep, holdoff)?;
-        if self.scope.pair() {
+        if self.scope().pair() {
             if !self.follow_pair(io, out, &now)? {
                 self.idle(io);
                 return Ok(Pass::Held);
@@ -736,7 +769,7 @@ impl Own {
         };
         let range = ff::CaptureRange::new(v.cap, base, std::num::NonZeroU32::new(frames).ok_or("empty capture")?)?;
         let after =
-            (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+            (self.scope(), self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
         let stamp = {
             let mut g = lock(out);
             if before != after || g.mho_raw.record.is_some_and(|r| range.contains(r.slot)) {
@@ -744,12 +777,11 @@ impl Own {
             }
             now.stamp
         };
-        self.scope.capture(io, range);
-        self.busy = true;
+        self.session.arm(io, range)?;
         let t0 = io.now_us();
         let n = loop {
             watch()?;
-            if self.changed(asked(out, self.scope), &now) {
+            if self.changed(asked(out, self.scope()), &now) {
                 self.idle(io);
                 return Ok(Pass::Rearm);
             }
@@ -761,9 +793,9 @@ impl Own {
                 ));
             }
             if std::mem::take(&mut lock(out).force) {
-                self.scope.force(io);
+                self.session.armed()?.force(io);
             }
-            if let Some(n) = self.scope.gate(io, range)? {
+            if let Some(n) = self.session.armed()?.gate(io)? {
                 // This gate accepts output records, not input contributors.
                 break n;
             }
@@ -780,8 +812,8 @@ impl Own {
             lock(out).status = self.status();
         }
         let range = range.prefix(n)?;
-        let got = self.scope.read(io, range, v.points)?;
-        if average && self.changed(asked(out, self.scope), &now) {
+        let got = self.session.armed()?.read(io, n)?;
+        if average && self.changed(asked(out, self.scope()), &now) {
             self.idle(io);
             return Ok(Pass::Rearm);
         }
@@ -803,7 +835,7 @@ impl Own {
 
     fn screen_frame(&self, f: &ff::Frame) -> Frame {
         let mut out = empty_frame(&self.view);
-        let input = |lane| self.scope.shape.physical_input(lane).expect("prepared lane").index();
+        let input = |lane| self.scope().shape.physical_input(lane).expect("prepared lane").index();
         if let Some(o) = &self.other {
             let [first, second] = f.pair_codes();
             frame_channel(&mut out, &first, self.settings, self.probe, input(0));
@@ -864,16 +896,16 @@ fn store_channel(out: &mut Frame, codes: &[u16], ground: i64, inc: f32, probe: f
     out.basic[channel] = BasicStats::of(&out.ch[channel]);
 }
 
-/// The thread's end after a failure, with the board's lock held: the acquisition stopped when the thread had a
-/// configured board (`board`), the ADCs' and front ends' supplies switched off (`off`, as after a failed start: no
-/// program drives the board any more), the reason in the status line and in the start's result file (`result`,
-/// `acq::START_RESULT`) so that System info shows it.
+/// Retire the board under its lock: discard the hand-over, request a stop when there is a configured mapping,
+/// then attempt both supplies. Keep the original error and cleanup failures in System info's result file.
 fn fail<I: ff::Io>(
-    board: Option<(&mut Own, &mut I)>,
+    session: &mut ff::Session,
+    io: Option<&mut I>,
     out: &HwShared,
     why: &str,
     result: &std::path::Path,
-    off: impl FnOnce() -> String,
+    invalidate: impl FnOnce() -> Result<(), String>,
+    off: impl FnOnce() -> Result<String, String>,
 ) {
     let page = {
         let mut g = lock(out);
@@ -884,11 +916,13 @@ fn fail<I: ff::Io>(
     if let Some(p) = page {
         let _ = p.reply.send(Err("the acquisition has stopped".into()));
     }
-    if let Some((own, io)) = board {
-        own.scope.stop(io);
-    }
+    let invalidation = invalidate();
+    let cleanup = session.shutdown(io, off).unwrap_or_else(|e| e);
     ACTIVE.store(false, Ordering::Relaxed);
-    let line = format!("RESULT: the screen's acquisition stopped: {}; {}", why, off());
+    let mut line = format!("RESULT: the screen's acquisition stopped: {}; {}", why, cleanup);
+    if let Err(e) = invalidation {
+        line += &format!("; the hand-over could not be removed: {}", e);
+    }
     eprintln!("oos-ui mho: {}", line);
     lock(out).status = format!("MHO900: the acquisition stopped: {}", why);
     // the start's warnings stay, before the new result line
@@ -901,13 +935,12 @@ fn fail<I: ff::Io>(
 }
 
 /// The ADCs' and front ends' supplies switched off (`bringup::power_down`); what it did, or what failed.
-fn supplies_off() -> String {
+fn supplies_off() -> Result<String, String> {
     use oos_hal::mho::afe_bus::Line;
     oos_hal::mho::bringup::power_down(
         &mut |n, on| Line::output(n, on).map(drop).map_err(|e| format!("{}: {}", n, e)),
         &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
     )
-    .unwrap_or_else(|e| e)
 }
 
 /// The zone the fan follows looked at once a second at most (`board::fan_zone`, `board::check_zone`): Err when the fan
@@ -1065,8 +1098,7 @@ fn read_books(s: &handover::State) -> Result<(ff::Book, Option<ff::Book>), Strin
 /// The thread: the lock, the hand-over (`handover::take`: this boot, the last start's serial, not taken before), CH4's
 /// calibration from the start's files (`read_book`), the register window and the front ends' bus, the start's setting
 /// and the offset limits for the screen (`START`, `LIMITS`), then the loop until a failure. Every failure after the
-/// lock is taken ends with the supplies off (`fail`): an oos-ui started again after a crash finds the hand-over taken
-/// and so switches them off too.
+/// lock is taken requests that both supplies be switched off (`fail`); a failed request is reported, not assumed off.
 fn run(out: &HwShared) {
     use oos_hal::mho::acq;
     use std::path::Path;
@@ -1074,27 +1106,32 @@ fn run(out: &HwShared) {
         eprintln!("oos-ui mho: {}", s);
         lock(out).status = s;
     };
-    let Some(_lock) = super::board_lock(&status) else { return };
+    let Some(board_lock) = super::board_lock(&status) else { return };
+    let mut session = ff::Session::new(board_lock);
+    session.require_power_cleanup().expect("new session");
     let result = Path::new(acq::START_RESULT);
-    let none: Option<(&mut Own, &mut OwnIo)> = None;
+    let invalidate = || handover::remove(Path::new(handover::STATE));
+    let refused = |session: &mut ff::Session, e: &str| {
+        fail(session, None::<&mut OwnIo>, out, e, result, invalidate, supplies_off)
+    };
     let text = std::fs::read_to_string(result).unwrap_or_default();
     let taken = handover::boot_id()
         .and_then(|boot| handover::take(Path::new(handover::STATE), &boot, &text, std::process::id()));
     let state = match taken {
         Ok(s) => s,
-        Err(e) => return fail(none, out, &format!("the own start's state is not taken: {}", e), result, supplies_off),
+        Err(e) => return refused(&mut session, &format!("the own start's state is not taken: {}", e)),
     };
     let (book, second) = match read_books(&state) {
         Ok(b) => b,
-        Err(e) => return fail(none, out, &format!("the selected inputs' calibration: {}", e), result, supplies_off),
+        Err(e) => return refused(&mut session, &format!("the selected inputs' calibration: {}", e)),
     };
     let bar = match oos_hal::mho::bus::Bar1::open_len(acq::WINDOW_USED) {
         Ok(b) => b,
-        Err(e) => return fail(none, out, &format!("{}: {}", acq::BAR_DEVICE, e), result, supplies_off),
+        Err(e) => return refused(&mut session, &format!("{}: {}", acq::BAR_DEVICE, e)),
     };
     let afe = match oos_hal::mho::afe_init::GpioBus::open() {
         Ok(a) => a,
-        Err(e) => return fail(none, out, &format!("the front ends' bus: {}", e), result, supplies_off),
+        Err(e) => return refused(&mut session, &format!("the front ends' bus: {}", e)),
     };
     let channel = state.scope.channel().index();
     let mut io = OwnIo {
@@ -1105,10 +1142,16 @@ fn run(out: &HwShared) {
         gear: std::array::from_fn(|_| None),
         gear_now: state.gear,
     };
-    let mut own = match Own::new(&state, book, second) {
-        Ok(o) => o,
-        Err(e) => return fail(none, out, &e, result, supplies_off),
+    // A refused calibration never enters live acquisition. The checked hand-over already carries
+    // the startup stop request; do not emit a second stop on this refusal.
+    let prepared = match Own::check_handover(&state, &book, second) {
+        Ok(c) => c,
+        Err(e) => return refused(&mut session, &e),
     };
+    if let Err(e) = session.accept_handover(state.scope, &state.horizontal) {
+        return refused(&mut session, &e);
+    }
+    let mut own = Own::new(&state, book, prepared, session);
     *lock(&LIMITS) = Some([own.book.offset_limits(ff::Band::Full), own.book.offset_limits(ff::Band::Limit20)]);
     *lock(&SECOND_LIMITS) =
         own.other.as_ref().map(|o| [o.book.offset_limits(ff::Band::Full), o.book.offset_limits(ff::Band::Limit20)]);
@@ -1131,7 +1174,7 @@ fn run(out: &HwShared) {
         match own.pass(&mut io, out, &mut watch) {
             Ok(Pass::Held) => io_sleep(PERIOD_US),
             Ok(_) => {}
-            Err(e) => return fail(Some((&mut own, &mut io)), out, &e, result, supplies_off),
+            Err(e) => return fail(&mut own.session, Some(&mut io), out, &e, result, invalidate, supplies_off),
         }
     }
 }
@@ -1347,6 +1390,57 @@ mod tests {
         ff::channel_book(&v, &l, &z, &b, &vec![0u8; f("cal_adc.hex")], 17, channel).unwrap()
     }
 
+    fn fresh_session() -> ff::Session {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oos-mho-own-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let path = dir.join("board.lock");
+        let lock = oos_hal::mho::lock::take(&path, "own test").unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let mut session = ff::Session::new(lock);
+        session.require_power_cleanup().unwrap();
+        session
+    }
+
+    fn fixture_session(mut scope: ff::Scope) -> ff::Session {
+        let ch = scope.channel().index() as u32;
+        scope.s4008 = (scope.s4008 & !0xf) | scope.mask();
+        scope.s1004 |= ff::spu::TRIGGER_PEAK_RISING;
+        scope.s201c = ff::trig::source(2 * ch, 0, 2 * ch + 1, 1) | ff::trig::EDGE_PATTERN;
+        scope.s2034 &= !ff::trig::EVENT;
+        scope.s205c &= !(ff::trig::FORCE | ff::trig::PROCESSING_BYPASS | ff::trig::TRIGGER_MODE);
+        scope.s208c = ff::trig::iir(0, ch, ff::trig::IIR_COEFFICIENT);
+        scope.fpga.adjust &= !adc_start::OFFSET_BYPASS;
+        let mut session = fresh_session();
+        session.accept_handover(scope, &ff::FIRST_HORIZONTAL).unwrap();
+        session
+    }
+
+    fn stop_reference(mut scope: ff::Scope, io: &mut Board) -> ff::Scope {
+        // The very first stop store clears RUN regardless of its prior level.
+        scope.fpga.s4004 &= !ff::SCU_RUN;
+        let mut session = fixture_session(scope);
+        session.request_stop(io).unwrap();
+        let after = session.snapshot();
+        ff::Scope {
+            fpga: adc_start::Fpga { s1000: after.fpga.s1000, s4004: after.fpga.s4004, ..scope.fpga },
+            s4080: after.s4080,
+            ..scope
+        }
+    }
+
+    fn use_pair(o: &mut Own) {
+        let scope = o.scope();
+        let mut next =
+            ff::Scope { shape: ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap(), ..scope };
+        next.fpga.s105c = ff::coarse_gain_word(1);
+        o.session = fixture_session(next);
+    }
+
     fn own() -> Own {
         let scope =
             ff::Scope { shape: ff::AcquisitionShape::Single(ff::AnalogChannel::Ch4), s226c: 1, ..ff::Scope::default() };
@@ -1356,7 +1450,7 @@ mod tests {
         afe[0x2e] = 0x1ecb;
         Own {
             slope: Slope::Rising,
-            scope,
+            session: fixture_session(scope),
             view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
             cal: book.cal(&ff::FIRST).unwrap(),
@@ -1369,7 +1463,6 @@ mod tests {
             seq: 0,
             single_done: None,
             waiting: false,
-            busy: false,
             average_clear: 0,
         }
     }
@@ -1408,8 +1501,7 @@ mod tests {
         o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
         o.cal = first.cal(&ff::FIRST).unwrap();
         o.book = first;
-        o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
-        o.scope.fpga.s105c = ff::coarse_gain_word(1);
+        use_pair(&mut o);
         o.view = ff::view_for(&ff::FIRST_HORIZONTAL, true).unwrap();
         let mut w = want_at(true, 0.0, 0.0);
         w.chans.insert(0, super::super::Chan { ch: 1, ..w.chans[0].clone() });
@@ -1440,7 +1532,7 @@ mod tests {
         assert!(stop < change);
         assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x8003));
         assert!(!io.afe.is_empty() && io.afe.iter().all(|a| a.0 == 0));
-        assert_eq!(o.scope.s1004 & ff::spu::FILTER_FLAGS, 0x0030_0000);
+        assert_eq!(o.scope().s1004 & ff::spu::FILTER_FLAGS, 0x0030_0000);
         let second = lock(&out).frame.clone();
         assert_ne!(second.ch[0], first.ch[0]);
         assert_eq!(second.ch[3], first.ch[3]);
@@ -1466,7 +1558,7 @@ mod tests {
         assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800f), "same coupling, a different source");
         assert_eq!(writes(&io, ff::trig::LEVEL_A[3]).last().unwrap() & 0xffff, 0x8000);
         assert_eq!(writes(&io, 0x2004).last().unwrap() & 0xffff, 0x8000, "CH1's dormant comparator is centred");
-        assert_eq!(o.scope.mask(), ff::PAIR_MASK);
+        assert_eq!(o.scope().mask(), ff::PAIR_MASK);
         assert_eq!(lock(&out).frame.ch, second.ch);
         lock(&out).want.as_mut().unwrap().chans[1].fifty = true;
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
@@ -1530,9 +1622,9 @@ mod tests {
         let n = b.log.len();
         o.pass(&mut b, &out, &mut ok).unwrap();
         assert!(!b.log[n..].iter().any(|x| x.1 == 0x205c));
-        let before = asked(&out, o.scope).unwrap();
+        let before = asked(&out, o.scope()).unwrap();
         lock(&out).want.as_mut().unwrap().trig.slope = Slope::Falling;
-        assert!(o.changed(asked(&out, o.scope), &before));
+        assert!(o.changed(asked(&out, o.scope()), &before));
     }
 
     // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
@@ -1690,8 +1782,7 @@ mod tests {
                     o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
                     o.cal = first.cal(&ff::FIRST).unwrap();
                     o.book = first;
-                    o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
-                    o.scope.fpga.s105c = ff::coarse_gain_word(1);
+                    use_pair(&mut o);
                     o.view = ff::view_for(&ff::FIRST_HORIZONTAL, true).unwrap();
                     w.chans.insert(0, super::super::Chan { ch: 1, ..w.chans[0].clone() });
                     w.trig.ch = 1;
@@ -1699,11 +1790,10 @@ mod tests {
                 let out = shared(w.clone());
                 let mut io = Board { pair, ready: 1, ..Default::default() };
                 assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
-                assert!(o.busy && o.scope.fpga.s4004 & ff::SCU_RUN != 0);
+                assert!(o.session.has_capture_or_playback() && o.scope().fpga.s4004 & ff::SCU_RUN != 0);
                 let before = (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings));
-                let mut stopped = o.scope;
                 let mut stop = Board::default();
-                stopped.stop(&mut stop);
+                let stopped = stop_reference(o.scope(), &mut stop);
                 w.auto = false;
                 match refusal {
                     "invalid" => w.chans.last_mut().unwrap().vertical.offset = 2.0,
@@ -1719,8 +1809,8 @@ mod tests {
                 let reads = io.reads.clone();
                 for _ in 0..2 {
                     assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held, "{pair} {refusal}");
-                    assert!(!o.busy && o.scope.fpga.s4004 & ff::SCU_RUN == 0);
-                    assert_eq!(o.scope, stopped);
+                    assert!(!o.session.has_capture_or_playback() && o.scope().fpga.s4004 & ff::SCU_RUN == 0);
+                    assert_eq!(o.scope(), stopped);
                     assert_eq!(io.log, stop.log, "only one stop for {pair} {refusal}");
                     assert_eq!(io.reads, reads, "no DMA read");
                     assert_eq!(
@@ -1809,9 +1899,8 @@ mod tests {
             lock(&out).want = Some(w);
             let n = b.log.len();
             let mut stop = Board::default();
-            if o.busy {
-                let mut stopped = o.scope;
-                stopped.stop(&mut stop);
+            if o.session.has_capture_or_playback() {
+                stop_reference(o.scope(), &mut stop);
             }
             assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
             assert_eq!(b.log[n..], stop.log, "{}", why);
@@ -1995,18 +2084,19 @@ mod tests {
             gear: [None, None, None, Some(ff::Gear::Released)],
             taken: None,
         };
-        let o = Own::new(&state, book.clone(), None).unwrap();
+        let prepared = Own::check_handover(&state, &book, None).unwrap();
+        let o = Own::new(&state, book.clone(), prepared, fixture_session(state.scope));
         let words = o.afe.words();
         assert_eq!((words[6], words[7], words[0x20], words[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
         let mut other = state.clone();
         other.dac.zero += 1;
-        assert!(Own::new(&other, book.clone(), None).err().unwrap().contains("do not give the start's"));
+        assert!(Own::check_handover(&other, &book, None).err().unwrap().contains("do not give the start's"));
         let mut other = state.clone();
         other.gain *= 1.5;
-        assert!(Own::new(&other, book.clone(), None).is_err());
+        assert!(Own::check_handover(&other, &book, None).is_err());
         let mut other = state.clone();
         other.scope.fpga.s105c = ff::coarse_gain_word(2);
-        assert!(Own::new(&other, book, None).is_err(), "the same effective gain at another ADC gain code");
+        assert!(Own::check_handover(&other, &book, None).is_err(), "the same effective gain at another ADC gain code");
     }
 
     // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking
@@ -2088,12 +2178,12 @@ mod tests {
         let mut looks = 0;
         let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
-        assert!(!o.busy && b.reads.is_empty());
+        assert!(!o.session.has_capture_or_playback() && b.reads.is_empty());
         assert_eq!(o.slope, Slope::Rising);
         assert!(writes(&b, 0x205c).is_empty());
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
         let mut stopped = Board::default();
-        o.scope.stop(&mut stopped);
+        stop_reference(o.scope(), &mut stopped);
         assert!(b.log[arm + 1..].ends_with(&stopped.log), "full stop after arm");
         let n = b.log.len();
         b.never = false;
@@ -2121,7 +2211,7 @@ mod tests {
         let mut looks = 0;
         let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
-        assert!(!o.busy && writes(&b, ff::trig::IIR).is_empty());
+        assert!(!o.session.has_capture_or_playback() && writes(&b, ff::trig::IIR).is_empty());
         b.never = false;
         b.ready = 1;
         let at = b.log.len();
@@ -2149,9 +2239,9 @@ mod tests {
         let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
         assert!(low < arm);
         assert_eq!(writes(&b, 0x2274), [1_250_000], "the 5 ms floor exceeds the requested holdoff");
-        let old = asked(&out, o.scope).unwrap();
+        let old = asked(&out, o.scope()).unwrap();
         lock(&out).want.as_mut().unwrap().holdoff = 1.0;
-        assert!(o.changed(asked(&out, o.scope), &old));
+        assert!(o.changed(asked(&out, o.scope()), &old));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("990 ms maximum"));
         assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");
@@ -2162,7 +2252,7 @@ mod tests {
         let out = shared(want_at(false, 0.0, 0.0));
         let mut b = Board { never: true, ready: 1, force_releases: true, ..Default::default() };
         let mut o = own();
-        o.scope.s205c = 0x8000_1041;
+        o.session = fixture_session(ff::Scope { s205c: 0x8000_0040, ..o.scope() });
         let mut looks = 0;
         let mut watch = || {
             looks += 1;
@@ -2172,13 +2262,13 @@ mod tests {
             Ok(())
         };
         assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Published(1));
-        assert_eq!(writes(&b, ff::trig::MODE), [0x8000_1061, 0x8000_1041]);
+        assert_eq!(writes(&b, ff::trig::MODE), [0x8000_0060, 0x8000_0040]);
         let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
-        let pulse = b.log.iter().position(|&e| e == ('w', ff::trig::MODE, 0x8000_1061)).unwrap();
+        let pulse = b.log.iter().position(|&e| e == ('w', ff::trig::MODE, 0x8000_0060)).unwrap();
         let c2h = b.log.iter().position(|e| e.0 == 'c').unwrap();
         assert!(arm < pulse && pulse < c2h);
-        assert_eq!(b.log[pulse + 1], ('w', ff::trig::MODE, 0x8000_1041));
-        assert_eq!(o.scope.s205c, 0x8000_1041);
+        assert_eq!(b.log[pulse + 1], ('w', ff::trig::MODE, 0x8000_0040));
+        assert_eq!(o.scope().s205c, 0x8000_0040);
         assert!(!lock(&out).force);
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         assert_eq!(writes(&b, ff::trig::MODE).len(), 2);
@@ -2268,10 +2358,18 @@ mod tests {
         ACTIVE.store(true, Ordering::Relaxed);
         let n = b.log.len();
         let mut switched = false;
-        fail(Some((&mut o, &mut b)), &out, &e, &path, || {
-            switched = true;
-            "the supplies are off".into()
-        });
+        fail(
+            &mut o.session,
+            Some(&mut b),
+            &out,
+            &e,
+            &path,
+            || Ok(()),
+            || {
+                switched = true;
+                Ok("the supplies are off".into())
+            },
+        );
         assert!(switched, "the supplies switched off");
         assert!(b.log[n..].iter().any(|x| x.0 == 'w' && x.1 == 0x4004), "the stop sequence");
         assert!(!ACTIVE.load(Ordering::Relaxed));
@@ -2289,6 +2387,42 @@ mod tests {
         let e = own().pass(&mut b, &out, &mut ok).unwrap_err();
         assert!(e.contains("within 2 s of the arm with the sweep AUTO"), "{}", e);
         assert!(b.reads.is_empty());
+    }
+
+    #[test]
+    fn a_refused_hand_over_reports_invalidation_and_both_failed_rail_requests() {
+        use oos_hal::mho::bringup;
+        let out = shared(want(true, false));
+        let path = std::env::temp_dir().join(format!("oos-mho-refused-result-{}", std::process::id()));
+        let mut session = fresh_session();
+        let mut rails = Vec::new();
+        fail(
+            &mut session,
+            None::<&mut Board>,
+            &out,
+            "startup calibration disagrees",
+            &path,
+            || Err("cannot remove the snapshot".into()),
+            || {
+                bringup::power_down(
+                    &mut |rail, on| {
+                        assert!(!on);
+                        rails.push(rail.to_string());
+                        Err(format!("{rail} request failed"))
+                    },
+                    &mut |_| {},
+                )
+            },
+        );
+        let result = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(rails, bringup::CYCLE_OFF);
+        for error in ["startup calibration disagrees", "cannot remove the snapshot", &rails[0], &rails[1]] {
+            assert!(result.contains(error), "{result}");
+        }
+        assert!(result.contains("switching the supplies off failed"));
+        assert!(!lock(&out).mho_raw.live);
+        assert!(session.configured().is_err());
     }
 
     // Break it catches: STOP or a completed SINGLE leaving the board playing back (no stop sequence), a stop written
@@ -2311,7 +2445,7 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         let last = b.log.iter().rposition(|x| x.0 == 'c').unwrap();
         assert!(b.log[last..].iter().any(|x| x.0 == 'w' && x.1 == 0x4080), "stopped after the SINGLE's read");
-        assert!(!o.busy);
+        assert!(!o.session.has_capture_or_playback());
     }
 
     // Break it catches: a gate taken after the screen asked for something else (a RUN frame shown as the SINGLE), a

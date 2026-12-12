@@ -273,6 +273,7 @@ pub fn frame_bytes(points: u32, lanes: u32) -> usize {
     PerLanePoints(points).aggregate(lanes).framed_bytes().0 as usize
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(super) struct PerLanePoints(pub(super) u32);
 pub(super) struct AggregateWords(pub(super) u64);
 pub(super) struct FrameBytes(pub(super) u64);
@@ -337,6 +338,22 @@ pub fn average_depth_limit(pair: bool, entering: bool) -> u32 {
 /// whatever the position, with no fraction; Sinc 1, linear 1:1, transfer length P = memory length / compression;
 /// the post-trigger points `ceil((D * dt + T0) / dt)` (the span 0 taken as 1), the pre-trigger points the rest of D
 /// (at least 0), the post-fine delay `D * dt + T0 - post * dt`; the allocation, frame cap and frames of a capture.
+///
+/// Prepared fields can be read:
+///
+/// ```
+/// use oos_hal::mho::horizontal::{view, FIRST_HORIZONTAL};
+/// let v = view(&FIRST_HORIZONTAL).unwrap();
+/// assert!(v.compression > 0);
+/// ```
+///
+/// They cannot be assigned to, even with a nonzero divisor:
+///
+/// ```compile_fail
+/// use oos_hal::mho::horizontal::{view, FIRST_HORIZONTAL};
+/// let mut v = view(&FIRST_HORIZONTAL).unwrap();
+/// v.compression = 1;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View(ViewFields);
 

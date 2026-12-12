@@ -43,7 +43,7 @@ impl Scope {
     /// Read one native page (zero-based per-lane indices), without arming another capture. `slot`
     /// must be an accepted frame of `view` in the current, stopped generation, with unchanged
     /// configuration. On a DMA error the caller must retire the stream and publish no data.
-    pub fn read_retained(
+    pub(super) fn read_retained(
         &mut self,
         io: &mut impl Io,
         view: &View,
