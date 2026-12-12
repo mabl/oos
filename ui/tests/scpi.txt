@@ -344,3 +344,9 @@ scpi $S/scpi-answers.txt :CHANnel1:OFFSet 1e39;:SYSTem:ERRor?;:CHANnel1:PROBe 0;
 scpi $S/scpi-answers.txt :ACQuire:MDEPth 200M;:SYSTem:ERRor?;:ACQuire:MDEPth 7;:SYSTem:ERRor?
 scpi $S/scpi-answers.txt :TRIGger:EDGE:SOURce D0;:SYSTem:ERRor?;:CHANnel1:COUPling DC50;:SYSTem:ERRor?
 scpi $S/scpi-answers.txt :TIMebase:SCALe x;:SYSTem:ERRor?;:TRIGger:HOLDover 1;:SYSTem:ERRor?
+# Pulse settings use the same source, level and condition as the Trigger menu.
+scpi $S/scpi-pulse-answers.txt :TRIGger:MODE PULSe;:TRIGger:PULSe:SOURce CHAN1;:TRIGger:PULSe:SOURce?
+scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:LEVel 0.15;:TRIGger:PULSe:LEVel?;:TRIGger:PULSe:POLarity NEGative;:TRIGger:PULSe:POLarity?
+scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WHEN GREater;:TRIGger:PULSe:WIDTh 0.0004;:TRIGger:PULSe:WIDTh?
+scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WHEN GLESs;:TRIGger:PULSe:WHEN?;:TRIGger:PULSe:WLOWer 0.00045;:TRIGger:PULSe:WUPPer 0.00055
+scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WLOWer?;:TRIGger:PULSe:WUPPer?;:SYSTem:ERRor?

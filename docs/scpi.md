@@ -84,6 +84,13 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. The screen's run state: STOP also while the hardware has not confirmed the stop; `:SYSTem:STATe?`'s `acq stop` tells. |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn|Rn`; available LA inputs can use `D0` through `D15`. As in the menu, a channel chosen again gets back the level it was left with. |
 | `:TRIGger:EDGE:LEVel[?]` | Volts. |
+| `:TRIGger:PULSe:SOURce[?]` | Same analog source as `:TRIGger:EDGE:SOURce`. |
+| `:TRIGger:PULSe:LEVel[?]` | Volts. |
+| `:TRIGger:PULSe:POLarity[?]` | `POSitive` or `NEGative`. |
+| `:TRIGger:PULSe:WHEN[?]` | `GREater`, `LESS` or `GLESs` (within the two limits). |
+| `:TRIGger:PULSe:WIDTh[?]` | Width in seconds, 1 ns to 10 s; the single bound for `GREater` or `LESS`. |
+| `:TRIGger:PULSe:WLOWer[?]` | Lower width limit in seconds, 1 ns to 10 s. |
+| `:TRIGger:PULSe:WUPPer[?]` | Upper width limit in seconds, 1 ns to 10 s. |
 | `:TRIGger:RUNT:UPPer[?]` / `:LOWer[?]` | Absolute high/low thresholds; aliases `:TRIGger:RUNT:ALEVel` / `:BLEVel`. A threshold past the other one is refused with `-224`, as `:MEASure:SETup:MAX` / `MIN`. |
 | `:TRIGger:SOURce2[?]` | Secondary CH/ref source for applicable OOS trigger types. |
 

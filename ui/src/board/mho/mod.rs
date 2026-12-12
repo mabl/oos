@@ -84,6 +84,8 @@ pub struct Trig {
     pub slope: oos_hal::mho::tpu::Slope,
     /// Only the own acquisition path programs these settings.
     pub filter: oos_hal::mho::first_frame::EdgeFilter,
+    /// None for Edge on the own path; the snapshot path still takes only the edge fields.
+    pub pulse: Option<Result<oos_hal::mho::first_frame::Pulse, &'static str>>,
 }
 
 /// Generator 1 as the acquisition thread sets it (`units`): on, Hz, Vpp, offset in V, wave shape (`AFG_WAVES`), duty
@@ -155,6 +157,7 @@ impl Board for Mho {
                     coupling: edge_coupling(m.trig_coupling()),
                     noise_reject: m.trig_nrej,
                 },
+                pulse: (m.trig_type == crate::model::TrigType::Pulse).then(|| own_pulse(m)),
             },
             peak: m.acq == AcqMode::Peak,
             processing: own_processing(m),
@@ -578,6 +581,7 @@ fn own_target_shape(
             (m.trig_src, m.trig_ref, m.trig_la) = (channel, None, None);
         }
     }
+    let trig_coup = m.trig_coupling();
     for (c, k) in m.ch.iter_mut().enumerate() {
         let selected = active(c);
         let setting =
@@ -588,9 +592,9 @@ fn own_target_shape(
         if selected {
             let (offset, scale, probe) = hold_vertical(k, limits[c], &mut pin);
             if c == m.trig_src {
-                let (lo, hi) = edge_coupling(m.trig_coup).level_limits(offset, scale);
+                let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
                 let level = screen_nv(m.trig_level as f64 / probe);
-                let why = if m.trig_coup == crate::model::TrigCoup::Ac {
+                let why = if trig_coup == crate::model::TrigCoup::Ac {
                     "the AC trigger level beyond 4.5 divisions of zero"
                 } else {
                     "the trigger level beyond 4.5 divisions of the screen's centre"
@@ -650,8 +654,14 @@ fn own_target_shape(
     if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
-    if pin(m.trig_type != TrigType::Edge, "the trigger type") {
+    if pin(!matches!(m.trig_type, TrigType::Edge | TrigType::Pulse), "the trigger type") {
         m.trig_type = TrigType::Edge;
+    }
+    if m.trig_type == TrigType::Pulse {
+        use crate::model::WhenKind;
+        if pin(matches!(m.trig_when, WhenKind::Off | WhenKind::Out), "the pulse width condition") {
+            m.trig_when = WhenKind::Gt;
+        }
     }
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
@@ -663,6 +673,23 @@ fn own_target_shape(
         m.avg_hw = true;
     }
     back
+}
+
+fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str> {
+    use crate::model::{Pol, WhenKind};
+    use oos_hal::mho::first_frame::{Pulse, PulsePolarity, PulseWhen};
+    // The model's binary32 seconds cannot represent 1 ns exactly. Round to the
+    // nearest femtosecond before the integer TPU conversion.
+    let fs = |s: f32| (f64::from(s) * 1e15).round() as i64;
+    let (a, b) = (fs(m.trig_t1), fs(m.trig_t2));
+    let (when, bounds) = match m.trig_when {
+        WhenKind::Gt => (PulseWhen::Greater, (a, b)),
+        WhenKind::Lt => (PulseWhen::Less, (b, a)),
+        WhenKind::In => (PulseWhen::Within, (a, b)),
+        _ => return Err("unsupported pulse width condition"),
+    };
+    let polarity = if m.trig_pol == Pol::Pos { PulsePolarity::Positive } else { PulsePolarity::Negative };
+    Pulse::new(polarity, when, bounds)
 }
 
 fn own_mode_entry(m: &mut Model, pair: bool) {
@@ -874,7 +901,7 @@ mod tests {
         m.ch[1].on = true;
         m.mdepth = crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap();
         m.tscale = crate::model::tscales().iter().position(|&t| t == 1e-6).unwrap();
-        m.trig_type = TrigType::Pulse;
+        m.trig_type = TrigType::Runt;
         m.slope = Slope::Fall;
         m.trig_coup = TrigCoup::HfReject;
         m.trig_nrej = true;

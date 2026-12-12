@@ -84,6 +84,13 @@ const SETTERS: &[(&str, &[&str])] = &[
     (":TRIGger:EDGE:SOURce", &["CHAN1", "CHAN2", "CHAN4", "CHAN5", "R1", "R10", "R11", "D0", "D15", "D16"]),
     (":TRIGger:EDGE:LEVel", &["0.5", "-100", "100"]),
     (":TRIGger:EDGE:SLOPe", &["POSitive", "NEGative", "RFALl", "POS", "NEG", "RFAL"]),
+    (":TRIGger:PULSe:SOURce", SOURCES),
+    (":TRIGger:PULSe:LEVel", &["0.15", "-0.15"]),
+    (":TRIGger:PULSe:POLarity", &["POSitive", "NEGative"]),
+    (":TRIGger:PULSe:WHEN", &["GREater", "LESS", "GLESs"]),
+    (":TRIGger:PULSe:WIDTh", &["0", "1e-9", "0.0004", "10", "11"]),
+    (":TRIGger:PULSe:WLOWer", &["0.00045"]),
+    (":TRIGger:PULSe:WUPPer", &["0.00055"]),
     (":TRIGger:HOLDoff", &["1e-6", "0", "10", "11"]),
     (":TRIGger:NREJect", BOOL),
     (":TRIGger:COUPling", &["DC", "AC", "LFReject", "HFReject", "LFR", "HFR"]),
@@ -242,6 +249,8 @@ fn prepare(header: &str) -> &'static [&'static str] {
         &[":REFerence:SAVE"]
     } else if header == ":MASK:OPERate" {
         &[":MASK:ENABle ON"]
+    } else if header.starts_with(":TRIGger:PULSe:") {
+        &[":TRIGger:MODE PULSe"]
     } else {
         &[]
     }

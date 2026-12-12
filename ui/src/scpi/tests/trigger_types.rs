@@ -99,3 +99,27 @@ fn every_trigger_type_is_complete() {
         }
     }
 }
+
+#[test]
+fn pulse_commands_update_the_menu_settings() {
+    let (mut sc, mut ui, cv) = scpi_session();
+    let script = ":TRIG:MODE PULS;:TRIG:PULS:POL NEG;:TRIG:PULS:WHEN GLES;\
+                  :TRIG:PULS:WLOW 0.00045;:TRIG:PULS:WUPP 0.00055";
+    assert_eq!(q(&mut sc, &mut ui, &cv, script), "");
+    assert_eq!(ui.m.trig_type, TrigType::Pulse);
+    assert_eq!(ui.m.trig_pol, Pol::Neg);
+    assert_eq!(ui.m.trig_when, WhenKind::In);
+    assert_eq!((ui.m.trig_t1, ui.m.trig_t2), (450e-6, 550e-6));
+    assert_eq!(q(&mut sc, &mut ui, &cv, ":TRIG:PULS:POL?"), "NEG");
+    q(&mut sc, &mut ui, &cv, ":TRIG:PULS:WLOW 0");
+    assert!(q(&mut sc, &mut ui, &cv, ":SYST:ERR?").starts_with("-224"));
+    assert_eq!(ui.m.trig_t1, 450e-6);
+    q(&mut sc, &mut ui, &cv, ":TRIG:PULS:WHEN LESS;:TRIG:PULS:WLOW 0.0004;:TRIG:PULS:WUPP 0.0006");
+    assert_eq!((ui.m.trig_t2, ui.m.trig_t1), (400e-6, 600e-6));
+    q(&mut sc, &mut ui, &cv, ":TRIG:MODE EDGE");
+    let edge_level = ui.m.trig_level;
+    q(&mut sc, &mut ui, &cv, ":TRIG:PULS:SOUR CHAN2;:TRIG:PULS:LEV 3");
+    assert!(q(&mut sc, &mut ui, &cv, ":SYST:ERR?").starts_with("-221"));
+    assert_eq!(ui.m.trig_src, 0);
+    assert_eq!(ui.m.trig_level, edge_level);
+}

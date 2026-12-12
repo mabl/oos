@@ -230,7 +230,13 @@ impl Scope {
         sweep: Sweep,
     ) -> Result<View, String> {
         let lane = |i: usize| Some(GroupWave { settings: *settings[i], wave: waves[i] });
-        self.group_trigger(io, (channel, slope, filter), (h, Processing::Normal), [lane(0), lane(1), None, None], sweep)
+        self.group_trigger(
+            io,
+            (channel, Some((slope, filter))),
+            (h, Processing::Normal),
+            [lane(0), lane(1), None, None],
+            sweep,
+        )
     }
 }
 

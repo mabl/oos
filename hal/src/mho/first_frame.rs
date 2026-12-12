@@ -65,7 +65,11 @@ use std::num::NonZeroU32;
 mod capture_range;
 pub use capture_range::CaptureRange;
 mod edge;
+mod pulse;
+pub use crate::mho::pulse_width::{Pulse, PulsePolarity, PulseWhen};
 pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
+pub use pulse::Trigger;
+use pulse::TriggerLoad;
 mod fir;
 mod gear;
 pub use gear::Gear;
@@ -1339,9 +1343,16 @@ impl<I: Io> Seq<'_, I> {
     /// A capture of `frames` from frame index `base` (run code 2 or 3: record sequence, timeout 0, interval 0), after
     /// the status clear and the full stop.
     fn capture(&mut self, range: CaptureRange) {
+        self.capture_with_trigger(range, None);
+    }
+
+    fn capture_with_trigger(&mut self, range: CaptureRange, load: Option<(TriggerLoad, i64)>) {
         self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
         self.w(acq::scu::STATUS, self.s.s4034);
         self.stop();
+        if let Some((load, timebase_fs)) = load {
+            self.load_trigger(load, timebase_fs);
+        }
         self.dispatch(|s| {
             s.w(SCU_TIMEOUT, 0);
             s.w(SCU_INTERVAL, 0);
@@ -3293,7 +3304,7 @@ mod tests {
                 scope
                     .group_trigger(
                         &mut io,
-                        (master, Slope::Rising, EdgeFilter::default()),
+                        (master, Some((Slope::Rising, EdgeFilter::default()))),
                         (&h, Processing::Normal),
                         waves,
                         Sweep::Auto,
@@ -3320,7 +3331,7 @@ mod tests {
                 let moved = scope
                     .group_trigger(
                         &mut io,
-                        (master, Slope::Rising, EdgeFilter::default()),
+                        (master, Some((Slope::Rising, EdgeFilter::default()))),
                         (&off_center, Processing::Normal),
                         waves,
                         Sweep::Auto,

@@ -2149,6 +2149,30 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit, 
 - The TPU's time units: holdoff 4 ns (100 ns: 25, 1 us: 250, 8 ns: 2), pulse width 1 ns (100 ns: 100), the idle time
   of the Nth-edge trigger 4 ns (1 us: 250). OOS's DHO800/DHO900 conversion scaled by 1.6 at 2 GHz gives the same.
 
+#### Analog pulse on the own path
+
+The configured session accepts positive and negative pulse width, with greater-than, less-than or within-range
+conditions on an acquired analog source at up to 500 MSa/s. Pulse uses the source's DC trigger coordinates even if
+Edge kept AC coupling: the level includes the vertical offset, and the level words use directions A=1 and B=0.
+Pulse selects IIR code 0 on that source. Positive pulse uses comparator bank B for both event inputs, with
+qualifiers 1 and 0 and pattern codes 2/0, 1/0. Negative pulse uses bank A for both inputs, with qualifiers 0 and 1
+and patterns 2/1, 1/0. Engine A's selector is 0, 1 or 2 respectively; the analog bypass and mode fields are zero.
+Engine B is not written.
+
+The two width arguments run from 1 ns to 10 s. The encoder rounds each up to 250 ps, adds 0.5 ns, then truncates to
+whole nanoseconds. It sends both low words followed by their packed high halves. For a single-bound condition,
+only its active bound controls the match; the encoder keeps the other bound unless it must move it to keep the
+pair ordered, within the accepted interval. Within-range requires two distinct ordered values in the encoded
+units. The screen and SCPI share a binary32 time model; at long durations that model cannot distinguish adjacent
+nanosecond values. The register unit does not establish physical timing precision.
+
+The session loads the pulse words after the capture's last stop. On return to Edge it restores both level words,
+the edge IIR even if the coupling did not change, holdoff and the complete edge engine sequence at that boundary.
+It preserves B's source and pattern for rising and falling, and replaces them for either-edge. It does not write
+R, the Nth counters, or the shared FSM controls. The stock convention associates the trigger with the terminating
+crossing (falling for positive pulse, rising for negative). Actual width-counting origin, equality, retained-field
+behavior and trigger-to-sample registration are **not yet verified on hardware**.
+
 ### 12.2 Start
 
 **Verified on the unit** (hp197's MHO98, mho-dev-32, under OOS): `mho-start` with a recipe without its `link` phase

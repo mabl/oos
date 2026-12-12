@@ -133,7 +133,7 @@ impl Scope {
     pub(super) fn group_trigger(
         &mut self,
         io: &mut impl Io,
-        (source, slope, filter): (AnalogChannel, Slope, EdgeFilter),
+        (source, edge): (AnalogChannel, Option<(Slope, EdgeFilter)>),
         (h, processing): (&Horizontal, Processing),
         waves: GroupWaves,
         sweep: Sweep,
@@ -157,11 +157,13 @@ impl Scope {
                 q.levels(old_a, old_b);
             }
             q.s.shape = shape;
-            q.s.edge_filter = filter;
-            let (a, b) = levels_for(source, filter);
-            q.levels(a, b);
-            q.edge(slope);
-            q.edge_iir();
+            if let Some((slope, filter)) = edge {
+                q.s.edge_filter = filter;
+                let (a, b) = levels_for(source, filter);
+                q.levels(a, b);
+                q.edge(slope);
+                q.edge_iir();
+            }
             q.configuration_lanes(&v, waves.map(|w| w.map(|w| w.wave)), inversion);
             q.scu(sweep, v.h.timebase_fs);
         });

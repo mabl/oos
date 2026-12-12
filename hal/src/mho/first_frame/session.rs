@@ -48,6 +48,8 @@ pub struct Session {
     _lock: Lock,
     scope: Scope,
     view: Option<View>,
+    trigger_load: Option<TriggerLoad>,
+    edge_slope: Slope,
     phase: Phase,
     power: Power,
 }
@@ -58,6 +60,8 @@ impl Session {
             _lock: lock,
             scope: Scope::default(),
             view: None,
+            trigger_load: None,
+            edge_slope: Slope::Rising,
             phase: Phase::Unconfigured,
             power: Power::BeforeSupplyRequest,
         }
@@ -87,6 +91,15 @@ impl Session {
 
     pub fn snapshot(&self) -> Scope {
         self.scope
+    }
+
+    pub fn pulse_active(&self) -> bool {
+        self.trigger_load.is_some_and(|load| load.trigger.is_pulse())
+    }
+
+    pub fn trigger(&self) -> Trigger {
+        self.trigger_load
+            .map_or(Trigger::Edge { slope: self.edge_slope, filter: self.scope.edge_filter }, |load| load.trigger)
     }
 
     fn check_initial(&self) -> Result<(), &'static str> {
@@ -152,7 +165,19 @@ impl Session {
         if range.bank_size() != view.cap {
             return Err("the capture range does not match the prepared view");
         }
-        self.scope.capture(io, range);
+        if let Some(load) = self.trigger_load {
+            if load.trigger.is_pulse() && view.rate > 500_000_000 {
+                return Err("pulse trigger is not covered above 500 MSa/s");
+            }
+            self.scope.with(io, |q| q.capture_with_trigger(range, Some((load, view.h.timebase_fs))));
+            // The first edge arm after pulse restores the whole edge profile. Subsequent
+            // edge-only captures take the same path as an acquisition started in Edge.
+            if !load.trigger.is_pulse() {
+                self.trigger_load = None;
+            }
+        } else {
+            self.scope.capture(io, range);
+        }
         self.phase = Phase::Armed(range, PerLanePoints(view.points));
         Ok(())
     }
@@ -207,7 +232,10 @@ impl Session {
 
     /// Keep ownership of the cleanup until the publisher has installed the checked, stopped snapshot.
     pub fn publish(&mut self, write: impl FnOnce(Scope) -> Result<(), String>) -> Result<(), String> {
-        if !matches!(self.phase, Phase::QuiesceRequested) || self.power != Power::CleanupRequired {
+        if !matches!(self.phase, Phase::QuiesceRequested)
+            || self.power != Power::CleanupRequired
+            || self.trigger_load.is_some()
+        {
             return Err("the session is not ready to publish a hand-over".into());
         }
         self.scope.check_handover()?;
@@ -288,6 +316,13 @@ impl Configured<'_> {
         let result = self.0.scope.change_input(io, afe, from, to);
         if result.is_err() {
             self.0.phase = Phase::Invalid;
+        } else if afe.channel == self.0.scope.channel() {
+            if let Some(load) = self.0.trigger_load.as_mut() {
+                let (s, cal, _) = to;
+                let v = s.vertical;
+                let gain = wpu_of(cal.record.gain, v.coupling, s.offset_nv, v.scale_nv).effective;
+                load.levels = load.trigger.filter().levels(s, gain).words();
+            }
         }
         result
     }
@@ -308,13 +343,24 @@ impl Configured<'_> {
     pub fn group_trigger(
         &mut self,
         io: &mut impl Io,
-        edge: (AnalogChannel, Slope, EdgeFilter),
+        (source, trigger): (AnalogChannel, Trigger),
         request: (&Horizontal, Processing),
         waves: GroupWaves,
         sweep: Sweep,
     ) -> Result<View, String> {
-        let view = self.0.scope.group_trigger(io, edge, request, waves, sweep)?;
+        let edge = match trigger {
+            Trigger::Edge { slope, filter } if self.0.trigger_load.is_none() => Some((slope, filter)),
+            _ => None,
+        };
+        let view = self.0.scope.group_trigger(io, (source, edge), request, waves, sweep)?;
         self.0.view = Some(view);
+        if let Some((slope, _)) = edge {
+            self.0.edge_slope = slope;
+        } else {
+            let lane = self.0.scope.shape.wire_lane(source).expect("checked active comparator");
+            let wave = waves[lane].expect("checked active waveform");
+            self.stage_trigger(trigger, &wave.settings, wave.wave.0.effective);
+        }
         Ok(view)
     }
 
@@ -330,12 +376,29 @@ impl Configured<'_> {
         Ok(view)
     }
 
-    pub fn slope(&mut self, io: &mut impl Io, slope: Slope) {
-        self.0.scope.slope(io, slope);
+    fn stage_trigger(&mut self, trigger: Trigger, settings: &Settings, gain: f64) {
+        let filter = trigger.filter();
+        self.0.trigger_load = Some(TriggerLoad { trigger, levels: filter.levels(settings, gain).words() });
+        self.0.scope.edge_filter = filter;
+        if let Trigger::Edge { slope, .. } = trigger {
+            self.0.edge_slope = slope;
+        }
     }
 
-    pub fn set_edge_filter(&mut self, io: &mut impl Io, filter: EdgeFilter, settings: &Settings, gain: f64) {
-        self.0.scope.set_edge_filter(io, filter, settings, gain);
+    /// Stage a checked pulse or edge restore for after the arm's last stop. A pulse
+    /// must be loaded on each arm until retention across stop is established.
+    /// An ordinary edge adjustment still follows the existing edge-only sequence.
+    pub fn set_trigger(&mut self, io: &mut impl Io, trigger: Trigger, (settings, gain): (&Settings, f64)) {
+        let filter = trigger.filter();
+        if trigger.is_pulse() || self.0.trigger_load.is_some() {
+            self.stage_trigger(trigger, settings, gain);
+        } else if let Trigger::Edge { slope, .. } = trigger {
+            self.0.scope.set_edge_filter(io, filter, settings, gain);
+            if self.0.edge_slope != slope {
+                self.0.scope.slope(io, slope);
+                self.0.edge_slope = slope;
+            }
+        }
     }
 
     pub fn set_holdoff(&mut self, io: &mut impl Io, time: i64, sweep: Sweep, view: &View) -> Result<(), &'static str> {
@@ -356,18 +419,18 @@ impl Configured<'_> {
 /// A configured handle can change the slope:
 ///
 /// ```
-/// use oos_hal::mho::{first_frame::{Configured, Io}, tpu::Slope};
-/// fn change(scope: &mut Configured<'_>, io: &mut impl Io) {
-///     scope.slope(io, Slope::Rising);
+/// use oos_hal::mho::first_frame::{Configured, Io, Settings, Trigger};
+/// fn change(scope: &mut Configured<'_>, io: &mut impl Io, trigger: Trigger, settings: &Settings) {
+///     scope.set_trigger(io, trigger, (settings, 1.0));
 /// }
 /// ```
 ///
 /// An armed handle has no such operation:
 ///
 /// ```compile_fail
-/// use oos_hal::mho::{first_frame::{Armed, Io}, tpu::Slope};
-/// fn change(scope: &mut Armed<'_>, io: &mut impl Io) {
-///     scope.slope(io, Slope::Rising);
+/// use oos_hal::mho::first_frame::{Armed, Io, Settings, Trigger};
+/// fn change(scope: &mut Armed<'_>, io: &mut impl Io, trigger: Trigger, settings: &Settings) {
+///     scope.set_trigger(io, trigger, (settings, 1.0));
 /// }
 /// ```
 pub struct Armed<'a> {
