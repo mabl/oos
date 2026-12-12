@@ -267,7 +267,7 @@ pub fn other_slope(
 /// record keeps it (`Record::peak`), and a stopped capture is read again by that (`Taken::of`), whatever the mode is
 /// now.
 pub fn frame_peak(f: &Frame, m: &Model) -> bool {
-    m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999
+    f.hw_peak.unwrap_or_else(|| m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999)
 }
 
 /// Whether frame `f`, taken under `m`, is point-sampled at any number of samples a point instead of folded into min/max
@@ -323,6 +323,19 @@ pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow
 /// samples.
 pub fn drawn_as_record(f: &Frame, m: &Model) -> bool {
     m.acq == AcqMode::HiRes || f.nominal_ti.is_some() || frame_peak(f, m)
+}
+
+/// Assign complete input pairs to half-open display spans, using nominal word positions.
+/// A magnified span with no complete pair draws one input pair, never interpolated words.
+fn peak_span(first: f64, step: f64, j: usize, len: usize) -> std::ops::Range<usize> {
+    let edge = |i| ((first / 2.0 + i as f64 * step).floor().max(0.0) as usize).min(len / 2);
+    let start = edge(j);
+    let end = edge(j + 1).max(start + 1).min(len / 2);
+    if first / 2.0 + (j + 1) as f64 * step <= 0.0 {
+        0..0
+    } else {
+        2 * start..2 * end
+    }
 }
 
 /// What the kept places of `places` were worked out for: `t_first`, `dt` and the sample interval as bits, and the
@@ -395,6 +408,7 @@ pub fn resample(
     let peak = taken.peak;
     let hires = m.acq == AcqMode::HiRes && !peak;
     let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
+    let hardware_peak = f.hw_peak == Some(true);
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -428,16 +442,21 @@ pub fn resample(
             // visible like on the stock display. One pass per pair.
             let mut out = vec![f32::NAN; n];
             // a Peak frame's span holds at least one minimum and one maximum, also with fewer samples than points
-            let per = if peak { per.max(1.0) } else { per };
+            let radius = if peak { per.max(1.0) } else { per };
             for j in 0..n.div_ceil(2) {
                 let xm = ti + (t_first + (2 * j) as f64 * dt + 0.5 * dt) / f.dt;
-                if xm < -per || xm >= v.len() as f64 + per {
-                    continue;
-                }
-                let a = (xm - per).max(0.0) as usize;
-                let b = ((xm + per).ceil() as usize).min(v.len());
+                let span = if hardware_peak {
+                    peak_span(ti + t_first / f.dt, per, j, v.len())
+                } else {
+                    if xm < -radius || xm >= v.len() as f64 + radius {
+                        continue;
+                    }
+                    let a = (xm - radius).max(0.0) as usize;
+                    let b = ((xm + radius).ceil() as usize).min(v.len());
+                    a.min(b)..b
+                };
                 let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for &y in v[a.min(b)..b].iter().filter(|y| y.is_finite()) {
+                for &y in v[span].iter().filter(|y| y.is_finite()) {
                     lo = lo.min(y);
                     hi = hi.max(y);
                 }
@@ -509,6 +528,17 @@ pub fn resample(
 mod tests {
     use super::*;
 
+    #[test]
+    fn own_peak_keeps_complete_pairs_at_their_nominal_indices_after_a_menu_change() {
+        let mut f = Frame { hw_peak: Some(true), envelope: true, dt: 1.0, ..Frame::default() };
+        f.ch[0] = vec![-4.0, 9.0, 2.0, 3.0, 4.0, 5.0];
+        let f = Arc::new(f);
+        let m = Model::default();
+        let r = resample(&f, &m, 6, 6.0, 0.0, 0.0, Taken::now(&f, &m, false));
+        assert!(r.peak && r.pairs);
+        assert_eq!(r.ch[0], f.ch[0]);
+    }
+
     /// Break it catches: the protocol trigger decoded the samples of a Peak detect frame as samples. They are minimum
     /// and maximum in turn, so no byte of a LIN frame was read and the record did not move to the field; read by the
     /// means of neighbours, as the decoder reads the record, the field is found.
@@ -538,6 +568,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            hw_peak: None,
             basic: Default::default(),
         };
         let window = n as f64 * dt;
@@ -622,6 +653,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            hw_peak: None,
             basic: Default::default(),
         });
         let rms = |v: &[f32]| (v.iter().map(|y| (y - 1.0) * (y - 1.0)).sum::<f32>() / v.len() as f32).sqrt();
@@ -670,6 +702,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            hw_peak: None,
             basic: Default::default(),
         };
         let r = to_record(&Arc::new(f), &m, 3600, window, -window / 2.0);
@@ -708,6 +741,7 @@ mod peak_detect {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            hw_peak: None,
             basic: Default::default(),
         });
         let window = m.time_per_div() as f64 * 10.0; // 2 ms > record: whole record on screen
@@ -917,6 +951,7 @@ mod bench {
                 fixed_ti: None,
                 nominal_ti: None,
                 hw_avg: false,
+                hw_peak: None,
                 basic: Default::default(),
             });
             let window = tdiv * 10.0;

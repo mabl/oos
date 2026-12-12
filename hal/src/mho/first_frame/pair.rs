@@ -221,12 +221,24 @@ impl Scope {
         waves: [Wave; 2],
         sweep: Sweep,
     ) -> Result<View, String> {
+        self.pair_trigger_mode(io, (source, slope, filter, settings), (h, Processing::Normal), waves, sweep)
+    }
+
+    /// Change the pair's trigger source while retaining the requested acquisition processing.
+    pub fn pair_trigger_mode(
+        &mut self,
+        io: &mut impl Io,
+        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
+        (h, processing): (&Horizontal, Processing),
+        waves: [Wave; 2],
+        sweep: Sweep,
+    ) -> Result<View, String> {
         if !self.pair() {
             return Err("unsupported trigger source for the CH1+CH4 pair".into());
         }
         let route = self.shape.with_trigger(source)?;
         let lane = route.wire_lane(source).expect("active trigger");
-        let v = view_for(h, true)?;
+        let v = view_for_mode(h, true, processing)?;
         check_before(&self.fpga, &[])?;
         let (a, b) = filter.levels(settings[lane], waves[lane].0.effective);
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bounded reads of an accepted stopped Normal record (docs/protocols/mho-acquisition.md).
+//! Bounded reads of an accepted stopped record (docs/protocols/mho-acquisition.md).
 //! Use ordinary framed playback so both screen and native reads keep the same delay setup;
 //! this is not the stock headerless export path, which selects different delay codes.
 
@@ -52,7 +52,8 @@ impl Scope {
     ) -> Result<Frame, String> {
         if self.fpga.s4004 & SCU_RUN != 0
             || slot >= view.cap.saturating_mul(2)
-            || view_for(&view.h, self.pair()).as_ref() != Ok(view)
+            || (self.s1004 & spu::PEAK != 0) != view.peak()
+            || view_for_mode(&view.h, self.pair(), view.processing).as_ref() != Ok(view)
         {
             return Err("the retained frame is not in a stopped capture bank".into());
         }

@@ -279,7 +279,7 @@ impl Ui {
         self.channel_view(c, memory).map(|(_, dt, t0)| (dt, t0))
     }
 
-    /// The MHO own path's deep record cannot fall back to the screen in a RAW read.
+    /// The MHO own path's deep or Peak record cannot fall back to the screen in a RAW read.
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_raw(
         &self,
@@ -287,12 +287,16 @@ impl Ui {
     ) -> Option<(&crate::board::HwShared, Option<crate::board::mho::retained::Record>)> {
         let crate::wave::Source::Hw { shared, .. } = &self.src else { return None };
         let g = crate::board::lock(shared);
+        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &r.frame);
         if !g.mho_raw.own
-            || (g.mho_raw.record.is_none() && g.frame.acq.1 <= 1_000_000 && mdepths()[self.m.mdepth].1 <= 1_000_000)
+            || (g.mho_raw.record.is_none()
+                && !frame.is_some_and(|f| f.hw_peak == Some(true))
+                && g.frame.acq.1 <= 1_000_000
+                && mdepths()[self.m.mdepth].1 <= 1_000_000)
         {
             return None;
         }
-        let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.seq);
+        let shown = frame.map(|f| f.seq);
         Some((
             shared,
             g.mho_raw

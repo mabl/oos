@@ -63,10 +63,13 @@ use super::{acq, afe_init};
 
 mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
+mod mode;
 mod pair;
 mod retained;
 pub use retained::check_retained_page;
 mod shape;
+#[cfg(test)]
+use shape::test_shape;
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 mod timing;
@@ -1232,15 +1235,7 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::RATE_COMPANION, 0);
         start::stray_low_rate(self.io, &mut self.s.fpga.adjust, self.s.shape.is_pair());
         self.r.fpga_writes += 1;
-        let code = if self.s.pair() && v.rate == 250_000_000 { 7 } else { delay_code(v.rate) };
-        let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
-        let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
-        self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
-        self.w(spu::ACQUISITION_DELAY, self.s.s1328);
-        self.w1004(self.s.s1004 & !(spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE));
-        self.w(spu::AVERAGE_PARAMETER, AVERAGE_COUNT.wrapping_sub(1).max(1));
-        self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
-        self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
+        self.configure_mode(v, lane_max);
         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
         self.w(spu::DEPTH, v.depth);
         self.w(spu::PRE, v.pre);
@@ -1641,10 +1636,22 @@ impl Scope {
         second: Option<Wave>,
         sweep: Sweep,
     ) -> Result<View, String> {
+        self.horizontal_for_mode(io, (h, Processing::Normal), first, second, sweep)
+    }
+
+    /// Apply a prepared horizontal setting with the requested processing.
+    pub fn horizontal_for_mode(
+        &mut self,
+        io: &mut impl Io,
+        (h, processing): (&Horizontal, Processing),
+        first: Wave,
+        second: Option<Wave>,
+        sweep: Sweep,
+    ) -> Result<View, String> {
         if self.pair() != second.is_some() {
             return Err("waveform settings do not match the capture mask".into());
         }
-        let v = view_for(h, self.pair())?;
+        let v = view_for_mode(h, self.pair(), processing)?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
@@ -1798,6 +1805,52 @@ impl Scope {
         })?;
         *afe = s;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod peak_tests {
+    use super::*;
+
+    #[test]
+    fn peak_delay_and_mode_follow_the_rate_and_restore_normal() {
+        let w = (wpu(1.0), Band::Full);
+        for pair in [false, true] {
+            for (timebase_fs, depth, rate, normal, peak_code) in [
+                (2_000_000_000, 10_000, 500_000_000, 6, if pair { 7 } else { 9 }),
+                (200_000_000_000, 10_000, 5_000_000, 13, 15),
+            ] {
+                let mut board = super::tests::Board::default();
+                let mut scope = Scope { shape: test_shape(pair, SingleChannel::Ch4), ..Scope::default() };
+                let h = Horizontal { timebase_fs, depth, ..FIRST_HORIZONTAL };
+                for peak in [false, true, false] {
+                    let processing = if peak { Processing::Peak } else { Processing::Normal };
+                    let v = scope
+                        .horizontal_for_mode(&mut board, (&h, processing), w, pair.then_some(w), Sweep::Auto)
+                        .unwrap();
+                    assert_eq!(v.rate, rate);
+                    let mode = super::tests::writes_to(&board, 0x1004).pop().unwrap();
+                    assert_eq!(mode & (spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE), u32::from(peak) << 1);
+                    let delay = super::tests::writes_to(&board, 0x1328).pop().unwrap();
+                    assert_eq!(delay, 0x10000 | (if peak { peak_code } else { normal }) << 4);
+                    assert_eq!(frame_bytes(v.points, scope.lanes()), 16 + (2 * v.points * scope.lanes()) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_stay_in_each_lane_and_frame() {
+        let mut bytes = Vec::new();
+        for words in [[1u16, 11, 2, 12, 3, 13, 4, 14], [21, 31, 22, 32, 23, 33, 24, 34]] {
+            bytes.extend([0u8; 16]);
+            bytes.extend(words.into_iter().flat_map(u16::to_le_bytes));
+        }
+        let frames = decode_lanes(&bytes, 2, 4, 2).unwrap();
+        assert_eq!(frames[0].pair_codes(), [vec![1, 2, 3, 4], vec![11, 12, 13, 14]]);
+        assert_eq!(frames[1].pair_codes(), [vec![21, 22, 23, 24], vec![31, 32, 33, 34]]);
+        bytes.pop();
+        assert!(decode_lanes(&bytes, 2, 4, 2).is_err());
     }
 }
 
@@ -2508,7 +2561,7 @@ mod tests {
     /// frames readable after `gate_after` polls of the gate (`frames` per capture, from the base written); answers a
     /// read of the stream with frames of a square wave (or `short` bytes fewer).
     #[derive(Default)]
-    struct Board {
+    pub(super) struct Board {
         log: Vec<(char, u32, u32)>,
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<(usize, u8)>,
@@ -2778,7 +2831,7 @@ mod tests {
         (r, res, fpga)
     }
 
-    fn writes_to(board: &Board, off: u32) -> Vec<u32> {
+    pub(super) fn writes_to(board: &Board, off: u32) -> Vec<u32> {
         board.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
     }
 

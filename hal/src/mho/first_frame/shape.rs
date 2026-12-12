@@ -171,3 +171,12 @@ impl AcquisitionShape {
         (0..self.lanes() as usize).filter_map(move |i| self.physical_input(i).map(|ch| (i, ch)))
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_shape(pair: bool, channel: AnalogChannel) -> AcquisitionShape {
+    if pair {
+        AcquisitionShape::Pair(PairRoute::new(PairInputs::Ch1Ch4, channel).expect("pair fixture uses CH1 or CH4"))
+    } else {
+        AcquisitionShape::Single(channel)
+    }
+}

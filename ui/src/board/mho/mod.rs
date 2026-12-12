@@ -44,6 +44,7 @@ pub struct Want {
     pub tdiv: f64,
     pub trig: Trig,
     pub peak: bool,
+    pub processing: oos_hal::mho::first_frame::Processing,
     pub depth: Option<(f64, u32)>,
     /// the logic analyser on, with its pods' thresholds in V (`hw::read_la`)
     pub la: Option<[f64; 2]>,
@@ -154,6 +155,7 @@ impl Board for Mho {
                 },
             },
             peak: m.acq == AcqMode::Peak,
+            processing: own_processing(m),
             la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
             auto: m.trig_mode == TrigMode::Auto,
             single: m.trig_mode == TrigMode::Single,
@@ -598,7 +600,10 @@ fn own_target_from(
             m.delay = (limit as f64 / 1e15) as f32 * m.delay.signum();
         }
     }
-    if pin(m.acq != AcqMode::Normal, "the acquisition mode") {
+    let processing = own_processing(m);
+    let covered = processing != ff::Processing::Normal
+        && at(m.tscale).is_some_and(|v| ff::view_for_mode(&v.h, pair, processing).is_ok());
+    if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
     if pin(m.trig_type != TrigType::Edge, "the trigger type") {
@@ -608,6 +613,14 @@ fn own_target_from(
         m.la.on = false;
     }
     back
+}
+
+fn own_processing(m: &Model) -> oos_hal::mho::first_frame::Processing {
+    use oos_hal::mho::first_frame::Processing;
+    match m.acq {
+        AcqMode::Peak => Processing::Peak,
+        _ => Processing::Normal,
+    }
 }
 
 fn edge_coupling(coupling: crate::model::TrigCoup) -> oos_hal::mho::first_frame::EdgeCoupling {
@@ -800,7 +813,6 @@ mod tests {
             "CH2",
             "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)",
             "the trigger type",
-            "the acquisition mode",
             "the logic analyser",
         ] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
@@ -808,6 +820,7 @@ mod tests {
         assert_eq!(m.slope, Slope::Fall);
         assert_eq!(m.trig_coupling(), TrigCoup::HfReject);
         assert!(m.trig_nrej);
+        assert_eq!(m.acq, AcqMode::Peak);
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }

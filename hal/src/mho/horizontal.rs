@@ -235,9 +235,26 @@ pub fn delay_code(rate: u64) -> u32 {
     }
 }
 
+/// Stock's Peak column for the covered one- and two-lane rates.
+pub fn peak_delay_code(rate: u64, pair: bool) -> u32 {
+    match (rate, pair) {
+        (500_000_000 | 250_000_000, false) => 9,
+        (500_000_000, true) => 7,
+        (250_000_000, true) => 10,
+        _ => 15,
+    }
+}
+
 /// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
 pub fn frame_bytes(points: u32, lanes: u32) -> usize {
     16 + 2 * points as usize * lanes as usize
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Processing {
+    #[default]
+    Normal,
+    Peak,
 }
 
 /// The view of a horizontal setting `h`, as the stock preparation computes it: the rate and sample period; the screen
@@ -249,6 +266,7 @@ pub fn frame_bytes(points: u32, lanes: u32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View {
     pub h: Horizontal,
+    pub processing: Processing,
     pub depth: u32,
     pub rate: u64,
     pub dt: i64,
@@ -265,6 +283,10 @@ pub struct View {
 }
 
 impl View {
+    pub fn peak(&self) -> bool {
+        self.processing == Processing::Peak
+    }
+
     /// The trigger point's sample in a frame: the pre-trigger points less the memory range's start.
     pub fn trigger_index(&self) -> u32 {
         self.pre.saturating_sub(self.memory_start) / self.compression
@@ -300,6 +322,12 @@ pub fn view(h: &Horizontal) -> Result<View, String> {
 
 /// Ordinary one- or two-lane view using the unextended Normal depth policy.
 pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
+    view_for_mode(h, pair, Processing::Normal)
+}
+
+/// Prepare the ordinary framed path. Peak window/transport admission is limited to complete
+/// pairs of uncompressed words; the behavior of Peak combined with compression is open.
+pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Result<View, String> {
     let (s, requested) = (h.timebase_fs, h.depth);
     if requested != AUTO_DEPTH && !supported_depth(requested, pair) {
         return Err(format!("the depth {} points is not covered for this lane count", depth_text(requested)));
@@ -359,11 +387,15 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
     let frames = run_frames(dt, s, d, lanes, cap);
     let compression = compression(pixel / dt);
     let points = (memory_length / compression) as u32;
+    if processing == Processing::Peak && (compression != 1 || memory_start % 2 != 0 || !points.is_multiple_of(2)) {
+        return Err(format!("{}: Peak requires an uncompressed window of complete pairs", what()));
+    }
     if frames as usize * frame_bytes(points, lanes) > READ_MAX {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
     Ok(View {
         h: *h,
+        processing,
         depth: d,
         rate,
         dt,
@@ -383,6 +415,14 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_does_not_inherit_the_normal_delay_column_or_compressed_window() {
+        assert_eq!([peak_delay_code(250_000_000, false), peak_delay_code(250_000_000, true)], [9, 10]);
+        let deep = Horizontal { timebase_fs: 20_000_000_000_000, depth: 10_000_000, delay_fs: 0 };
+        assert!(view_for(&deep, false).unwrap().compression > 1);
+        assert!(view_for_mode(&deep, false, Processing::Peak).is_err());
+    }
 
     const US: i64 = 1_000_000_000;
 

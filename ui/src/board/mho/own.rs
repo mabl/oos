@@ -110,6 +110,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
 /// the probe tip), the time base's step of the grid (None off it), the depth (None for Auto), the position in fs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
+    processing: ff::Processing,
     slope: Slope,
     filter: ff::EdgeFilter,
     scale_nv: Option<i64>,
@@ -166,6 +167,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     let w = g.want.as_ref()?;
     let want = |channel: usize| {
         w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| Wanted {
+            processing: w.processing,
             slope: w.trig.slope,
             filter: if !scope.pair() || c.ch == w.trig.ch { w.trig.filter } else { ff::EdgeFilter::default() },
             scale_nv: ff::grid_key(c.scale),
@@ -200,7 +202,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     if scope.pair() && w.own_seeded {
         a.other = want(ff::CHANNEL);
         a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
-        if w.chans.len() != 2 || a.vertical.is_none() || a.other.is_none() || w.peak || w.la.is_some() {
+        if w.chans.len() != 2 || a.vertical.is_none() || a.other.is_none() || w.la.is_some() {
             return None;
         }
     }
@@ -366,9 +368,9 @@ impl Own {
         let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
         let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
         let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-        let dt = ff::view_for(&h, self.scope.pair())?.dt;
+        let dt = ff::view_for_mode(&h, self.scope.pair(), w.processing)?.dt;
         let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
-        ff::view_for(&h, self.scope.pair())?;
+        ff::view_for_mode(&h, self.scope.pair(), w.processing)?;
         Ok(h)
     }
 
@@ -394,9 +396,10 @@ impl Own {
         let filter = if source_is_ch1 { a.filter } else { b.filter };
         let source_changed = self.scope.shape != request.shape;
         let slope_changed = self.slope != a.slope;
+        let horizontal_changed = h != self.view.h || a.processing != self.view.processing;
         let changed = first != self.settings
             || second != other.settings
-            || h != self.view.h
+            || horizontal_changed
             || source_changed
             || slope_changed
             || self.scope.edge_filter != filter;
@@ -430,10 +433,10 @@ impl Own {
         let (s, gain) =
             if source_is_ch1 { (&self.settings, first.0.effective) } else { (&other.settings, second.0.effective) };
         if source_changed {
-            self.view = self.scope.pair_trigger(
+            self.view = self.scope.pair_trigger_mode(
                 io,
                 (source, a.slope, filter, [&self.settings, &other.settings]),
-                &h,
+                (&h, a.processing),
                 [first, second],
                 self.settings.sweep,
             )?;
@@ -445,8 +448,9 @@ impl Own {
             }
         }
         self.slope = a.slope;
-        if h != self.view.h {
-            self.view = self.scope.horizontal_for(io, &h, first, Some(second), self.settings.sweep)?;
+        if horizontal_changed && !source_changed {
+            self.view =
+                self.scope.horizontal_for_mode(io, (&h, a.processing), first, Some(second), self.settings.sweep)?;
             self.bank = 0;
         }
         if changed {
@@ -475,7 +479,8 @@ impl Own {
                 return Ok(());
             }
         };
-        if to == self.settings && h == self.view.h && w.slope == self.slope && w.filter == self.scope.edge_filter {
+        let horizontal_changed = h != self.view.h || w.processing != self.view.processing;
+        if to == self.settings && !horizontal_changed && w.slope == self.slope && w.filter == self.scope.edge_filter {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -500,8 +505,9 @@ impl Own {
             self.scope.slope(io, w.slope);
             self.slope = w.slope;
         }
-        if h != self.view.h {
-            self.view = self.scope.horizontal(io, &h, &wpu, band, self.settings.sweep)?;
+        if horizontal_changed {
+            self.view =
+                self.scope.horizontal_for_mode(io, (&h, w.processing), (wpu, band), None, self.settings.sweep)?;
             self.bank = 0;
         }
         self.waiting = false;
@@ -528,7 +534,9 @@ impl Own {
         }
         match (a.vertical, now.vertical) {
             (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => (p.0, p.2, x.slope, x.filter) != (q.0, q.2, y.slope, y.filter),
+                (Ok(p), Ok(q)) => {
+                    (p.0, p.2, x.slope, x.filter, x.processing) != (q.0, q.2, y.slope, y.filter, y.processing)
+                }
                 _ => true,
             },
             _ => true,
@@ -567,7 +575,7 @@ impl Own {
         if let Some(other) = &self.other {
             scales[ff::CHANNEL] = Some(scale(other.settings, other.probe));
         }
-        lock(out).mho_raw.record = (v.depth > 1_000_000).then_some(retained::Record {
+        lock(out).mho_raw.record = (v.peak() || v.depth > 1_000_000).then_some(retained::Record {
             seq: self.seq,
             slot,
             depth: v.depth,
@@ -795,8 +803,10 @@ fn empty_frame(v: &ff::View) -> Frame {
     let trigger = v.transfer_trigger();
     Frame {
         dt: v.transfer_dt() as f64 / 1e15,
+        envelope: v.peak(),
+        hw_peak: Some(v.peak()),
         pre: v.trigger_index() as usize,
-        nominal_ti: (v.compression > 1 || !(0.0..v.points as f64).contains(&trigger)).then_some(trigger),
+        nominal_ti: (v.peak() || v.compression > 1 || !(0.0..v.points as f64).contains(&trigger)).then_some(trigger),
         acq: (v.rate as f64, v.depth as usize),
         ..Frame::default()
     }
@@ -1240,6 +1250,7 @@ mod tests {
             tdiv: 200e-6,
             trig: super::super::Trig { ch: 4, level: 0.0, slope: Slope::Rising, filter: ff::EdgeFilter::default() },
             peak: false,
+            processing: ff::Processing::Normal,
             depth: Some((5e6, 10_000)),
             la: None,
             auto,
@@ -1345,6 +1356,7 @@ mod tests {
     /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
+            processing: ff::Processing::Normal,
             slope: Slope::Rising,
             filter: ff::EdgeFilter::default(),
             scale_nv: Some(ff::SCALE_NV),

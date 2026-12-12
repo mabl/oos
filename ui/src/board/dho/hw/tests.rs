@@ -905,6 +905,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         fixed_ti: None,
         nominal_ti: None,
         hw_avg: false,
+        hw_peak: None,
         basic: Default::default(),
     };
     let r = to_record(&Arc::new(f), &m, 100, 1.0, -0.5);
