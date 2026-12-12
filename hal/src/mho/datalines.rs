@@ -255,67 +255,55 @@ pub struct RefWindow {
 
 /// The window of `line` in `grid` as `Rule::Reference` takes it; `None` when the line has none.
 pub fn reference(grid: &Grid, line: usize) -> Option<RefWindow> {
-    let bits = line_bits(grid, line);
-    let (mut set, mut clear, mut state, mut found) = (0usize, 0usize, 0u8, None);
-    for t in 1..TAPS {
-        let (cur, prev) = (bits[t], bits[t - 1]);
-        if cur && !prev {
-            if found.is_none() && clear >= MIN_RUN && state == 2 {
-                found = Some((clear, t));
-            }
-            state = 1;
-        }
-        if !cur && prev {
-            if found.is_none() && set >= MIN_RUN && state == 1 {
-                found = Some((set, t));
-            }
-            state = 2;
-        }
-        if cur {
-            set += 1;
-            clear = 0;
-        } else {
-            clear += 1;
-            set = 0;
-        }
-    }
-    let (width, end) = found?;
-    let centre = end - width.div_ceil(2);
-    Some(RefWindow { centre, value: bits[centre], first: end - width + 1, last: end - 1, width })
+    let (start, width, value) = bounded_runs(&line_bits(grid, line)).into_iter().find(|&(_, n, _)| n >= MIN_RUN)?;
+    Some(RefWindow { centre: start + width / 2, value, first: start + 1, last: start + width - 1, width })
 }
 
-/// Each line's tap in `grid` at the reference window `r`, per group of 14 lines (all of a group or none): a line whose
-/// bit at the window's middle is the window's takes the middle of its run there; else one whose bit at the window's
-/// `first` tap is takes its run from there on, ending half the reference's width before the run's end; else one whose
-/// bit at the `last` tap is takes the run that starts right after the middle (the middle itself when none does). A
-/// line with none of the three fails its whole group.
+/// The selected tap and the observed width of its contiguous run, including runs cut off by a scan boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub tap: u32,
+    pub width: usize,
+}
+
+/// Use the first matching probe (centre, left, right) to find its actual run. Keep stock's left-only tap if it
+/// belongs to that run, to avoid moving an already matching choice. Otherwise take the lower middle of the
+/// observed run. In particular, stock counts right-only matches from the centre, which can select a non-match.
+pub(super) fn select_window(grid: &Grid, line: usize, r: &RefWindow) -> Option<Window> {
+    let at = |t: usize| (grid[t] >> line & 1 != 0) == r.value;
+    let probe = [r.centre, r.first, r.last].into_iter().find(|&t| at(t))?;
+    let start = (0..probe).rev().take_while(|&t| at(t)).last().unwrap_or(probe);
+    let last = (probe + 1..TAPS).take_while(|&t| at(t)).last().unwrap_or(probe);
+    let middle = start + (last - start) / 2;
+    let left_choice = last.saturating_sub(r.width / 2);
+    let tap = if probe == r.first && (start..=last).contains(&left_choice) { left_choice } else { middle };
+    Some(Window { tap: tap as u32, width: last - start + 1 })
+}
+
+/// Stock's previous tap, for comparison in the start report only. Never used to apply a tap.
+pub(super) fn previous_tap(grid: &Grid, line: usize, r: &RefWindow) -> Option<usize> {
+    let at = |t: usize| (grid[t] >> line & 1 != 0) == r.value;
+    if !at(r.centre) && at(r.first) {
+        let last = (r.first..TAPS).take_while(|&t| at(t)).last()?;
+        return Some(last.saturating_sub(r.width / 2));
+    }
+    if !at(r.centre) && !at(r.last) {
+        return None;
+    }
+    let left = (0..=r.centre).rev().take_while(|&t| at(t)).count();
+    let right = (r.centre + 1..TAPS).take_while(|&t| at(t)).count();
+    Some((r.centre + right).saturating_sub((left + right) / 2))
+}
+
+/// Each group's taps at the reference window, or no taps for that group if any line misses all three probes.
 pub fn follow(grid: &Grid, r: &RefWindow) -> [Option<u32>; LINES] {
     let mut out = [None; LINES];
-    for g in 0..LINES / GROUP {
-        let mut taps = [0u32; GROUP];
-        let ok = (0..GROUP).all(|i| {
-            let bits = line_bits(grid, g * GROUP + i);
-            let hit = |t: usize| bits[t] == r.value;
-            let (centre, first) = (hit(r.centre), hit(r.first));
-            if !centre && !first && !hit(r.last) {
-                return false;
-            }
-            let v = if !centre && first {
-                let end = (r.first..TAPS).take_while(|&t| hit(t)).last().unwrap_or(r.first);
-                end as i64 - (r.width / 2) as i64
-            } else {
-                let left = (0..=r.centre).rev().take_while(|&t| hit(t)).count();
-                let right = (r.centre + 1..TAPS).take_while(|&t| hit(t)).count();
-                let end = if right > 0 { r.centre + right } else { r.centre };
-                end as i64 - ((left + right) / 2) as i64
-            };
-            taps[i] = v.max(0) as u32;
-            true
-        });
-        if ok {
-            for (i, t) in taps.iter().enumerate() {
-                out[g * GROUP + i] = Some(*t);
-            }
+    for (g, group) in out.as_chunks_mut::<GROUP>().0.iter_mut().enumerate() {
+        for (i, t) in group.iter_mut().enumerate() {
+            *t = select_window(grid, g * GROUP + i, r).map(|w| w.tap);
+        }
+        if group.contains(&None) {
+            group.fill(None);
         }
     }
     out
@@ -1431,6 +1419,34 @@ mod tests {
         }
         assert!(follow(&h, &w).iter().all(|t| t.is_none()));
         assert_eq!(nearest(&h, &w, 1), [22; GROUP]);
+    }
+
+    #[test]
+    fn probes_select_contiguous_runs_of_either_polarity() {
+        let grid = |in_run: &dyn Fn(usize) -> bool, polarity| {
+            std::array::from_fn(|t| if in_run(t) == polarity { (1 << LINES) - 1 } else { 0 })
+        };
+        for polarity in [false, true] {
+            let r = reference(&grid(&|t| (8..20).contains(&t), polarity), REF_LINE).unwrap();
+            for (lo, hi, old, tap) in [
+                (17, 25, Some(14), Some(20)),
+                (9, 11, Some(4), Some(9)),
+                (8, 9, None, None),        // The reference probes its second tap, not its first.
+                (0, 10, Some(3), Some(3)), // Keep a valid left-only tap in a censored run.
+                (19, 32, Some(14), Some(25)),
+                (8, 20, Some(13), Some(13)),
+                (0, 0, None, None),
+            ] {
+                let g = grid(&|t| (lo..hi).contains(&t), polarity);
+                assert_eq!(previous_tap(&g, 0, &r), old);
+                assert_eq!(select_window(&g, 0, &r), tap.map(|tap| Window { tap, width: hi - lo }));
+                assert_eq!(follow(&g, &r), [tap; LINES]);
+            }
+            let eyes = |t| (8..11).contains(&t) || (13..16).contains(&t) || (18..21).contains(&t);
+            assert_eq!(select_window(&grid(&eyes, polarity), 0, &r), Some(Window { tap: 14, width: 3 }));
+            let side_eyes = |t| (8..11).contains(&t) || (18..21).contains(&t);
+            assert_eq!(select_window(&grid(&side_eyes, polarity), 0, &r), Some(Window { tap: 9, width: 3 }));
+        }
     }
 
     // Break it catches: the group bit or the one-hot mask of a line wrong, the load not ended, the ADC select field or

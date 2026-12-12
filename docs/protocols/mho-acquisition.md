@@ -248,8 +248,11 @@ After the front ends the stock start writes the ADCs (step 12; the order below i
    (0x1024, 0x1028, combined by adding the low halfwords, the second shifted by 14); both ADCs to data mode 4;
 7. **the taps**: the reference is the first run of ADC 0's feedback bit 2 that has a change at each end and is at
    least 9 taps wide; for each group of 14 lines (two per ADC) every line must hold the reference's level at its
-   center, left or right tap, and takes the last matching tap less half the window (the stock window search); per ADC
-   its selection, then each line's tap (three writes); OOS then checks every line at its tap (below, "What OOS adds");
+   center, left or right tap, in that order. The left probe is the second tap of the reference. The first matching
+   probe selects its contiguous run, and the tap is the lower middle of that run unless a left-only match can keep
+   stock's tap inside the run. Stock's right-only search can select a tap outside the run by counting from the
+   centre. Per ADC the start writes its selection and each line's tap (three writes), then checks every line at its
+   applied tap (below, "What OOS adds"). The selection correction has synthetic coverage only;
 8. **the core alignment** (0x1014's configuration byte 0x14, data mode 4, a synchronization; per ADC the alignment
    word 0x1020 disabled; per ADC four observations from 0x1030 at 0x1014 bits 9:8 = 0 to 3; selections from bytes 0
    and 2 of the first, each modulo 4, a 2 that has a larger code than the other ADC's becoming 4 everywhere; per ADC

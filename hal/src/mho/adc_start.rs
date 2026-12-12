@@ -805,62 +805,38 @@ pub fn feedback(r1024: u32, r1028: u32) -> u32 {
     (r1024 & 0xffff).wrapping_add((r1028 & 0xffff) << 14)
 }
 
-/// Stock's reference search on bit `bit` of 32 feedback words: the first run of one level with a change at each
-/// end (a run at
-/// either end of the scan does not count) and at least `datalines::MIN_RUN` wide. None without one.
+/// The shared reference search on bit `bit` of the feedback, with start's report vocabulary.
 pub fn reference(words: &[u32; TAPS], bit: u32) -> Option<Reference> {
-    let bits: Vec<bool> = words.iter().map(|w| w >> bit & 1 != 0).collect();
-    let edges: Vec<usize> = (1..TAPS).filter(|&i| bits[i] != bits[i - 1]).collect();
-    edges.windows(2).find_map(|p| {
-        let (start, end) = (p[0], p[1]);
-        let width = end - start;
-        (width >= dl::MIN_RUN).then(|| {
-            let center = end - width.div_ceil(2);
-            Reference { center, polarity: bits[center], left: start + 1, right: end - 1, width, end }
-        })
+    let r = dl::reference(words, bit as usize)?;
+    Some(Reference {
+        center: r.centre,
+        polarity: r.value,
+        left: r.first,
+        right: r.last,
+        width: r.width,
+        end: r.last + 1,
     })
 }
 
-/// A line's tap and the window it was taken from: the reference's width (left-only) or the count of matching taps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub tap: u32,
-    pub width: usize,
+impl Reference {
+    fn probes(self) -> dl::RefWindow {
+        dl::RefWindow {
+            centre: self.center,
+            value: self.polarity,
+            first: self.left,
+            last: self.right,
+            width: self.width,
+        }
+    }
 }
 
-/// Stock's window search for the 14 lines from bit `base` (0 or 14) of 32 feedback words, against `r`: each line must
-/// hold the reference's level at its center, else its left, else its right; a line with none fails the group, which
-/// then gives no tap at all. A center match (and a right-only one) counts back from the center and forward from the
-/// next tap; a left-only one forward from the left. The tap is the last matching tap less half the window (the
-/// reference's width for left-only, the count otherwise), at least 0. Err names the first line that fails.
+pub use dl::Window;
+
+/// Pick taps for the 14 lines starting at bit `base` (0 or 14). Err names the first line that fails the probes.
 pub fn windows(words: &[u32; TAPS], base: usize, r: &Reference) -> Result<[Window; GROUP], usize> {
     let mut taps = [Window { tap: 0, width: 0 }; GROUP];
     for (i, tap) in taps.iter_mut().enumerate() {
-        let line = base + i;
-        let bits: Vec<bool> = words.iter().map(|w| w >> line & 1 != 0).collect();
-        let at = |t: usize| bits[t] == r.polarity;
-        if !(at(r.center) || at(r.left) || at(r.right)) {
-            return Err(line);
-        }
-        let left_only = !at(r.center) && at(r.left);
-        let (mut last, mut count) = (if left_only { r.left } else { r.center }, 0usize);
-        if !left_only {
-            for t in (0..=r.center).rev() {
-                if !at(t) {
-                    break;
-                }
-                count += 1;
-            }
-        }
-        for t in (if left_only { r.left } else { r.center + 1 })..TAPS {
-            if !at(t) {
-                break;
-            }
-            count += 1;
-            last = t;
-        }
-        let width = if left_only { r.width } else { count };
-        *tap = Window { tap: last.saturating_sub(width / 2) as u32, width };
+        *tap = dl::select_window(words, base + i, &r.probes()).ok_or(base + i)?;
     }
     Ok(taps)
 }
@@ -898,6 +874,25 @@ pub struct Lines {
     pub taps: [[Option<[Window; GROUP]>; 2]; UNITS],
 }
 
+impl Lines {
+    /// Old and selected taps from the same scan for the bench log. A refused group has no selected tap.
+    fn tap_comparison(&self) -> impl Iterator<Item = String> + '_ {
+        self.reference.into_iter().flat_map(|r| {
+            self.reads.iter().zip(&self.taps).enumerate().map(move |(u, (scan, taps))| {
+                let grid = scan.map(|(a, b)| feedback(a, b));
+                let pairs: Vec<_> = (0..LINES)
+                    .map(|i| {
+                        let old = dl::previous_tap(&grid, i, &r.probes());
+                        let new = taps[i / GROUP].map(|group| group[i % GROUP].tap as usize);
+                        let show = |tap: Option<usize>| tap.map_or("-".into(), |tap| tap.to_string());
+                        format!("{}/{}", show(old), show(new))
+                    })
+                    .collect();
+                format!("ADC {u} taps old/new, lines 0 to 27: {}", pairs.join(" "))
+            })
+        })
+    }
+}
 /// The check of every line at its applied tap (`line_check`): per unit the reads of 0x1024 and 0x1028, and per line
 /// whether its feedback bit holds the reference's level.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1524,6 +1519,7 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
         out.push(format!("SYNC delay: ADC 0 code {}, ADC 1 code {}", a, c));
     }
     if let Some(l) = &r.lines {
+        out.extend(l.tap_comparison());
         if let Some(rf) = l.reference {
             out.push(format!(
                 "data lines: reference on ADC 0's feedback bit 2: {} run of {} taps from {} to {} (center {})",
@@ -2499,17 +2495,16 @@ mod tests {
         assert_eq!((last.1, last.2), (0x43, 0), "the last write clears core 6 of ADC 1, not core 7");
     }
 
-    // Break it catches: the window search taking the longest eye, the right-only branch counted from the right, a
-    // left-only tap from the count, a group that writes part of its taps.
     #[test]
-    fn the_window_search_is_stocks() {
+    fn startup_window_search_uses_the_matching_run() {
         // fixed tap patterns: a reference from highs 8..=19
         let run_of = |lo: u32, hi: u32| -> [u32; TAPS] {
             std::array::from_fn(|t| if (lo..hi).contains(&(t as u32)) { 0x3fff } else { 0 })
         };
         let r = reference(&run_of(8, 20), 2).unwrap();
         assert_eq!(r, Reference { center: 14, polarity: true, left: 9, right: 19, width: 12, end: 20 });
-        for (lo, hi, tap) in [(8, 20, Some(13)), (15, 20, Some(17)), (18, 22, Some(14)), (8, 13, Some(6)), (0, 0, None)]
+        for (lo, hi, tap) in
+            [(8, 20, Some(13)), (15, 20, Some(17)), (18, 22, Some(19)), (8, 13, Some(10)), (0, 0, None)]
         {
             assert_eq!(
                 windows(&run_of(lo, hi), 0, &r).ok().map(|g| g.map(|w| w.tap)),
@@ -2650,6 +2645,9 @@ mod tests {
         let lines = r.lines.unwrap();
         assert_eq!(lines.taps[1][1].unwrap()[13].tap, 15);
         assert_eq!(lines.taps[0][0].unwrap()[3].tap, 14);
+        let comparisons: Vec<_> = lines.tap_comparison().collect();
+        assert!(comparisons[0].contains("13/13 13/13 13/13 14/14"));
+        assert!(comparisons[1].ends_with("13/13 15/15"));
         for u in 0..UNITS {
             for l in 0..LINES {
                 let tap = match (u, l) {
@@ -2922,8 +2920,7 @@ mod tests {
         assert!(!never.log.iter().any(|x| x.0 == 'w' && x.1 == DDR_STATUS), "no block-RAM selection");
     }
 
-    // Break it catches: the S4 window taken from the width the tap was chosen with (a left-only match takes the
-    // reference's), not the line's own run at its tap; a tap off the run counted.
+    // Measure the line's own run at its tap, including a narrower left-only run.
     #[test]
     fn the_s4_window_is_each_lines_own_run_at_its_tap() {
         let w: [u32; TAPS] = std::array::from_fn(|t| if (8..13).contains(&t) { 1 } else { 0 });
@@ -2939,8 +2936,8 @@ mod tests {
         });
         let r = reference(&words, 2).unwrap();
         let g = windows(&words, 0, &r).unwrap();
-        assert_eq!(g[5].width, 12, "chosen with the reference's width");
-        assert_eq!(run_at(&words, 5, g[5].tap, r.polarity), 0, "its own run does not reach its tap");
+        assert_eq!(g[5].width, 5);
+        assert_eq!(run_at(&words, 5, g[5].tap, r.polarity), 5);
         let mut board = Board::new();
         let st = started(&mut board);
         assert_eq!(applied_runs(st.lines.as_ref().unwrap()), [Some(12), Some(12)]);
