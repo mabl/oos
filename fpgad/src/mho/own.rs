@@ -359,7 +359,7 @@ fn inputs(
     let (mode0, adc_from) = bu::cal_adc(&dirs)?;
     println!("mho-start: {}: passed, its mode-0 fields within their ranges", adc_from);
     if let Some(ch4) = &other {
-        println!("mho-start: CH4 at the same scale: bank {} record {}", ch4.selection.bank, ch4.selection.slot);
+        println!("mho-start: CH4 at the same scale: bank {} record {}", ch4.selection().bank, ch4.selection().slot);
     }
     let (words, source) = bu::clock_source(code, super::opt(args, "--clock-table"), table)?;
     files.push(adc_from);
@@ -452,7 +452,7 @@ fn start(
         (status & ff::spu::SWEEP_STATUS_NORMAL != 0) as u8
     );
     let e = step("hand-over");
-    let front = i.cal.selection.channel;
+    let front = i.cal.selection().channel;
     let selected = if ch == front { &i.cal } else { i.pair.as_ref().expect("active trigger") };
     let other = i.pair.as_ref().map(|cal| if ch == front { cal } else { &i.cal });
     let state = handover::State {
@@ -460,14 +460,14 @@ fn start(
         serial: i.serial,
         hw_code: i.code,
         model: i.model.clone(),
-        selector: i.cal.selection.selector,
+        selector: i.cal.selection().selector,
         cal: i.files.clone(),
         settings: i.settings,
         horizontal: i.horizontal,
         gain: ff::wpu(selected.record.gain).effective,
         dac: ff::OffsetDac::of(selected),
         extra_cal: std::array::from_fn(|c| {
-            other.filter(|cal| cal.selection.channel == c)
+            other.filter(|cal| cal.selection().channel == c)
                 .map(|cal| (ff::wpu(cal.record.gain).effective, ff::OffsetDac::of(cal)))
         }),
         scope: *scope,
@@ -514,7 +514,7 @@ fn first_target(
             &i.horizontal,
             (shadows, fpga),
             &mut words,
-            &cal.mode3,
+            cal.pair_adc()?,
         )?;
         let mut all = afe_words(chips, &[], ch);
         for (c, channel) in ff::PAIR_CHANNELS.into_iter().enumerate() {

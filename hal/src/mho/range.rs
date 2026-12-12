@@ -7,8 +7,8 @@
 //! filter flags of the bandwidth. `first_frame` composes the first target and every later change of CH4's vertical
 //! setting from them (and re-exports them). Read from the unit's files only; nothing here touches the board.
 
-use super::adc_start::{self as start, Mode0};
-use super::first_frame::{spu, AfeOp, OffsetDac, CHANNEL, SCALE_NV};
+use super::adc_start::{self as start, PairMode, SingleMode};
+use super::first_frame::{spu, AfeOp, AnalogChannel, OffsetDac, CHANNEL, SCALE_NV};
 use super::{afe_init, calfiles};
 use crate::dho::afe::Rec;
 
@@ -97,7 +97,7 @@ pub fn nominal_offset_limit_nv(scale_nv: i64) -> i64 {
 /// The checked calibration inputs of a vertical setting (`Book::cal`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cal {
-    pub selection: calfiles::Selection,
+    pub(super) selection: calfiles::Selection,
     pub record: Rec,
     /// The offset DAC's volts per count for CH4 at the record's input-gain selector (`cal_lsb.hex`).
     pub lsb: f64,
@@ -106,10 +106,34 @@ pub struct Cal {
     /// input gain (`cal_afe_bandwidth.hex`, `bandwidth_at`: two words for input 0, five for inputs 1 to 3, the rest 0).
     pub zero: [u32; 7],
     pub bandwidth: [u32; 5],
-    pub mode3: Mode0,
+    pub(super) adc: ChannelAdc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ChannelAdc {
+    Single(SingleMode),
+    Pair(PairMode),
 }
 
 impl Cal {
+    pub fn selection(&self) -> &calfiles::Selection {
+        &self.selection
+    }
+
+    pub fn pair_adc(&self) -> Result<&PairMode, &'static str> {
+        match &self.adc {
+            ChannelAdc::Pair(mode) => Ok(mode),
+            ChannelAdc::Single(_) => Err("the calibration is not for the CH1+CH4 ADC mode"),
+        }
+    }
+
+    pub(super) fn single_adc(&self, channel: AnalogChannel) -> Result<&SingleMode, &'static str> {
+        match &self.adc {
+            ChannelAdc::Single(mode) if mode.channel() == channel => Ok(mode),
+            _ => Err("the calibration is not for the selected single-channel ADC mode"),
+        }
+    }
+
     /// Validate the raw record for this coupling, including when a cached GND record is reused for DC or AC.
     pub fn check_gain(&self, coupling: Coupling) -> Result<(), &'static str> {
         check_wave_gain(self.record.gain, coupling)
@@ -230,7 +254,7 @@ pub struct Book {
     lsb: [Option<f64>; 4],
     zero: Vec<u32>,
     bandwidth: Vec<u32>,
-    mode3: Mode0,
+    adc: ChannelAdc,
 }
 
 /// The bank of CH4's records a bandwidth selects at `scale_nv` and the selector (2 for the 20 MHz limit, else the
@@ -269,8 +293,8 @@ pub fn channel_book(
     if channel >= 4 {
         return Err("not an analog channel index".into());
     }
-    let mode = start::mode_fields(adc, channel as u8)?;
-    vertical_book(vertical, lsb, zero, bandwidth, model, channel, mode)
+    let mode = start::mode_fields(adc, AnalogChannel::from_index(channel)?)?;
+    vertical_book(vertical, lsb, zero, bandwidth, model, channel, ChannelAdc::Single(mode))
 }
 
 /// Both vertical calibration books from the same checked payloads. Validate only the ADC
@@ -283,7 +307,7 @@ pub fn pair_books(
     adc: &[u8],
     model: u32,
 ) -> Result<[Book; 2], String> {
-    let mode = start::ch1_ch4_fields(adc)?;
+    let mode = ChannelAdc::Pair(start::pair_fields(adc, super::first_frame::PairInputs::Ch1Ch4)?);
     let a = vertical_book(vertical, lsb, zero, bandwidth, model, 0, mode.clone())?;
     let b = vertical_book(vertical, lsb, zero, bandwidth, model, CHANNEL, mode)?;
     Ok([a, b])
@@ -296,7 +320,7 @@ fn vertical_book(
     bandwidth: &[u8],
     model: u32,
     channel: usize,
-    mode3: Mode0,
+    adc: ChannelAdc,
 ) -> Result<Book, String> {
     let bank = |band: Band| -> Result<Vec<Rec>, String> {
         let b = calfiles::bank(band_selector(model, band, SCALE_MIN_NV), false);
@@ -318,7 +342,7 @@ fn vertical_book(
     let zero = words(zero, channel * zero::BLOCK, zero::BLOCK / 4, "cal_afe_zero.hex")?;
     let bandwidth = words(bandwidth, channel * BANDWIDTH_BLOCK, BANDWIDTH_BLOCK / 4, "cal_afe_bandwidth.hex")?;
     let lsb = std::array::from_fn(|k| calfiles::lsb(lsb, false, channel, k));
-    Ok(Book { model, channel, records, lsb, zero, bandwidth, mode3 })
+    Ok(Book { model, channel, records, lsb, zero, bandwidth, adc })
 }
 
 impl Book {
@@ -379,7 +403,7 @@ impl Book {
         let (bw_at, bw_n) = bandwidth_at(input as usize);
         let mut bandwidth = [0u32; 5];
         bandwidth[..bw_n].copy_from_slice(&self.bandwidth[bw_at / 4..bw_at / 4 + bw_n]);
-        let c = Cal { selection, record, lsb, zero, bandwidth, mode3: self.mode3.clone() };
+        let c = Cal { selection, record, lsb, zero, bandwidth, adc: self.adc.clone() };
         OffsetDac::of(&c).check().map_err(|e| format!("cal_vertical.hex and cal_lsb.hex: {}: {}", at, e))?;
         Ok(c)
     }

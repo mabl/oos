@@ -1912,7 +1912,7 @@ mod tests {
         );
         let to = o.book.cal(&ff::Vertical { scale_nv: 100_000_000, ..ff::FIRST }).unwrap();
         assert_eq!(b.afe.last(), Some(&(ff::CHANNEL, 0x28, ff::OffsetDac::of(&to).code(0))));
-        assert_eq!((o.settings.vertical.scale_nv, o.cal.selection.slot), (100_000_000, to.selection.slot));
+        assert_eq!((o.settings.vertical.scale_nv, o.cal.selection().slot), (100_000_000, to.selection().slot));
         assert_eq!(o.afe[0x28], ff::OffsetDac::of(&to).code(0));
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
         let last_afe = b.log.iter().rposition(|x| x.0 == 'a').unwrap();

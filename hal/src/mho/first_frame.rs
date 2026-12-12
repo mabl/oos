@@ -56,7 +56,7 @@
 //! **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides), with 0x4020 written 0: its stock
 //! word (`spu::SCU_MASK_OFF`) has not run.
 
-use super::adc_start::{self as start, Fpga, Mode0, Shadows};
+use super::adc_start::{self as start, Fpga, PairMode, Shadows, SingleMode};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
@@ -1156,14 +1156,8 @@ impl<I: Io> Seq<'_, I> {
     }
 
     /// Apply the selected single-channel ADC mode at the prepared rate (bypass branch), then census 4 when asked.
-    fn adc_mode(&mut self, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
-        let mut fpga = self.s.fpga;
-        let done = if self.s.pair() {
-            start::apply_ch1_ch4(&mut *self.io, s, &mut fpga, m3)?
-        } else {
-            start::apply_single_mode(&mut *self.io, s, &mut fpga, self.s.channel().index(), m3)?
-        };
-        self.s.fpga = fpga;
+    fn single_adc(&mut self, s: &mut Shadows, mode: &SingleMode, census: bool) -> Result<(), String> {
+        let done = start::apply_single_mode(self.io, s, &mut self.s.fpga, mode)?;
         self.r.fpga_writes += done.fpga_writes;
         self.r.mode3 = Some(done);
         // census 4 (OOS's addition, read only): the ADCs as the channel mode leaves them, before anything is armed
@@ -1840,6 +1834,7 @@ fn configure_first_target<I: Io>(
     census: bool,
 ) -> Result<View, String> {
     let channel = SingleChannel::from_index(cal.selection.channel)?;
+    let adc = cal.single_adc(channel)?;
     seq.s.shape = AcquisitionShape::Single(channel);
     seq.r.channel = channel;
     let v = view(h)?;
@@ -1863,7 +1858,7 @@ fn configure_first_target<I: Io>(
     seq.tail();
     seq.bracketed(&ops)?;
     seq.trigger(levels.0, levels.1, settings.sweep, h.timebase_fs);
-    seq.adc_mode(shadows, &cal.mode3, census)?;
+    seq.single_adc(shadows, adc, census)?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
     seq.configuration(&v, (w, settings.vertical.band), None, inversion);
     seq.scu(settings.sweep, h.timebase_fs);
@@ -2097,14 +2092,18 @@ mod tests {
             lsb: 1e-4,
             zero: [1, 0x155, 0x2a, 0x11, 0x22, 0x33, 0x44],
             bandwidth: [0x123, 0x0ff, 0, 0, 0],
-            mode3: Mode0 {
-                offsets: [5; 16],
-                gains: [-3; 16],
-                clocks: [90; 8],
-                refs: [20, 21],
-                delay: [400, 2, 0, 0],
-                fine_gain: [2; 16],
-            },
+            adc: ChannelAdc::Single(SingleMode::fixture(SingleChannel::Ch4, test_adc_fields())),
+        }
+    }
+
+    fn test_adc_fields() -> start::Mode0 {
+        start::Mode0 {
+            offsets: [5; 16],
+            gains: [-3; 16],
+            clocks: [90; 8],
+            refs: [20, 21],
+            delay: [400, 2, 0, 0],
+            fine_gain: [2; 16],
         }
     }
 
@@ -2400,7 +2399,7 @@ mod tests {
                 assert_eq!(c.lsb, 1e-4 * (ch + 1) as f64);
                 assert_eq!(c.zero[0], ((zero::BLOCK * ch + zero::at(0, 1).unwrap().0) / 4) as u32);
                 assert_eq!(c.bandwidth[0], 0x100 + ((BANDWIDTH_BLOCK * ch + bandwidth_at(0).0) / 4) as u32);
-                assert_eq!(c.mode3.offsets[0], ch as i16);
+                assert!(c.single_adc(SingleChannel::from_index(ch).unwrap()).is_ok());
             }
         }
         assert!(channel_book(&p[0], &p[1], &p[2], &p[3], &p[4], 17, 4).is_err());
@@ -3050,6 +3049,8 @@ mod tests {
             let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
             let mut cal = test_cal();
             cal.selection.channel = ch;
+            cal.adc =
+                ChannelAdc::Single(SingleMode::fixture(SingleChannel::from_index(ch).unwrap(), test_adc_fields()));
             let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
             let s = settings();
             let (mut scope, v) = start(
@@ -3132,13 +3133,14 @@ mod tests {
         b.record.zero += 100;
         let mut afe = [shadows(), shadows()];
         let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
+        let mode = PairMode::fixture(PairInputs::Ch1Ch4, test_adc_fields());
         let (mut scope, v) = start_pair(
             &mut io,
             (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]),
             &h,
             (&mut adc, &mut fpga),
             &mut afe,
-            &a.mode3,
+            &mode,
         )
         .unwrap();
         assert_eq!((v.rate, v.q, v.points, v.trigger_index()), (500_000_000, 1024, 10_000, 5000));
@@ -3182,7 +3184,7 @@ mod tests {
         scope
             .pair_trigger(
                 &mut io,
-                (SingleChannel::Ch4, crate::mho::tpu::Slope::Rising, EdgeFilter::default(), [&s1, &s4]),
+                (AnalogChannel::Ch4, crate::mho::tpu::Slope::Rising, EdgeFilter::default(), [&s1, &s4]),
                 &h,
                 waves,
                 s1.sweep,

@@ -152,11 +152,11 @@ impl<I: Io> Seq<'_, I> {
 /// records are in physical channel order. Publish no scope or AFE state on a failure.
 pub fn start_pair(
     io: &mut impl Io,
-    (source, channels): (SingleChannel, [(&Cal, &Settings); 2]),
+    (source, channels): (AnalogChannel, [(&Cal, &Settings); 2]),
     h: &Horizontal,
     adc: (&mut Shadows, &mut Fpga),
     afe: &mut [[u16; 0x40]; 2],
-    mode: &Mode0,
+    mode: &PairMode,
 ) -> Result<(Scope, View), String> {
     let lane = PAIR_CHANNELS
         .iter()
@@ -192,7 +192,7 @@ pub fn start_pair(
     let settings = channels[lane].1;
     let (x, y) = levels(settings, waves[lane].0.effective);
     seq.trigger(x, y, settings.sweep, h.timebase_fs);
-    seq.adc_mode(adc.0, mode, false)?;
+    start::apply_pair(seq.io, adc.0, &mut seq.s.fpga, mode)?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
     seq.configuration(&v, first, Some(second), inversion);
     seq.scu(settings.sweep, h.timebase_fs);
@@ -219,12 +219,12 @@ impl Scope {
     pub fn pair_trigger(
         &mut self,
         io: &mut impl Io,
-        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
+        (channel, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
         h: &Horizontal,
         waves: [Wave; 2],
         sweep: Sweep,
     ) -> Result<View, String> {
-        self.pair_trigger_mode(io, (source, slope, filter, settings), (h, Processing::Normal), waves, sweep)
+        self.pair_trigger_mode(io, (channel, slope, filter, settings), (h, Processing::Normal), waves, sweep)
     }
 
     /// Change the pair's trigger source while retaining the requested acquisition processing.

@@ -79,7 +79,7 @@ fn steps_for(until: &str) -> Option<Vec<&'static str>> {
 
 /// The options of a run, checked (`options`).
 struct Opts<'a> {
-    channel: ff::SingleChannel,
+    channel: ff::AnalogChannel,
     code: u32,
     until: &'a str,
     plan: Vec<&'static str>,
@@ -115,7 +115,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
     let channel = if until == "first-frame" {
         first_frame_channel(args).map_err(fail)?
     } else {
-        ff::SingleChannel::Ch1
+        ff::AnalogChannel::Ch1
     };
     let overrides = afe_overrides(args, until == "first-frame", channel).map_err(fail)?;
     if twice && until != "census" {
@@ -142,7 +142,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
     Ok(Opts { code, until, plan, twice, values, settings, overrides, repeat, line_check_us, channel })
 }
 
-fn first_frame_channel(args: &[String]) -> Result<ff::SingleChannel, String> {
+fn first_frame_channel(args: &[String]) -> Result<ff::AnalogChannel, String> {
     use oos_hal::mho::start_inputs;
     if args.iter().filter(|arg| *arg == "--channel").count() > 1 {
         return Err("--channel given twice".into());
@@ -856,7 +856,7 @@ pub(super) fn offset_level(args: &[String], sweep: ff::Sweep, vertical: ff::Vert
 
 /// The bench overrides of the front-end words from `--afe-words FILE` (`first_frame::parse_overrides`), read and
 /// checked before anything is switched on; none without the option, which needs `--until first-frame`.
-fn afe_overrides(args: &[String], acquires: bool, channel: ff::SingleChannel) -> Result<ff::Overrides, String> {
+fn afe_overrides(args: &[String], acquires: bool, channel: ff::AnalogChannel) -> Result<ff::Overrides, String> {
     match super::opt(args, "--afe-words") {
         None => Ok(ff::Overrides::default()),
         Some(_) if !acquires => Err("--afe-words needs --until first-frame".into()),
@@ -910,7 +910,7 @@ fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<St
 /// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
 /// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
 /// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
-pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str], channel: ff::SingleChannel) -> Result<(ff::Cal, String), String> {
+pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str], channel: ff::AnalogChannel) -> Result<(ff::Cal, String), String> {
     first_frame_files(model, dirs, &ff::FIRST, channel.index()).map(|(c, what, _, _)| (c, what))
 }
 
@@ -992,8 +992,8 @@ pub(super) fn first_frame_files_for(
         from.join(", "),
         channel + 1,
         vertical.scale_nv as f64 / 1e6,
-        c.selection.bank,
-        c.selection.slot
+        c.selection().bank,
+        c.selection().slot
     );
     Ok(FirstFrameFiles { first: c, other, description: what, model: name, paths: from })
 }
@@ -1085,7 +1085,7 @@ fn first_frame_step(
     overrides: &ff::Overrides,
 ) -> Result<(), String> {
     let (s, frames) = settings;
-    let channel = cal.selection.channel + 1;
+    let channel = cal.selection().channel + 1;
     if overrides.writes() > 0 || overrides.gear.is_some() {
         println!(
             "bringup: bench overrides of the front-end words (--afe-words): {} before the range, {} after it, gear {}",
@@ -1882,13 +1882,13 @@ mod tests {
         std::fs::write(&good, "pre 2e 003f 000b\n").unwrap();
         std::fs::write(&bad, "pre 08 ffff 0\n").unwrap();
         let p = |f: &std::path::Path| f.to_str().unwrap().to_string();
-        assert_eq!(afe_overrides(&a(&[]), false, ff::SingleChannel::Ch4), Ok(ff::Overrides::default()));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, ff::SingleChannel::Ch4)
+        assert_eq!(afe_overrides(&a(&[]), false, ff::AnalogChannel::Ch4), Ok(ff::Overrides::default()));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, ff::AnalogChannel::Ch4)
             .unwrap_err()
             .contains("needs --until first-frame"));
-        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, ff::SingleChannel::Ch4).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
-        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, ff::SingleChannel::Ch4).unwrap_err().contains("override line 1"));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, ff::SingleChannel::Ch4).is_err());
+        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, ff::AnalogChannel::Ch4).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
+        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, ff::AnalogChannel::Ch4).unwrap_err().contains("override line 1"));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, ff::AnalogChannel::Ch4).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(code_stats(&[10, 10, 10]), "min 10 max 10 mean 10.0 sd 0.0");
     }
@@ -1919,14 +1919,14 @@ mod tests {
         for n in ["cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"] {
             write(n, &vec![0u8; size(n)]);
         }
-        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], ff::SingleChannel::Ch4).unwrap();
-        assert_eq!((c.selection.slot, c.record.gain), (430, 1.25));
+        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], ff::AnalogChannel::Ch4).unwrap();
+        assert_eq!((c.selection().slot, c.record.gain), (430, 1.25));
         assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
-        let e = first_frame_inputs(Some("MHO934"), &[&d], ff::SingleChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO934"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
         assert!(e.contains("bank 2 record 430 holds another key"), "the MHO934's bank: {}", e);
-        assert!(first_frame_inputs(Some("XYZ"), &[&d], ff::SingleChannel::Ch4).is_err());
+        assert!(first_frame_inputs(Some("XYZ"), &[&d], ff::AnalogChannel::Ch4).is_err());
         std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
-        let e = first_frame_inputs(Some("MHO984"), &[&d], ff::SingleChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO984"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
         assert!(e.starts_with("no cal_lsb.hex passed"), "{}", e);
         let _ = std::fs::remove_dir_all(&dir);
     }
