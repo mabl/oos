@@ -26,6 +26,9 @@ use oos_hal::dho::gpio::Line;
 use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
 use std::time::{Duration, Instant};
 
+mod fpga;
+pub(super) use fpga::fpga;
+
 /// The quiet report of the start at boot (`mho-start --own`, whose report `oos-mho-live` keeps in /oos, where
 /// `oos-mho-report` collects it for posting): set, the steps print no word read from the ADCs, no tap, SYNC code or
 /// line run, and no census word; counts, pass or fail and the registers' addresses only (the own start adds its margin
@@ -525,65 +528,6 @@ pub(super) fn clock(words: &[u32], source: &str) -> Result<(), String> {
 /// The line's level for the log: 0 or 1, `?` when it cannot be read.
 fn level(l: &Line) -> String {
     l.get().map_or_else(|e| format!("? ({})", e), |v| (v as u8).to_string())
-}
-
-/// Waits up to `ms` for line `l` to read `level` (a line that cannot be read waits until the time is up).
-fn wait(l: &Line, level: bool, ms: u64) -> bool {
-    let t = Instant::now();
-    while l.get().ok() != Some(level) {
-        if t.elapsed() > Duration::from_millis(ms) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
-}
-
-/// The FPGA in slave serial mode (Xilinx UG470): PROGRAM_B low, INIT_B high again, the bitstream over spi5, then
-/// DONE. Then the 5 s the stock script waits.
-pub(super) fn fpga(image: &str) -> Result<(), String> {
-    use std::io::Write;
-    let path = format!("{}/{}", b::FPGA_DIR, image);
-    let file = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))?;
-    let (part, data) = b::bit_payload(&file).map_err(|e| format!("{}: {}", path, e))?;
-    println!("bringup: {} for part {:?}, {} bytes", path, part, data.len());
-    let e = |e: std::io::Error| e.to_string();
-    // a second run: the FPGA must not reconfigure behind a bound endpoint
-    crate::pcie::pcie_down().map_err(e)?;
-    let init = Line::input(b::line::INIT_B).map_err(e)?;
-    let done = Line::input(b::line::DONE).map_err(e)?;
-    println!("bringup: before: INIT_B {} DONE {}", level(&init), level(&done));
-    let prog = Line::output(b::line::PROGRAM_B, false).map_err(e)?;
-    std::thread::sleep(Duration::from_millis(1));
-    if !wait(&init, false, 100) {
-        println!("bringup: INIT_B did not go low with PROGRAM_B low (going on)");
-    }
-    prog.set(true).map_err(e)?;
-    if !wait(&init, true, 1000) {
-        return Err("INIT_B stayed low after PROGRAM_B: the FPGA is not ready for its image (supply?)".into());
-    }
-    let mut spi = std::fs::OpenOptions::new()
-        .write(true)
-        .open(b::FPGA_SPI)
-        .map_err(|e| format!("{}: {} (spidevs here: {})", b::FPGA_SPI, e, spidevs()))?;
-    let t = Instant::now();
-    for c in data.chunks(b::SPI_CHUNK) {
-        spi.write_all(c).map_err(|e| format!("{}: {}", b::FPGA_SPI, e))?;
-    }
-    println!(
-        "bringup: image sent in {:.1} s; INIT_B {} DONE {}",
-        t.elapsed().as_secs_f32(),
-        level(&init),
-        level(&done)
-    );
-    // extra clocks for the start-up sequence
-    let _ = spi.write_all(&[0xff; 64]);
-    if !wait(&done, true, 1000) {
-        return Err(format!("DONE stayed low (INIT_B {}: low means a CRC error in the stream)", level(&init)));
-    }
-    println!("bringup: DONE high, waiting 5 s as the stock system does");
-    std::thread::sleep(Duration::from_secs(5));
-    Ok(())
 }
 
 /// The spidevs there are and the controller each belongs to (spi5 of the RK3399 is ff200000.spi), for the error when
