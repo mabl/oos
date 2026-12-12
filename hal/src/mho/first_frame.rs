@@ -62,7 +62,7 @@ pub use super::range::*;
 use super::{acq, afe_init};
 
 mod edge;
-pub use edge::{EdgeCoupling, EdgeFilter};
+pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
 mod fir;
 mod mode;
 mod pair;
@@ -226,19 +226,6 @@ pub fn increment(scale: i64) -> f32 {
     (base * m as f32) / n as f32
 }
 
-/// The trigger comparator's code of `nv`.
-pub fn level_code(nv: i64, scale: i64, gain: f64) -> u32 {
-    let x = 32768.0 + ((nv as f64 * 7500.0) / scale as f64) / gain;
-    (x as u32).clamp(1, 65534)
-}
-
-/// The level words of bank A and bank B of an edge (types other than 2 and 8: bank A direction 1, bank B direction
-/// 0) at centre `centre` with the noise width `delta`.
-pub fn level_words(centre: i64, delta: i64, scale: i64, gain: f64) -> (u32, u32) {
-    let c = |nv: i64| level_code(nv, scale, gain);
-    (c(centre) | c(centre.wrapping_sub(delta)) << 16, c(centre.wrapping_add(delta)) | c(centre) << 16)
-}
-
 /// The noise width in nV: `FCVTZS64(f32(scale) * width)`.
 pub fn noise_delta(scale: i64, width: f32) -> i64 {
     (scale as f32 * width) as i64
@@ -247,7 +234,7 @@ pub fn noise_delta(scale: i64, width: f32) -> i64 {
 /// The level words of the setting's edge with the waveform gain's effective gain `gain`: centred on the level plus the
 /// offset (the comparator compares codes, whose ground the offset moves), with the default DC filter and noise off.
 pub fn levels(s: &Settings, gain: f64) -> (u32, u32) {
-    EdgeFilter::default().levels(s, gain)
+    EdgeFilter::default().levels(s, gain).words()
 }
 
 /// The trigger level's range at the offset `offset_nv` and the scale `scale_nv`, nV at the input: `LEVEL_LIMIT_TENTHS`
@@ -1641,7 +1628,7 @@ impl Scope {
         }
         self.edge_filter.coupling.check(s, dac.limit_nv())?;
         let code = dac.code(s.offset_nv);
-        let (a, b) = self.edge_filter.levels(s, gain);
+        let (a, b) = self.edge_filter.levels(s, gain).words();
         self.with(io, |q| {
             q.bracketed(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])?;
             q.levels(a, b);
@@ -1659,7 +1646,7 @@ impl Scope {
         s: &Settings,
     ) -> Result<(u32, u32), String> {
         self.edge_filter.coupling.check(s, limit_nv)?;
-        let (a, b) = self.edge_filter.levels(s, gain);
+        let (a, b) = self.edge_filter.levels(s, gain).words();
         self.with(io, |q| q.levels(a, b));
         Ok((a, b))
     }
@@ -1740,10 +1727,11 @@ impl Scope {
         check_before(&self.fpga, &ops)?;
         let w_from = wpu_of(from_cal.record.gain, vf.coupling, from.offset_nv, vf.scale_nv);
         let w_to = wpu_of(to_cal.record.gain, vt.coupling, to.offset_nv, vt.scale_nv);
-        let (a, b) = filter.levels(to, w_to.effective);
+        let (a, b) = filter.levels(to, w_to.effective).words();
         let dac_written = ops.iter().any(|o| matches!(o, AfeOp::Write(OFFSET_DAC, _)));
         let old_filter = if channel == self.channel() { self.edge_filter } else { EdgeFilter::default() };
-        let level_words = filter == old_filter && (dac_written || (a, b) != filter.levels(from, w_from.effective));
+        let level_words =
+            filter == old_filter && (dac_written || (a, b) != filter.levels(from, w_from.effective).words());
         self.with(io, |q| {
             q.bracketed_for(channel, &ops)?;
             if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
@@ -2077,10 +2065,10 @@ mod tests {
     fn the_trigger_levels_are_the_formulas() {
         let d = noise_delta(SCALE_NV, NOISE_OFF_DIV);
         assert_eq!(d, 15_000_001);
-        assert_eq!(level_words(0, d, SCALE_NV, 1.0), (0x7735_8000, 0x8000_88ca));
-        assert_eq!(level_words(0, d, SCALE_NV, 1.01816), (0x775e_8000, 0x8000_88a1));
-        assert_eq!(level_code(-1_000_000_000, SCALE_NV, 1.0), 1, "saturated at 0, then 1");
-        assert_eq!(level_code(1_000_000_000, SCALE_NV, 1.0), 65_534);
+        assert_eq!(level_words(0, d, SCALE_NV, 1.0).words(), (0x7735_8000, 0x8000_88ca));
+        assert_eq!(level_words(0, d, SCALE_NV, 1.01816).words(), (0x775e_8000, 0x8000_88a1));
+        assert_eq!(level_code(-1_000_000_000, SCALE_NV, 1.0).word, 1, "saturated at 0, then 1");
+        assert_eq!(level_code(1_000_000_000, SCALE_NV, 1.0).word, 65_534);
     }
 
     /// OOS's front-end image after a set-up with made-up efuse words, as the bring-up leaves CH4.

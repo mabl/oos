@@ -3,7 +3,55 @@
 
 //! The own start's edge filter selection and calibrated comparator levels.
 
-use super::{level_limits, level_words, noise_delta, on_grid, trig, Io, Scope, Seq, Settings, NOISE_OFF_DIV};
+use super::{level_limits, noise_delta, on_grid, trig, Io, Scope, Seq, Settings, NOISE_OFF_DIV};
+
+/// Which stock comparator limit changed the requested integral code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelClip {
+    Low,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelCode {
+    pub word: u32,
+    pub clip: Option<LevelClip>,
+}
+
+/// Quantize as stock does, but report when its clamp changes the code.
+pub fn level_code(nv: i64, scale: i64, gain: f64) -> LevelCode {
+    let code = (32768.0 + ((nv as f64 * 7500.0) / scale as f64) / gain) as u32;
+    let clip = match code {
+        0 => Some(LevelClip::Low),
+        65535.. => Some(LevelClip::High),
+        _ => None,
+    };
+    LevelCode { word: code.clamp(1, 65534), clip }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComparatorLevels {
+    pub lower: LevelCode,
+    pub centre: LevelCode,
+    pub upper: LevelCode,
+}
+
+impl ComparatorLevels {
+    pub fn clipped(self) -> bool {
+        [self.lower, self.centre, self.upper].iter().any(|c| c.clip.is_some())
+    }
+
+    /// Bank A direction 1, bank B direction 0, as in the stock edge words.
+    pub fn words(self) -> (u32, u32) {
+        (self.centre.word | self.lower.word << 16, self.upper.word | self.centre.word << 16)
+    }
+}
+
+/// The three comparator codes at `centre` with hysteresis `delta`.
+pub fn level_words(centre: i64, delta: i64, scale: i64, gain: f64) -> ComparatorLevels {
+    let c = |nv| level_code(nv, scale, gain);
+    ComparatorLevels { lower: c(centre.wrapping_sub(delta)), centre: c(centre), upper: c(centre.wrapping_add(delta)) }
+}
 
 /// Trigger-path coupling, independent of the front-end coupling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,7 +136,8 @@ impl EdgeFilter {
         }
     }
 
-    pub(super) fn levels(self, s: &Settings, gain: f64) -> (u32, u32) {
+    /// Report clipping separately from the voltage-window check; retain the stock words even when clipped.
+    pub fn levels(self, s: &Settings, gain: f64) -> ComparatorLevels {
         let centre = s.level_nv.wrapping_add(self.coupling.comparator_offset(s.offset_nv));
         let scale = s.vertical.scale_nv;
         level_words(centre, noise_delta(scale, self.width(scale)), scale, gain)
@@ -137,8 +186,50 @@ impl Scope {
                 q.edge_bypass();
                 q.edge_iir();
             }
-            let (a, b) = filter.levels(settings, gain);
+            let (a, b) = filter.levels(settings, gain).words();
             q.levels(a, b);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mho::first_frame::{Sweep, FIRST};
+
+    #[test]
+    fn clipping_is_distinct_from_the_endpoint_word() {
+        let scale = 75_000_000; // 10,000 nV per code at gain 1
+        let offset = 5_000_000;
+        for coupling in [EdgeCoupling::Dc, EdgeCoupling::Ac] {
+            for noise_reject in [false, true] {
+                let filter = EdgeFilter { coupling, noise_reject };
+                let result = |centre| {
+                    let settings = Settings {
+                        offset_nv: offset,
+                        level_nv: centre - if coupling == EdgeCoupling::Dc { offset } else { 0 },
+                        sweep: Sweep::Auto,
+                        vertical: super::super::Vertical { scale_nv: scale, ..FIRST },
+                    };
+                    filter.levels(&settings, 1.0)
+                };
+                let d = noise_delta(scale, filter.width(scale));
+                for (word, sign, clip) in [(1, -1, LevelClip::Low), (65534, 1, LevelClip::High)] {
+                    let centre_end = (i64::from(word) - 32768) * 10_000;
+                    let saturated = LevelCode { word, clip: Some(clip) };
+                    let in_range = LevelCode { word, clip: None };
+                    assert_eq!(result(centre_end).centre, in_range);
+                    assert_eq!(result(centre_end + sign * 10_000).centre, saturated);
+                    let near = centre_end - sign * d;
+                    let threshold = |r: ComparatorLevels| if sign < 0 { r.lower } else { r.upper };
+                    assert_eq!(threshold(result(near)), in_range);
+                    assert!(!result(near).clipped());
+                    let next = result(near + sign * 10_000);
+                    assert_eq!(next.centre.clip, None);
+                    assert_eq!(threshold(next), saturated);
+                    assert!(next.clipped());
+                }
+            }
+        }
     }
 }

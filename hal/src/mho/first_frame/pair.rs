@@ -245,13 +245,13 @@ impl Scope {
         let lane = route.wire_lane(source).expect("active trigger");
         let v = view_for_mode(h, true, processing)?;
         check_before(&self.fpga, &[])?;
-        let (a, b) = filter.levels(settings[lane], waves[lane].0.effective);
+        let (a, b) = filter.levels(settings[lane], waves[lane].0.effective).words();
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
             // The previous bank is dormant, not cleared: restore its default edge words at its own vertical setting.
             if q.s.channel() != source && q.s.edge_filter != EdgeFilter::default() {
                 let prev = 1 - lane;
-                let (old_a, old_b) = EdgeFilter::default().levels(settings[prev], waves[prev].0.effective);
+                let (old_a, old_b) = EdgeFilter::default().levels(settings[prev], waves[prev].0.effective).words();
                 q.levels(old_a, old_b);
             }
             q.s.shape = route;
