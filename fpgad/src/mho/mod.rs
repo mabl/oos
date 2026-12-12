@@ -119,12 +119,13 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
 }
 
 /// The options of the commands here that take a value.
-const VALUED: [&str; 21] = [
+const VALUED: [&str; 22] = [
     "--hw-code",
     "--repeat",
     "--line-check-seconds",
     "--scale-mv",
     "--channel",
+    "--trigger-channel",
     "--offset-mv",
     "--level-mv",
     "--timebase-ns",
@@ -157,11 +158,13 @@ fn missing_value(args: &[String]) -> Option<&str> {
 /// rather than run at the default CH4.
 fn channel_refusal(cmd: &str, args: &[String]) -> Option<&'static str> {
     let has = |k: &str| args.iter().any(|a| a == k);
-    if args.iter().any(|a| a.starts_with("--channel=")) {
+    if args.iter().any(|a| a.starts_with("--channel=") || a.starts_with("--trigger-channel=")) {
         return Some("--channel takes its value as the next word, not after =");
     }
-    (has("--channel") && !(cmd == "mho-start" && has("--own") && !has("--snapshot") && !has("--power-off") || cmd == "bringup" && opt(args, "--until") == Some("first-frame")))
-        .then_some("--channel is only for mho-start --own and its --check")
+    let own = cmd == "mho-start" && has("--own") && !has("--snapshot") && !has("--power-off");
+    let first = cmd == "bringup" && opt(args, "--until") == Some("first-frame");
+    ((has("--channel") && !(own || first)) || (has("--trigger-channel") && !own))
+        .then_some("--channel is only for mho-start --own or bringup --until first-frame")
 }
 
 /// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
@@ -180,7 +183,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
         "help" | "--help" | "-h" => {
             println!(
                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
-                 [--census-twice] [--repeat N] [--channel N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--channel 1-4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N] [--check] [--yes]` OOS's own start of the board for the screen \
+                 [--census-twice] [--repeat N] [--channel N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--channel 1-4|1,4 [--trigger-channel N]] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N] [--check] [--yes]` OOS's own start of the board for the screen \
                  (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
                  first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
@@ -248,7 +251,7 @@ mod tests {
         assert_eq!(r("mho-start", &["--own", "--yes"]), None, "no channel: the default");
         assert_eq!(r("mho-start", &["--snapshot", "f", "--yes"]), None);
         assert_eq!(r("bringup", &["--hw-code", "3"]), None);
-        let only = Some("--channel is only for mho-start --own and its --check");
+        let only = Some("--channel is only for mho-start --own or bringup --until first-frame");
         assert_eq!(r("mho-start", &["--own", "--power-off", "--channel", "2", "--yes"]), only);
         assert_eq!(r("mho-start", &["--own", "--snapshot", "f", "--channel", "2"]), only);
         assert_eq!(r("mho-start", &["--snapshot", "f", "--channel", "2"]), only);

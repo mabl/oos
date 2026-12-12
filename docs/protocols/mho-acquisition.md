@@ -541,6 +541,45 @@ path. **Verified on the unit** (an MHO984, hardware code 3, warm, without overri
 written 0 (its stock word 0x6000 has not run on a unit). `--afe-words` has not run as committed (the A/B that found
 the filter path used a scratch build of it).
 
+### CH1+CH4 with the own start
+
+The pair uses physical mask `0x9` and two acquisition lanes. The stock rate
+divider uses the pair's lane maximum of 2 GSa/s. OOS admits prepared rates up
+to 500 MSa/s and Normal acquisition only. The stock unextended Normal depth
+cap is 50M points per lane; OOS supports 1k, 10k, 100k and 1M subject to the
+same view, sample-rate and single-read bounds as the single-input path.
+Record depth and transmit counts are per lane; allocation and capture size
+account for both lanes. Each frame has one 16-byte header followed by pairs
+of little-endian 16-bit words in stock software order: CH1, CH4 at each
+sample index. The selected comparator does not change this order.
+
+Each input's range, gear, zero corrections, offset DAC and level words come
+from its own record. The two low and two high coarse-gain bytes and the
+two low and two high filter flags belong to CH1 and CH4 respectively. Main
+and zoom waveform gains and offsets instead repeat in CH1, CH4, CH1, CH4
+order. The startup puts the rising-edge comparator on CH1. A source change
+updates the selected input's level pairs, comparator route and trigger IIR
+source, then reruns the acquisition and horizontal timing pass while stopped.
+The timing pass uses the new trigger source and the requested time base, even
+when the capture mask stays the same.
+
+The board term is split by signed truncation on a four-point grid (1 ns).
+The channel-delay port for two lanes divides the coarse part by two points
+(500 ps) and adds 240. The main waveform's separate coarse selectors 1 and 2
+both take zero. With no channel or probe deskew the packed channel-delay word
+is `0x00f000f0` for either source. Main fine-delay selectors 1 and 2 take
+residuals of 0 / −250 ps for CH1 trigger and +250 ps / 0 for CH4 trigger.
+OOS rounds `(7*dt + post_fine + residual) / dt` to the nearest sample, with
+ties away from zero. At centred 10k, the post-fine delay is zero, so either
+source gives codes 7/7 at 500, 50 and 10 MSa/s. Stock truncates, giving 7/6
+with CH1 triggering. On unit 2 (2026-12-11), OOS using stock's truncation
+showed a one-sample change in live lane alignment at 50 MSa/s when the
+trigger source changed. Single-input fine codes retain truncation.
+
+The board honors the same lock, stopped-write and failure cleanup rules as
+the single-input start. Synthetic tests exercise the layout and channel
+mapping. The rounded codes have not been verified on hardware (G-ACQ-26).
+
 ## 2. Register window and read-out stream
 
 The same devices as on the DHO800/DHO900 (acquisition-start.md, section "read rules"):

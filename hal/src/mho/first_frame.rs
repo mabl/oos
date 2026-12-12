@@ -60,9 +60,13 @@ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
+
+mod pair;
 mod shape;
+use pair::{pair_filter_mask, pair_filters};
+pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use shape::AnalogChannel as SingleChannel;
-pub use shape::{AcquisitionShape, AnalogChannel};
+pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 
 /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
 /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
@@ -508,7 +512,11 @@ pub struct Frame {
 
 /// The `n` frames of a read of exactly `n * frame_bytes(points, 1)` bytes; Err for another length.
 pub fn decode(bytes: &[u8], n: usize, points: u32) -> Result<Vec<Frame>, String> {
-    let size = frame_bytes(points, 1);
+    decode_lanes(bytes, n, points, LANES)
+}
+
+fn decode_lanes(bytes: &[u8], n: usize, points: u32, lanes: u32) -> Result<Vec<Frame>, String> {
+    let size = frame_bytes(points, lanes);
     if bytes.len() != n * size {
         return Err(format!("the read returned {} bytes, not the {} of {} frame(s)", bytes.len(), n * size, n));
     }
@@ -1050,11 +1058,6 @@ impl<I: Io> Seq<'_, I> {
         self.s.s1154 = v;
         self.w(spu::INTERPOLATION, v);
     }
-    fn w1574(&mut self, v: u32) {
-        self.s.fpga.adjust = v;
-        self.w(start::ADJUST, v);
-    }
-
     /// The start's tail after the ADC start (three steps the stock start makes next):
     /// the hardware-version word read; the four AFE offsets 0x1418 to 0x1424 at midscale 0x8000; the bit-range
     /// programming of 0x1014 again; 0x4008 written three times: LA acquisition off, LA processing off, analog
@@ -1072,11 +1075,11 @@ impl<I: Io> Seq<'_, I> {
     }
 
     /// CH4's front end: the operations of `afe_input`, the brackets on the one 0x1000 shadow.
-    fn front_end(&mut self, ops: &[AfeOp]) -> Result<(), String> {
+    fn front_end(&mut self, channel: SingleChannel, ops: &[AfeOp]) -> Result<(), String> {
         if self.s.fpga.s1000 & BRACKET != 0 {
             return Err("0x1000 bit 8 is set before the front end's bracket".into());
         }
-        let ch = self.s.channel().index();
+        let ch = channel.index();
         for op in ops {
             match *op {
                 AfeOp::Write(reg, v) => {
@@ -1101,8 +1104,12 @@ impl<I: Io> Seq<'_, I> {
 
     /// `front_end` of `ops`; after a failure with 0x1000's bit 8 left set, 0x1000 written back as before them.
     fn bracketed(&mut self, ops: &[AfeOp]) -> Result<(), String> {
+        self.bracketed_for(self.s.channel(), ops)
+    }
+
+    fn bracketed_for(&mut self, channel: SingleChannel, ops: &[AfeOp]) -> Result<(), String> {
         let before = self.s.fpga.s1000;
-        self.front_end(ops).map_err(|e| {
+        self.front_end(channel, ops).map_err(|e| {
             if self.s.fpga.s1000 != before {
                 self.w1000(before);
                 format!("{}; the bracket closed again", e)
@@ -1166,8 +1173,12 @@ impl<I: Io> Seq<'_, I> {
 
     /// CH4's level pairs, bank A then bank B (`level_words`), as the stock system sets a level.
     fn levels(&mut self, a: u32, b: u32) {
+        self.levels_for(self.s.channel(), a, b);
+    }
+
+    fn levels_for(&mut self, channel: SingleChannel, a: u32, b: u32) {
         // The four comparator banks are not contiguous: CH1/2 precede the extended CH3/4 banks.
-        let bank_a = self.s.channel().comparator_a();
+        let bank_a = channel.comparator_a();
         self.w(bank_a, a);
         self.w(bank_a + 4, b);
     }
@@ -1186,7 +1197,11 @@ impl<I: Io> Seq<'_, I> {
     /// Apply the selected single-channel ADC mode at the prepared rate (bypass branch), then census 4 when asked.
     fn adc_mode(&mut self, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
         let mut fpga = self.s.fpga;
-        let done = start::apply_single_mode(&mut *self.io, s, &mut fpga, self.s.channel().index(), m3)?;
+        let done = if self.s.pair() {
+            start::apply_ch1_ch4(&mut *self.io, s, &mut fpga, m3)?
+        } else {
+            start::apply_single_mode(&mut *self.io, s, &mut fpga, self.s.channel().index(), m3)?
+        };
         self.s.fpga = fpga;
         self.r.fpga_writes += done.fpga_writes;
         self.r.mode3 = Some(done);
@@ -1201,7 +1216,7 @@ impl<I: Io> Seq<'_, I> {
     /// `w`, the mask unit off and the system words, in the stock order (timing preparation, acquisition control, sample
     /// processing), with the lane filter flags of `band` and the lane inversion flags `inversion` (all four with the
     /// hardware-version word's inverting value).
-    fn configuration(&mut self, v: &View, w: &Wpu, band: Band, inversion: u32) {
+    fn configuration(&mut self, v: &View, wave: Wave, other: Option<Wave>, inversion: u32) {
         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
@@ -1209,29 +1224,26 @@ impl<I: Io> Seq<'_, I> {
         self.w1004(self.s.s1004 | spu::ADC_ORDERING);
         self.w4008(self.s.s4008 | ANALOG_PROCESSING);
         self.w4008(self.s.s4008 & !LA_PROCESSING);
-        let average_sinc = if v.rate < LANE_MAX_RATE / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
+        let lane_max = if self.s.pair() { PAIR_LANE_MAX_RATE } else { LANE_MAX_RATE };
+        let average_sinc = if v.rate < lane_max / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
         self.w1004((self.s.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
-        let ch = self.s.channel().index();
-        let (coarse, residual) = single_residuals(self.s.channel());
-        let channel_delay = channel_delay_code(coarse[ch]) << spu::CHANNEL_DELAY_HIGH_SHIFT;
-        self.s.s1080 = (self.s.s1080 & spu::CHANNEL_DELAY_LOW) | channel_delay;
-        self.w(spu::CHANNEL_DELAY[0], self.s.s1080);
-        self.w(spu::CHANNEL_DELAY[1], self.s.s1084);
+        let residual = self.channel_delays();
         self.w1000(self.s.fpga.s1000 | PREPROCESSING_RESET);
         self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
         self.w1004((self.s.s1004 & !spu::INVERSION) | (inversion << spu::INVERSION_SHIFT & spu::INVERSION));
-        self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filter_flags(band));
+        let filters = other.map_or(filter_flags(wave.1), |(_, band)| pair_filters(wave.1, band));
+        self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filters);
         let (control, low) = if v.rate > spu::LOW_RATE_BASE {
-            (spu::HIGH_RATE_PATH | (LANE_MAX_RATE / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
+            (spu::HIGH_RATE_PATH | (lane_max / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
         } else {
             (0, (spu::LOW_RATE_BASE / v.rate) as u32)
         };
         self.w(spu::RATE, control);
         self.w(spu::RATE_LOW, low);
         self.w(spu::RATE_COMPANION, 0);
-        self.w1574(self.s.fpga.adjust | start::OFFSET_BYPASS);
-        self.io.sleep_us(start::BYPASS_WAIT_US);
-        let code = delay_code(v.rate);
+        start::stray_low_rate(self.io, &mut self.s.fpga.adjust, self.s.shape.is_pair());
+        self.r.fpga_writes += 1;
+        let code = if self.s.pair() && v.rate == 250_000_000 { 7 } else { delay_code(v.rate) };
         let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
         let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
         self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
@@ -1285,14 +1297,11 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
         self.s.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
-        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE))
-            | self.s.channel().mask() << spu::DELAY_SELECTOR_SHIFT;
-        self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
-        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
-        self.w(spu::FINE_DELAY_MAIN, self.s.delay);
-        let fine = spu::FINE_LANE << spu::DELAY_SELECTOR_SHIFT | (fine_code(v, residual[ch]) & spu::DELAY_CODE);
-        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | fine;
-        self.w(spu::FINE_DELAY_MAIN, self.s.delay);
+        let coarse_select = if self.s.pair() { &[1, 2][..] } else { &[self.s.mask()][..] };
+        for &selector in coarse_select {
+            self.delay_word(spu::COARSE_DELAY_MAIN, selector, 0);
+        }
+        self.fine_delay(v, residual);
         // 8: compression off (factor 1) for main and zoom, the transmit counts, the multiplier word
         self.w(spu::COMPRESSION_MAIN, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
         self.w(spu::COMPRESSION_ZOOM, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
@@ -1300,7 +1309,11 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::TRANSMIT_MAIN, tx8(v.points));
         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
         self.w(spu::MULTIPLIER, spu::multipliers(false, 1, 1));
-        self.wpu(w);
+        if let Some((w, _)) = other {
+            self.pair_wpu([wave.0, w]);
+        } else {
+            self.wpu(&wave.0);
+        }
         // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
         self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
         self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
@@ -1310,22 +1323,6 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::MASK_OUTPUT, self.s.s611c);
         // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
         self.w4008(self.s.s4008 & !ZOOM);
-    }
-
-    /// The waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes.
-    fn wpu(&mut self, w: &Wpu) {
-        self.s.fpga.s105c = coarse_gain_word(w.code);
-        self.w(start::COARSE_GAIN, self.s.fpga.s105c);
-        for (regs, word) in [
-            (spu::MAIN_GAINS, w.gain_word),
-            (spu::MAIN_OFFSETS, w.offset_word),
-            (spu::ZOOM_GAINS, w.gain_word),
-            (spu::ZOOM_OFFSETS, w.offset_word),
-        ] {
-            for r in regs {
-                self.w(r, word);
-            }
-        }
     }
 
     fn scu(&mut self, sweep: Sweep, timebase_fs: i64) {
@@ -1385,7 +1382,7 @@ impl<I: Io> Seq<'_, I> {
         self.w4008(self.s.s4008 & !ROLL);
         self.w4008(self.s.s4008 & !SCAN);
         op(self);
-        self.w4008((self.s.s4008 & !CHANNEL_MASK) | self.s.channel().mask());
+        self.w4008((self.s.s4008 & !CHANNEL_MASK) | self.s.mask());
         self.w4004(self.s.fpga.s4004 | SCU_RUN);
     }
 
@@ -1461,9 +1458,10 @@ impl<I: Io> Seq<'_, I> {
             s.w(SCU_TIMEOUT, 0);
             s.range(base, base, base.wrapping_add(n - 1), RANGE_SELECT | PLAYBACK, BIT26);
         });
-        let bytes = n as usize * frame_bytes(points, 1);
+        let lanes = self.s.lanes();
+        let bytes = n as usize * frame_bytes(points, lanes);
         let data = self.io.c2h(bytes)?;
-        decode(&data, n as usize, points)
+        decode_lanes(&data, n as usize, points, lanes)
     }
 }
 
@@ -1525,6 +1523,10 @@ impl Scope {
         self.shape.trigger()
     }
 
+    pub fn pair(&self) -> bool {
+        self.shape.is_pair()
+    }
+
     /// One operation of the sequence over `io` from these shadows, which it updates.
     fn with<I: Io, T>(&mut self, io: &mut I, op: impl FnOnce(&mut Seq<I>) -> T) -> T {
         let mut seq = Seq { io, r: Report::default(), s: *self };
@@ -1577,7 +1579,8 @@ impl Scope {
         let iir = trig::iir(trig::IIR_DC, ch, trig::IIR_COEFFICIENT);
         let checks = [
             (self.fpga.s4004 & SCU_RUN == 0, "the SCU's run request is not clear (the acquisition is not stopped)"),
-            (self.s4008 & CHANNEL_MASK == self.channel().mask(), "the capture mask is not of the selected channel"),
+            (self.s4008 & CHANNEL_MASK == self.mask(), "the capture mask is not of the selected channel(s)"),
+            (!self.pair() || self.fpga.adjust & start::OFFSET_BYPASS == 0, "the pair's correction bypass is set"),
             (
                 self.s201c & trig::SOURCE == trig::source(a, trig::BANK_A_QUALIFIER, a + 1, trig::BANK_B_QUALIFIER),
                 "the rising trigger route is not of the selected channel",
@@ -1619,11 +1622,25 @@ impl Scope {
         band: Band,
         sweep: Sweep,
     ) -> Result<View, String> {
-        let v = view(h)?;
+        self.horizontal_for(io, h, (*w, band), None, sweep)
+    }
+
+    pub fn horizontal_for(
+        &mut self,
+        io: &mut impl Io,
+        h: &Horizontal,
+        first: Wave,
+        second: Option<Wave>,
+        sweep: Sweep,
+    ) -> Result<View, String> {
+        if self.pair() != second.is_some() {
+            return Err("waveform settings do not match the capture mask".into());
+        }
+        let v = view_for(h, self.pair())?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
-            q.configuration(&v, w, band, inversion);
+            q.configuration(&v, first, second, inversion);
             q.scu(sweep, v.h.timebase_fs);
         });
         Ok(v)
@@ -1686,9 +1703,25 @@ impl Scope {
         (from, from_cal): (&Settings, &Cal),
         (to, to_cal): (&Settings, &Cal),
     ) -> Result<(), String> {
-        if from_cal.selection.channel != self.channel().index() || to_cal.selection.channel != self.channel().index() {
+        self.change_channel(io, self.channel(), afe, (from, from_cal), (to, to_cal))
+    }
+
+    /// As `change`, for one of the configured inputs. Pair writes preserve the other input's vertical words.
+    pub fn change_channel(
+        &mut self,
+        io: &mut impl Io,
+        channel: SingleChannel,
+        afe: &mut [u16; 0x40],
+        (from, from_cal): (&Settings, &Cal),
+        (to, to_cal): (&Settings, &Cal),
+    ) -> Result<(), String> {
+        let lane = self
+            .shape
+            .wire_lane(channel)
+            .filter(|_| from_cal.selection.channel == channel.index() && to_cal.selection.channel == channel.index());
+        let Some(lane) = lane else {
             return Err("the calibration inputs are not of the configured channel".into());
-        }
+        };
         let (vf, vt) = (from.vertical, to.vertical);
         if to_cal.selection.key_nv != vt.scale_nv || (to_cal.selection.selector == 2) != (vt.band == Band::Limit20) {
             return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
@@ -1714,15 +1747,29 @@ impl Scope {
         let dac_written = ops.iter().any(|o| matches!(o, AfeOp::Write(OFFSET_DAC, _)));
         let level_words = dac_written || (a, b) != levels(from, w_from.effective);
         self.with(io, |q| {
-            q.bracketed(&ops)?;
+            q.bracketed_for(channel, &ops)?;
             if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
-                q.wpu(&w_to);
+                if q.s.pair() {
+                    q.pair_coarse_gain(lane, &w_to);
+                    for (regs, word) in [
+                        (spu::MAIN_GAINS, w_to.gain_word),
+                        (spu::MAIN_OFFSETS, w_to.offset_word),
+                        (spu::ZOOM_GAINS, w_to.gain_word),
+                        (spu::ZOOM_OFFSETS, w_to.offset_word),
+                    ] {
+                        q.w(regs[lane], word);
+                        q.w(regs[lane + 2], word);
+                    }
+                } else {
+                    q.wpu(&w_to);
+                }
             }
             if vf.band != vt.band {
-                q.w1004((q.s.s1004 & !spu::FILTER_FLAGS) | filter_flags(vt.band));
+                let mask = if q.s.pair() { pair_filter_mask(lane) } else { spu::FILTER_FLAGS };
+                q.w1004((q.s.s1004 & !mask) | (filter_flags(vt.band) & mask));
             }
             if level_words {
-                q.levels(a, b);
+                q.levels_for(channel, a, b);
             }
             Ok::<(), String>(())
         })?;
@@ -1781,7 +1828,7 @@ fn configure_first_target<I: Io>(
     seq.trigger(levels.0, levels.1, settings.sweep, h.timebase_fs);
     seq.adc_mode(shadows, &cal.mode3, census)?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
-    seq.configuration(&v, &w, settings.vertical.band, inversion);
+    seq.configuration(&v, (w, settings.vertical.band), None, inversion);
     seq.scu(settings.sweep, h.timebase_fs);
     Ok(v)
 }
@@ -2269,6 +2316,16 @@ mod tests {
         assert!(channel_book(&p[0], &p[1], &p[2], &p[3], &p[4], 17, 4).is_err());
     }
 
+    #[test]
+    fn pair_books_do_not_validate_unused_single_channel_clock_delays() {
+        let [v, l, z, b, mut a] = payloads(SCALE_NV, Band::Full, [0, 1, 0, 0, 0, 3, 0]);
+        a[0x350..0x352].copy_from_slice(&1024i16.to_le_bytes());
+        assert!(channel_book(&v, &l, &z, &b, &a, 14, CHANNEL).is_err());
+        assert!(pair_books(&v, &l, &z, &b, &a, 14).is_ok());
+        a[0x200..0x202].copy_from_slice(&1024i16.to_le_bytes());
+        assert!(pair_books(&v, &l, &z, &b, &a, 14).is_err());
+    }
+
     // Break it catches: another bank or record selected (the 800 MHz model's 1 MOhm demotion, the 20 MHz limit's bank
     // 0), a scale off the grid taken, a record whose key is not the grid's, selectors outside their fields or a pairing
     // without a zero group taken, a gain or coefficient that cannot be used, offset-DAC codes outside the range at the
@@ -2433,6 +2490,7 @@ mod tests {
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<(usize, u8)>,
         reads: Vec<usize>,
+        stream: Option<Vec<u8>>,
         now: u64,
         base: u32,
         upper: Option<u32>,
@@ -2534,6 +2592,9 @@ mod tests {
         fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
             self.reads.push(bytes);
             self.log.push(('c', bytes as u32, 0));
+            if let Some(data) = self.stream.take() {
+                return Ok(data);
+            }
             let codes = square(1000.0, 0.0, 0.3, -150_000_000, 0);
             let mut frame = vec![0u8; 16];
             frame.extend(codes.iter().flat_map(|c| c.to_le_bytes()));
@@ -2832,6 +2893,147 @@ mod tests {
                 assert_eq!(other.check_handover().is_ok(), c == ch, "CH{}'s shadows as CH{}'s", ch + 1, c + 1);
             }
         }
+    }
+
+    #[test]
+    fn ch1_ch4_starts_with_two_distinct_front_ends_and_reads_one_interleaved_frame() {
+        let mut io = Board::default();
+        let mut adc = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+        let mut fpga = Fpga { adjust: 1, ..Fpga::default() };
+        let mut a = test_cal();
+        a.selection.channel = 0;
+        let s1 = settings();
+        let s4 = Settings { offset_nv: -100_000_000, level_nv: 50_000_000, ..s1 };
+        let mut b = test_cal();
+        b.record.gain = 2.75;
+        b.record.zero += 100;
+        let mut afe = [shadows(), shadows()];
+        let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
+        let (mut scope, v) = start_pair(
+            &mut io,
+            (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]),
+            &h,
+            (&mut adc, &mut fpga),
+            &mut afe,
+            &a.mode3,
+        )
+        .unwrap();
+        assert_eq!((v.rate, v.q, v.points, v.trigger_index()), (500_000_000, 1024, 10_000, 5000));
+        assert_eq!(writes_to(&io, spu::RATE), [0x8004]);
+        assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [10_000], "the transmit count is per lane");
+        assert_eq!(writes_to(&io, start::ADJUST), [0, 0]);
+        assert!(!io.log.iter().any(|e| e == &('s', start::BYPASS_WAIT_US as u32, 0)));
+        assert_eq!(scope.s1080, 0x00f0_00f0);
+        assert_eq!(&writes_to(&io, spu::FINE_DELAY_MAIN)[1..], &[0xc001_0007, 0xc002_0007]);
+        assert_eq!(scope.fpga.s105c, 0xaaaa_5555);
+        assert_eq!(writes_to(&io, spu::MAIN_GAINS[0]), writes_to(&io, spu::MAIN_GAINS[2]),);
+        assert_ne!(writes_to(&io, spu::MAIN_GAINS[0]), writes_to(&io, spu::MAIN_GAINS[1]));
+        assert_eq!(writes_to(&io, spu::MAIN_GAINS[1]), writes_to(&io, spu::MAIN_GAINS[3]));
+        assert_eq!(io.gears.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 3]);
+        assert_eq!(
+            io.afe.iter().filter(|x| x.1 == OFFSET_DAC).map(|x| (x.0, x.2)).collect::<Vec<_>>(),
+            [(0, OffsetDac::of(&a).code(s1.offset_nv)), (3, OffsetDac::of(&b).code(s4.offset_nv))],
+        );
+        assert_ne!(writes_to(&io, 0x2004), writes_to(&io, 0x20c0));
+        scope.capture(&mut io, 0, 1);
+        assert_eq!(scope.poll(&mut io, 0, 1).unwrap().0, 1);
+        let mut wire = vec![0xdb; 16];
+        for i in 0..10_000u16 {
+            wire.extend(i.to_le_bytes());
+            wire.extend((60_000 - i).to_le_bytes());
+        }
+        io.stream = Some(wire);
+        let frames = scope.read(&mut io, 0, 1, v.points).unwrap();
+        scope.stop(&mut io);
+        scope.check_handover().unwrap();
+        assert_eq!(io.reads, [40_016]);
+        assert_eq!(frames[0].prefix, [0xdb; 16]);
+        let [first, second] = frames[0].pair_codes();
+        assert_eq!(first, (0..10_000).collect::<Vec<_>>());
+        assert_eq!(second, (0..10_000).map(|i| 60_000 - i).collect::<Vec<_>>());
+        assert_eq!(scope.mask(), 9);
+
+        let at = io.log.len();
+        let waves = [(wpu(a.record.gain), s1.vertical.band), (wpu(b.record.gain), s4.vertical.band)];
+        scope.pair_trigger(&mut io, (SingleChannel::Ch4, &s4), &h, waves, s1.sweep).unwrap();
+        assert_eq!(scope.s201c & trig::SOURCE, 0x4706);
+        assert_eq!(scope.s208c & !trig::IIR_KEEP, 0x800c);
+        assert_eq!(&writes_to_from(&io, at, spu::FINE_DELAY_MAIN)[1..], &[0xc001_0007, 0xc002_0007]);
+        assert!(writes_to_from(&io, at, 0x2004).is_empty());
+        assert_eq!(writes_to_from(&io, at, 0x20c0).len(), 1);
+        assert_eq!(scope.mask(), 9);
+    }
+
+    #[test]
+    fn pair_source_switch_reprograms_each_delay_stage_for_the_requested_rate() {
+        // The channel and coarse words match stock at centred 10k and zero
+        // deskew. Both main fine codes round to 7, whichever input triggers.
+        let vectors = [
+            (2_000_000_000, SingleChannel::Ch4, 500_000_000, 0x8004, 1, 0x10060),
+            (20_000_000_000, SingleChannel::Ch1, 50_000_000, 0, 5, 0x100d0),
+            (20_000_000_000, SingleChannel::Ch4, 50_000_000, 0, 5, 0x100d0),
+            (100_000_000_000, SingleChannel::Ch1, 10_000_000, 0, 25, 0x100d0),
+            (100_000_000_000, SingleChannel::Ch4, 10_000_000, 0, 25, 0x100d0),
+            (2_000_000_000, SingleChannel::Ch1, 500_000_000, 0x8004, 1, 0x10060),
+        ];
+        let settings = settings();
+        let waves = [(wpu(1.0), Band::Full); 2];
+        let mut scope = Scope {
+            shape: AcquisitionShape::from_mask(9, AnalogChannel::Ch1).unwrap(),
+            s4008: PAIR_MASK,
+            ..Scope::default()
+        };
+        for (fs, source, rate, ctrl, low, delay) in vectors {
+            let h = Horizontal { timebase_fs: fs, ..FIRST_HORIZONTAL };
+            let mut io = Board::default();
+            let v = scope.pair_trigger(&mut io, (source, &settings), &h, waves, Sweep::Normal).unwrap();
+            assert_eq!((v.rate, v.memory_start, v.post_fine), (rate, 0, 0));
+            let timing = io
+                .log
+                .iter()
+                .filter_map(|&(op, reg, word)| {
+                    (op == 'w' && matches!(reg, 0x1080 | 0x1084 | 0x10d0 | 0x10d8 | 0x1328 | 0x1120 | 0x1128))
+                        .then_some((reg, word))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                timing,
+                [
+                    (0x1080, 0x00f0_00f0),
+                    (0x1084, 0),
+                    (0x10d0, ctrl),
+                    (0x10d8, low),
+                    (0x1328, delay),
+                    (0x1120, 0xc00f_0000),
+                    (0x1120, 0x4000_0000),
+                    (0x1120, 0x4001_0000),
+                    (0x1120, 0x4002_0000),
+                    (0x1128, 0xc000_0000),
+                    (0x1128, 0xc001_0007),
+                    (0x1128, 0xc002_0007),
+                ]
+            );
+            assert!(io.afe.is_empty() && io.gears.is_empty());
+            assert!(!io.log.iter().any(|e| e.1 == acq::ADC_SPI || e == &('s', start::BYPASS_WAIT_US as u32, 0)));
+            assert_eq!(scope.channel(), source);
+            assert_eq!(scope.mask(), PAIR_MASK);
+            assert_eq!(scope.s226c & trig::AUTO_ENABLE, 0);
+            scope.check_handover().unwrap();
+        }
+    }
+
+    #[test]
+    fn pair_readout_lengths_do_not_let_frames_share_a_prefix_or_accept_a_short_frame() {
+        let mut wire = Vec::new();
+        for frame in 1..=2u16 {
+            wire.extend([frame as u8; 16]);
+            wire.extend([frame * 100, frame, frame * 200, frame * 2].into_iter().flat_map(u16::to_le_bytes));
+        }
+        let got = decode_lanes(&wire, 2, 2, 2).unwrap();
+        assert_eq!((got[0].prefix, got[1].prefix), ([1; 16], [2; 16]));
+        assert_eq!(got[0].pair_codes(), [vec![100, 200], vec![1, 2]]);
+        assert_eq!(got[1].pair_codes(), [vec![200, 400], vec![2, 4]]);
+        assert!(decode_lanes(&wire[..wire.len() - 2], 2, 2, 2).is_err());
     }
 
     // Break it catches: a horizontal change that writes another register order or another last word to a register

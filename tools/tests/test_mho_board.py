@@ -15,7 +15,7 @@ LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
 OWN_TB = "RESULT: acquiring CH1 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH1 (own start %016x)"
 OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
 OWN = OWN_AT.replace("%d", "50", 1)
-NOT_AN_OPTION = "a word that is not --channel 1-4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
+NOT_AN_OPTION = "a word that is not --channel 1-4|1,4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
 
 
 class Base(unittest.TestCase):
@@ -171,11 +171,37 @@ class MhoLive(Base):
         r, calls = self.live("--own", "--channel", "4")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(calls[-1], "mho-start --own --power-off --yes")
-        for value in ("0", "5", "1+4", "+1", "01", "04", " 1", "1 ", ""):
+        for value in ("0", "5", "1+4", "4,1", "1,2", "1,2,4", "+1", "01", "04", " 1", "1 ", ""):
             r, calls = self.live("--own", "--channel", value, ui_args="--hw --mho-own")
             self.assertEqual((r.returncode, calls, self.board_calls), (2, [], []), repr(value))
             self.assertIn("--channel takes 1 to 4", r.stderr, repr(value))
             self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "the screen stays on the board")
+
+    def test_pair_start_hands_over_only_a_pair_result(self):
+        pair = (OWN % 1).replace("acquiring CH1", "acquiring CH1+CH4").replace(
+            "points, edge trigger on CH1", "points/channel, edge trigger on CH1"
+        )
+        command = "mho-start --own --channel 1,4"
+        r, calls = self.live("--own", "--channel", "1,4", result=pair)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, [command + " --check", command + " --yes"])
+        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), pair + "\n")
+        for wrong in (OWN % 1, pair.replace("on CH1", "on CH4")):
+            r, calls = self.live("--own", "--channel", "1,4", result=wrong)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(calls, [command + " --check", command + " --yes", "mho-start --own --power-off --yes"])
+
+    def test_pair_refusal_after_releasing_the_prior_ui_switches_the_supplies_off(self):
+        r, calls = self.live(
+            "--own", "--channel", "1,4", rc=2, result="RESULT: refused: CH4's calibration is outside its limits",
+            ui_args="--hw --mho-own",
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(calls, [
+            "mho-start --own --channel 1,4 --check", "mho-start --own --channel 1,4 --yes",
+            "mho-start --own --power-off --yes",
+        ])
+        self.assertNotEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
 
     def test_a_channel_after_an_equals_sign_is_refused_not_defaulted(self):
         for args in (["--channel=2"], ["--channel=4"], ["--scale-mv", "100", "--channel=1"], ["--channel"]):
@@ -186,8 +212,8 @@ class MhoLive(Base):
         path = os.path.join(self.data, "mho-own-start")
         for text, why in [
             ("--channel=2\n", NOT_AN_OPTION),
-            ("--channel 01\n", "--channel takes 1 to 4"),
-            ("--channel +1\n", "--channel takes 1 to 4"),
+            ("--channel 01\n", "--channel takes 1 to 4 or 1,4"),
+            ("--channel +1\n", "--channel takes 1 to 4 or 1,4"),
         ]:
             self.write(self.data, "mho-own-start", text)
             r, calls = self.live("--boot")
@@ -342,12 +368,15 @@ class MhoLive(Base):
         self.assertEqual((r.returncode, calls), (2, []))
         self.assertIn("another oos-mho-live runs", r.stderr)
 
-    def test_saved_single_is_checked_before_the_screen_is_released(self):
-        self.write(self.run_dir, "oos-mho-selection", "2 2\n")
-        expected = (OWN % 1).replace("CH1", "CH2")
+    def test_saved_pair_binds_the_startup_comparator(self):
+        self.write(self.run_dir, "oos-mho-selection", "1,4 4\n")
+        expected = (OWN % 1).replace("acquiring CH1", "acquiring CH1+CH4").replace(
+            "points, edge trigger on CH1", "points/channel, edge trigger on CH4"
+        )
+        command = "mho-start --own --channel 1,4 --trigger-channel 4"
         r, calls = self.live("--own", result=expected)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(calls, ["mho-start --own --channel 2 --check", "mho-start --own --channel 2 --yes"])
+        self.assertEqual(calls, [command + " --check", command + " --yes"])
 
     def test_at_boot_only_after_rcs_wrote_the_screens_arguments(self):
         self.write(self.data, "mho-own-start", "")

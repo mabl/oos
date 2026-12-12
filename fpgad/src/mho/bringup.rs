@@ -978,6 +978,25 @@ pub(super) fn first_frame_files(
     vertical: &ff::Vertical,
     channel: usize,
 ) -> Result<(ff::Cal, String, String, Vec<String>), String> {
+    let c = first_frame_files_for(model, dirs, vertical, channel, false)?;
+    Ok((c.first, c.description, c.model, c.paths))
+}
+
+pub(super) struct FirstFrameFiles {
+    pub first: ff::Cal,
+    pub other: Option<ff::Cal>,
+    pub description: String,
+    pub model: String,
+    pub paths: Vec<String>,
+}
+
+pub(super) fn first_frame_files_for(
+    model: Option<&str>,
+    dirs: &[&str],
+    vertical: &ff::Vertical,
+    channel: usize,
+    pair: bool,
+) -> Result<FirstFrameFiles, String> {
     let (name, mhz) = match model {
         Some(m) => oos_hal::mho::target::MODEL_TABLE
             .iter()
@@ -1017,7 +1036,12 @@ pub(super) fn first_frame_files(
     let z = load("cal_afe_zero.hex")?;
     let b = load("cal_afe_bandwidth.hex")?;
     let a = load("cal_adc.hex")?;
-    let c = ff::channel_book(&v, &l, &z, &b, &a, selector, channel)?.cal(vertical)?;
+    let (c, other) = if pair {
+        let [first, second] = ff::pair_books(&v, &l, &z, &b, &a, selector)?;
+        (first.cal(vertical)?, Some(second.cal(vertical)?))
+    } else {
+        (ff::channel_book(&v, &l, &z, &b, &a, selector, channel)?.cal(vertical)?, None)
+    };
     let what = format!(
         "model {}, {} (CH{} {} mV/div: bank {} record {})",
         name,
@@ -1027,7 +1051,7 @@ pub(super) fn first_frame_files(
         c.selection.bank,
         c.selection.slot
     );
-    Ok((c, what, name, from))
+    Ok(FirstFrameFiles { first: c, other, description: what, model: name, paths: from })
 }
 
 /// The first acquisition's access to the board: the ADC start's (register window, waits, clock), the front ends' bus,
@@ -1035,7 +1059,7 @@ pub(super) fn first_frame_files(
 pub(super) struct FirstIo {
     pub(super) adc: AdcIo,
     pub(super) afe: afe_init::GpioBus,
-    pub(super) gear: Option<[Line; 3]>,
+    pub(super) gear: [Option<[Line; 3]>; 4],
 }
 
 /// Gear outputs must fall before any rises, including when the prior code is unknown.
@@ -1078,7 +1102,7 @@ impl ff::Io for FirstIo {
             return Err("not a stock gear code".into());
         }
         let order = gear_order(code);
-        match &self.gear {
+        match &self.gear[chip] {
             Some(held) => {
                 for k in order {
                     held[k].set(level(k)).map_err(|e| format!("{}: {}", names[k], e))?;
@@ -1090,7 +1114,7 @@ impl ff::Io for FirstIo {
                     held[k] = Some(Line::output(&names[k], level(k)).map_err(|e| format!("{}: {}", names[k], e))?);
                 }
                 let [Some(a), Some(b), Some(c)] = held else { return Err("a gear line was not requested".into()) };
-                self.gear = Some([a, b, c]);
+                self.gear[chip] = Some([a, b, c]);
             }
         }
         Ok(())
@@ -1138,7 +1162,7 @@ fn first_frame_step(
     let mut io = FirstIo {
         adc: AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?,
         afe: afe_init::GpioBus::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?,
-        gear: None,
+        gear: std::array::from_fn(|_| None),
     };
     let (shadows, fpga) = state;
     let (report, res) = ff::run(&mut io, cal, s, shadows, fpga, &ff::afe_shadows(afe), *frames, overrides);

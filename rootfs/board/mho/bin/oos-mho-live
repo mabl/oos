@@ -12,7 +12,7 @@
 #                                  the same without the bring-up (supplies, clock chip, FPGA image): the ADCs, the link
 #                                  and the FPGA's configuration are set again on the running board (mho-test.py
 #                                  --restarts)
-#   oos-mho-live --own [--channel 1-4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
+#   oos-mho-live --own [--channel 1-4|1,4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
 #                                  OOS's own start, without any recording of the stock system: `oos-fpgad mho-start
 #                                  --own --yes` of the image, from the unit's calibration files in /rigol/data; one
 #                                  channel, CH4 by default (docs/mho.md, "OOS's own start"). Then oos-ui on the board
@@ -43,7 +43,7 @@ board=${OOS_BOARD_BIN:-/bin/oos-board}
 REPORT=$data/mho-start.txt
 FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
 RUN=$tmp/oos-mho-start.run
-USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--channel 1-4 --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
+USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--channel 1-4|1,4 --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
 # the own start's RESULT line at the setting it was asked for (own_result MV NS N CH: whole mV/div,
 # ns/div, points and channel number, checked); the time base and depth as the start names them (200 us/div, 10k)
 own_result() {
@@ -54,7 +54,9 @@ own_result() {
 	if [ $(($3 % 1000000)) -eq 0 ]; then d="$(($3 / 1000000))M"
 	elif [ $(($3 % 1000)) -eq 0 ]; then d="$(($3 / 1000))k"
 	else d=$3; fi
-	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s points, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$4" "$1" "$t" "$d" "$4"
+	inputs=$(printf '%s' "$4" | sed 's/,/\\+CH/g')
+	case "$4" in *,*) points=points/channel;; *) points=points;; esac
+	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s %s, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$inputs" "$1" "$t" "$d" "$points" "$5"
 }
 
 # oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
@@ -79,19 +81,21 @@ own_options() {
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--channel | --scale-mv | --offset-mv | --level-mv | --timebase-ns | --depth) ;;
-		*) bad="a word that is not --channel 1-4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
+		*) bad="a word that is not --channel 1-4|1,4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
 		esac
 		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
 		case "$1 ${2:-}" in
-		"--channel "[1-4]) ;;
-		--channel\ *) bad="--channel takes 1 to 4"; return 1;;
+		"--channel "[1-4] | "--channel 1,4") ;;
+		--channel\ *) bad="--channel takes 1 to 4 or 1,4"; return 1;;
 		"--scale-mv " | --scale-mv\ *[!0-9]* | "--scale-mv 0"*) bad="$1 takes whole millivolts per division"; return 1;;
 		"--timebase-ns " | --timebase-ns\ *[!0-9]* | "--timebase-ns 0"*) bad="$1 takes whole nanoseconds per division"; return 1;;
 		"--depth " | --depth\ *[!0-9]* | "--depth 0"*) bad="$1 takes whole points"; return 1;;
 		esac
-		case "${2:-}" in
-		'' | - | *[!0-9-]* | ?*-*) bad="$1 takes whole millivolts"; return 1;;
-		esac
+		if [ "$1" != "--channel" ]; then
+			case "${2:-}" in
+			'' | - | *[!0-9-]* | ?*-*) bad="$1 takes whole millivolts"; return 1;;
+			esac
+		fi
 		own="${own:+$own }$1 $2"
 		shift 2
 	done
@@ -166,18 +170,18 @@ if [ "$mode" = own ]; then
 	*" --channel "*) channel=${own#*--channel }; channel=${channel%% *}; source=${channel%%,*};;
 	*)
 		if [ -e "$tmp/oos-mho-selection" ]; then
-			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! { case "$channel" in [1-4]) true;; *) false;; esac; } ||
+			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! { case "$channel" in [1-4] | 1,4) true;; *) false;; esac; } ||
 				[ -n "$rest" ] || ! { case "$source" in [1-4]) true;; *) false;; esac; }; then
 				result "RESULT: refused: the saved setup has no supported analog selection; use --channel LIST; nothing switched on"
 				exit 2
 			fi
 			case "$channel:$source" in
-			1:1 | 2:2 | 3:3 | 4:4) ;;
+			1:1 | 2:2 | 3:3 | 4:4 | 1,4:1 | 1,4:4) ;;
 			*)
 				result "RESULT: refused: the saved trigger input is not enabled; use --channel LIST; nothing switched on"
 				exit 2;;
 			esac
-			own="${own:+$own }--channel $channel"
+			own="${own:+$own }--channel $channel --trigger-channel $source"
 		elif [ -e "$tmp/oos-ui.setup" ]; then
 			result "RESULT: refused: the screen has not published its restored selection; use --channel LIST or retry after restoration; nothing switched on"
 			exit 2
@@ -202,7 +206,7 @@ if [ "$mode" = own ]; then
 	case " $own " in *" --scale-mv "*) scale=${own#*--scale-mv }; scale=${scale%% *};; esac
 	case " $own " in *" --timebase-ns "*) timebase=${own#*--timebase-ns }; timebase=${timebase%% *};; esac
 	case " $own " in *" --depth "*) depth=${own#*--depth }; depth=${depth%% *};; esac
-	ok=$(own_result "$scale" "$timebase" "$depth" "$source")
+	ok=$(own_result "$scale" "$timebase" "$depth" "$channel" "$source")
 	hw='--hw --mho-own'
 else
 	NOBRINGUP=
@@ -228,8 +232,10 @@ echo "oos-mho-live: $FPGAD $*; in $data: $(cd "$data" 2>/dev/null && ls mho-*.tx
 # a screen on the board must let go of it first: loading the FPGA while it reads the board locks the scope up (an
 # MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended (which lets go of the board's lock), and the time
 # for rcS to start it again; oos-fpgad refuses while the lock is still held.
+released_hw=
 if [ -z "$boot" ] && grep -q -- '--hw' "$tmp/oos-ui.args" 2>/dev/null; then
-	ui_with "$("$board" ui-args)"
+	ui_with "$("$board" ui-args)" || exit 1
+	released_hw=yes
 	sleep 4
 fi
 # the run's report in RAM first, its exit status beside it
@@ -266,6 +272,9 @@ if [ "$mode" = own ] && [ -z "$last" ]; then
 elif [ "$mode" = own ] && [ "$rc" = 0 ] && ! printf '%s\n' "$last" | grep -Eq "$ok"; then
 	# a start that handed the board over at another setting than asked: no screen takes it
 	supplies_off "the own start handed the board over at another setting than asked (${last#RESULT: })"
+elif [ "$mode" = own ] && [ "$released_hw" = yes ] && [ "$rc" = 2 ]; then
+	# A refusal before this start powered anything can still leave the prior UI's supplies on.
+	supplies_off "the own start refused after releasing the prior acquisition (${last#RESULT: })"
 fi
 cp "$RUN" "$REPORT" 2>/dev/null && echo "oos-mho-live: the report is in $REPORT"
 # the start's warnings before its RESULT line, for System info too

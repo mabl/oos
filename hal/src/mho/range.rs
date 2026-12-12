@@ -208,6 +208,35 @@ pub fn channel_book(
     if channel >= 4 {
         return Err("not an analog channel index".into());
     }
+    let mode = start::mode_fields(adc, channel as u8)?;
+    vertical_book(vertical, lsb, zero, bandwidth, model, channel, mode)
+}
+
+/// Both vertical calibration books from the same checked payloads. Validate only the ADC
+/// fields mode 6 uses, not the independent single-channel clock and delay banks.
+pub fn pair_books(
+    vertical: &[u8],
+    lsb: &[u8],
+    zero: &[u8],
+    bandwidth: &[u8],
+    adc: &[u8],
+    model: u32,
+) -> Result<[Book; 2], String> {
+    let mode = start::ch1_ch4_fields(adc)?;
+    let a = vertical_book(vertical, lsb, zero, bandwidth, model, 0, mode.clone())?;
+    let b = vertical_book(vertical, lsb, zero, bandwidth, model, CHANNEL, mode)?;
+    Ok([a, b])
+}
+
+fn vertical_book(
+    vertical: &[u8],
+    lsb: &[u8],
+    zero: &[u8],
+    bandwidth: &[u8],
+    model: u32,
+    channel: usize,
+    mode3: Mode0,
+) -> Result<Book, String> {
     let bank = |band: Band| -> Result<Vec<Rec>, String> {
         let b = calfiles::bank(band_selector(model, band, SCALE_MIN_NV), false);
         (0..calfiles::SLOTS)
@@ -228,7 +257,6 @@ pub fn channel_book(
     let zero = words(zero, channel * zero::BLOCK, zero::BLOCK / 4, "cal_afe_zero.hex")?;
     let bandwidth = words(bandwidth, channel * BANDWIDTH_BLOCK, BANDWIDTH_BLOCK / 4, "cal_afe_bandwidth.hex")?;
     let lsb = std::array::from_fn(|k| calfiles::lsb(lsb, false, channel, k));
-    let mode3 = start::mode_fields(adc, channel as u8)?;
     Ok(Book { model, channel, records, lsb, zero, bandwidth, mode3 })
 }
 
