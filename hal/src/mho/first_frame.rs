@@ -99,7 +99,7 @@ pub const NOISE_OFF_DIV: f32 = 0.3;
 pub const HOLDOFF_FS: i64 = 8_000_000;
 pub const HOLDOFF_TYPE: u32 = 4;
 pub const AVERAGE_COUNT: u32 = 2;
-/// The reset time the mask configuration requests with mask testing off (15 s... in fs: 15 * 10^12).
+/// The reset time the mask configuration requests with mask testing off (15 ms).
 pub const MASK_OFF_RESET_FS: i64 = 15_000_000_000_000;
 /// The pass number of the census right after the ADC channel-mode writes (census 3 follows the ADC start).
 pub const CENSUS: u32 = 4;
