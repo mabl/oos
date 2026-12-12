@@ -9,17 +9,19 @@
 //! re-exports this module). Arithmetic only; nothing here touches the board.
 //!
 //! **What is covered** (`view` refuses the rest, with the reason): Normal acquisition, explicit depths through
-//! 100M points with one lane or 50M points per lane with two, rates up to 500 MSa/s (`RATE_MAX`),
+//! 100M points with one lane or 50M points per lane with two, rates up to 500 MSa/s (`RATE_MAX`)
+//! and the 1 GSa/s Normal cell for one lane. Applying the high-rate view requires checked single-input
+//! interleave calibration and the analogue 20 MHz limit.
 //! a whole number of samples per pixel over a full screen of 1000 pixels (Sinc 1, linear 1:1,
 //! and the smallest exact compression divisor leaving at most 1000 points per pixel),
 //! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
 //! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. With 10k points
-//! that is 2 µs/div to 20 ms/div; the other depths shift the range by their factor (1k from 200 ns/div, 1M from
-//! 200 µs/div), less the time bases whose substituted rate gives no whole number of samples per pixel.
+//! that is 1 µs/div to 20 ms/div on one lane and from 2 µs/div on grouped inputs, less the time bases whose
+//! substituted rate gives no whole number of samples per pixel.
 
 use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 
-/// Lane mode 1's maximum rate and lane count on the series 900 (CH4 alone).
+/// Lane mode 1's maximum hardware rate and lane count on the series 900.
 pub const LANE_MAX_RATE: u64 = 4_000_000_000;
 pub const LANES: u32 = 1;
 pub const PAIR_LANE_MAX_RATE: u64 = 2_000_000_000;
@@ -65,10 +67,10 @@ pub const DEPTHS: [u32; 8] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 25_
 pub fn supported_depth(depth: u32, pair: bool) -> bool {
     DEPTHS.contains(&depth) && (!pair || depth <= 50_000_000)
 }
-/// The highest rate covered, Sa/s. Above it the stock acquisition configuration replaces the offset bypass that this
-/// module's configuration writes with the interleave (Stray) correction from the unit's stray files, which OOS does not
-/// read, and from 1 GSa/s its bandwidth rule selects FIR profiles; neither is implemented.
+/// The highest rate covered without a high-rate Stray upload.
 pub const RATE_MAX: u64 = 500_000_000;
+/// The only high-rate Normal cell covered by the own acquisition path.
+pub const SINGLE_HIGH_RATE: u64 = 1_000_000_000;
 /// The stock rate substitutions: the rate the formula gives, the rate programmed instead (Sa/s).
 pub const RATE_SUBSTITUTIONS: [(u64, u64); 8] = [
     (20_000_000, 10_000_000),
@@ -486,7 +488,8 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
         }
     }
     let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
-    if rate > RATE_MAX {
+    let single_high = (layout, processing, rate) == (LaneMode::Single, Processing::Normal, SINGLE_HIGH_RATE);
+    if rate > RATE_MAX && !single_high {
         return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
     }
     let dt = dt_fs(rate);
@@ -742,8 +745,7 @@ mod tests {
             (h(300 * US, 10_000, 0), "300 us/div is not a time base of the 1-2-5 grid"),
             (h(0, 10_000, 0), "not a time base"),
             (h(-200 * US, 10_000, 0), "not a time base"),
-            (h(US, 10_000, 0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
-            (h(100 * US, 1_000_000, 0), "100 us/div at 1M points: 1000 MSa/s"),
+            (h(US / 2, 10_000, 0), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
             (h(5 * US, 10_000, 0), "125 MSa/s gives no whole number"),
             (h(US, 1000, 0), "50 MSa/s gives no whole number"),
             (h(500_000_000, 1000, 0), "500 ns/div at 1k points: 125 MSa/s gives no whole number"),
@@ -755,6 +757,22 @@ mod tests {
         ] {
             assert!(view(&bad).unwrap_err().contains(why), "{:?}: {}", bad, view(&bad).unwrap_err());
         }
+    }
+
+    #[test]
+    fn only_a_single_normal_lane_gets_the_one_gigasample_rate_cell() {
+        assert_eq!(LaneMode::Single.max_rate(), 4_000_000_000);
+        for (fs, depth) in [(US / 10, 1000), (US, 10_000), (10 * US, 100_000), (100 * US, 1_000_000), (100 * US, 0)] {
+            let h = h(fs, depth, 0);
+            let v = view(&h).unwrap();
+            assert_eq!((v.rate, v.dt), (SINGLE_HIGH_RATE, 1_000_000));
+            for lanes in [LaneMode::Pair, LaneMode::Quad] {
+                assert!(view_for_lanes(&h, lanes, Processing::Normal).is_err());
+            }
+            assert!(view_for_mode(&h, false, Processing::Peak).is_err());
+            assert!(view_for_mode(&h, false, Processing::Average(16)).is_err());
+        }
+        assert_eq!(substitute_rate(1_250_000_000), SINGLE_HIGH_RATE);
     }
 
     // Break it catches: a covered setting whose frames do not fit one read, a capture beyond its bank, a memory range
@@ -772,10 +790,10 @@ mod tests {
             v
         };
         let without = |v: Vec<i64>, gone: &[i64]| -> Vec<i64> { v.into_iter().filter(|s| !gone.contains(s)).collect() };
-        assert_eq!(covered(1000), without(from(200_000_000), &[500_000_000, US, 5 * US]));
-        assert_eq!(covered(10_000), without(from(2 * US), &[5 * US]));
-        assert_eq!(covered(100_000), without(from(20 * US), &[50 * US]));
-        assert_eq!(covered(1_000_000), without(from(200 * US), &[]));
+        assert_eq!(covered(1000), without(from(100_000_000), &[500_000_000, US, 5 * US]));
+        assert_eq!(covered(10_000), without(from(US), &[5 * US]));
+        assert_eq!(covered(100_000), without(from(10 * US), &[50 * US]));
+        assert_eq!(covered(1_000_000), without(from(100 * US), &[]));
         for d in [1000, 10_000, 100_000, 1_000_000] {
             for s in covered(d) {
                 let v = view(&h(s, d, 0)).unwrap();

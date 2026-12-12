@@ -207,6 +207,10 @@ pub trait Board: Sync + 'static {
     fn start_warnings(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Persistent warning for the acquisition configuration currently applied.
+    fn acquisition_warning(&self) -> Option<&'static str> {
+        None
+    }
     /// alarm limits (degC): SoC, FPGA
     fn temp_limits(&self) -> (f32, f32);
     fn thermal_zones(&self) -> Vec<Zone>;

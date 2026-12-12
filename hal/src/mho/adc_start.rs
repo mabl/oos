@@ -572,6 +572,8 @@ pub struct Mode0 {
 }
 
 mod calibration;
+pub(crate) use calibration::apply_single_mode_with_stray;
+pub(crate) mod stray;
 pub use calibration::{
     apply_pair, apply_quad_mode, apply_single_mode, mode0, mode_fields, pair_fields, quad_fields, PairMode, QuadMode,
     SingleMode,
@@ -603,6 +605,7 @@ fn apply_channel_mode(
     mux: [[u16; 2]; UNITS],
     mode: usize,
     m: &Mode0,
+    stray: Option<&stray::SingleStray<'_>>,
 ) -> Result<Mode3, String> {
     for c in 0..CORES {
         let (g, o) = (0x15 + 8 * c, 0x14 + 8 * c);
@@ -633,7 +636,7 @@ fn apply_channel_mode(
                 st.logical(u, reg, word)?;
             }
         }
-        st.corrections(m, mode)
+        st.corrections(m, mode, stray)
     })();
     // A partial application is fatal to the caller, not a new applied mode.
     res.map_err(|e| format!("ADC channel mode {}: {}", mode, e))?;
@@ -1133,10 +1136,10 @@ impl<'a, I: Io> Start<'a, I> {
     /// quarters, the offset bypass and 20 ms, core offsets, sample clocks (A, C, B, D, every intermediate word), clock
     /// delay with a read-back each, synchronization.
     fn mode0(&mut self, m: &Mode0) -> Result<(), String> {
-        self.corrections(m, 0)
+        self.corrections(m, 0, None)
     }
 
-    fn corrections(&mut self, m: &Mode0, mode: usize) -> Result<(), String> {
+    fn corrections(&mut self, m: &Mode0, mode: usize, stray: Option<&stray::SingleStray<'_>>) -> Result<(), String> {
         for u in 0..UNITS {
             let w = (self.s.logical[u][0x09] & 0xffc0) | (m.refs[u] as u16 & 0x3f);
             self.logical(u, 0x09, w)?;
@@ -1150,8 +1153,7 @@ impl<'a, I: Io> Start<'a, I> {
                 self.logical(u, reg, w)?;
             }
         }
-        stray_low_rate(self.io, &mut self.adjust, mode >= 4);
-        self.r.fpga_writes += 1;
+        self.r.fpga_writes += stray::configure(self.io, &mut self.adjust, mode >= 4, stray);
         for (i, &o) in m.offsets.iter().enumerate() {
             let (u, c) = (i / CORES, i % CORES);
             let reg = (0x14 + 8 * c) as u8;

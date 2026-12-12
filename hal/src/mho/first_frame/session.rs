@@ -50,6 +50,7 @@ pub struct Session {
     view: Option<View>,
     trigger_load: Option<TriggerLoad>,
     edge_slope: Slope,
+    stray_dirty: bool,
     phase: Phase,
     power: Power,
 }
@@ -62,6 +63,7 @@ impl Session {
             view: None,
             trigger_load: None,
             edge_slope: Slope::Rising,
+            stray_dirty: false,
             phase: Phase::Unconfigured,
             power: Power::BeforeSupplyRequest,
         }
@@ -83,7 +85,16 @@ impl Session {
         if horizontal.delay_fs != 0 {
             return Err("the horizontal position is not the start's 0".into());
         }
-        self.view = Some(snapshot.shape.view(horizontal, Processing::Normal)?);
+        let view = snapshot.shape.view(horizontal, Processing::Normal)?;
+        if view.rate == SINGLE_HIGH_RATE
+            && (!start::stray::high_control(snapshot.fpga.adjust)
+                || snapshot.s1004 & spu::FILTER_FLAGS != spu::FILTER_FLAGS
+                || snapshot.s1098 & spu::FIR_BYPASS == 0)
+        {
+            return Err("the hand-over has no 1 GSa/s correction and bandwidth request".into());
+        }
+        self.stray_dirty = view.rate == SINGLE_HIGH_RATE;
+        self.view = Some(view);
         self.scope = snapshot;
         self.phase = Phase::QuiesceRequested;
         Ok(())
@@ -116,6 +127,16 @@ impl Session {
         (shadows, fpga): (&mut Shadows, &mut Fpga),
         afe: &AfeShadow,
     ) -> (Report, Result<View, String>) {
+        self.start_single_calibrated(io, (cal, settings, h, None), (shadows, fpga), afe)
+    }
+
+    pub fn start_single_calibrated(
+        &mut self,
+        io: &mut impl Io,
+        (cal, settings, h, stray): (&Cal, &Settings, &Horizontal, Option<&StrayTable>),
+        (shadows, fpga): (&mut Shadows, &mut Fpga),
+        afe: &AfeShadow,
+    ) -> (Report, Result<View, String>) {
         if let Err(e) = self.check_initial() {
             return (Report::default(), Err(e.into()));
         }
@@ -123,7 +144,8 @@ impl Session {
             return (Report::default(), Err("the AFE shadow is not of the selected input".into()));
         }
         let words = crate::mho::handover::AFE_REGS.map(|reg| (reg, afe.words[reg as usize]));
-        let (report, result) = start(io, cal, settings, h, shadows, fpga, &words, &Overrides::default(), false);
+        let (report, result) =
+            start_with_stray(io, cal, settings, (h, stray), shadows, fpga, &words, &Overrides::default(), false);
         (report, self.first_target(result))
     }
 
@@ -162,6 +184,9 @@ impl Session {
             return Err("the session does not allow an arm");
         }
         let view = self.view.ok_or("the session has no prepared view")?;
+        if self.stray_dirty {
+            return Err("the 1 GSa/s Stray corrections need to be reapplied before arming");
+        }
         if range.bank_size() != view.cap {
             return Err("the capture range does not match the prepared view");
         }
@@ -221,7 +246,7 @@ impl Session {
         slot: u32,
         page: std::ops::Range<u32>,
     ) -> Result<Frame, String> {
-        if !matches!(self.phase, Phase::QuiesceRequested) || self.view.as_ref() != Some(view) {
+        if !matches!(self.phase, Phase::QuiesceRequested) || self.view.as_ref() != Some(view) || self.stray_dirty {
             return Err("the session has not requested a stop for retained playback".into());
         }
         self.phase = Phase::Playback;
@@ -235,6 +260,7 @@ impl Session {
         if !matches!(self.phase, Phase::QuiesceRequested)
             || self.power != Power::CleanupRequired
             || self.trigger_load.is_some()
+            || self.stray_dirty
         {
             return Err("the session is not ready to publish a hand-over".into());
         }
@@ -313,10 +339,18 @@ impl Configured<'_> {
         from: (&Settings, &Cal),
         to: (&Settings, &Cal, EdgeFilter),
     ) -> Result<(), String> {
+        if self.0.view.is_some_and(|view| view.rate == SINGLE_HIGH_RATE) && to.0.vertical.band != Band::Limit20 {
+            return Err("1 GSa/s requires the analogue 20 MHz limit".into());
+        }
         let result = self.0.scope.change_input(io, afe, from, to);
         if result.is_err() {
             self.0.phase = Phase::Invalid;
         } else if afe.channel == self.0.scope.channel() {
+            if self.0.view.is_some_and(|view| view.rate == SINGLE_HIGH_RATE)
+                && from.0.vertical.scale_nv != to.0.vertical.scale_nv
+            {
+                self.0.stray_dirty = true;
+            }
             if let Some(load) = self.0.trigger_load.as_mut() {
                 let (s, cal, _) = to;
                 let v = s.vertical;
@@ -337,6 +371,21 @@ impl Configured<'_> {
     ) -> Result<View, String> {
         let view = self.0.scope.horizontal_for_mode(io, request, first, second, sweep)?;
         self.0.view = Some(view);
+        self.0.stray_dirty = false;
+        Ok(view)
+    }
+
+    pub fn horizontal_single_calibrated(
+        &mut self,
+        io: &mut impl Io,
+        request: (&Horizontal, Processing),
+        wave: Wave,
+        sweep: Sweep,
+        calibration: (&StrayTable, Vertical),
+    ) -> Result<View, String> {
+        let view = self.0.scope.horizontal_with_stray(io, request, wave, None, sweep, Some(calibration))?;
+        self.0.view = Some(view);
+        self.0.stray_dirty = false;
         Ok(view)
     }
 

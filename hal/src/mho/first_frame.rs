@@ -60,6 +60,7 @@ use super::adc_start::{self as start, Fpga, Shadows, SingleMode};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
+use super::{adc_start::stray::SingleStray, calfiles::StrayTable};
 use std::num::NonZeroU32;
 
 mod capture_range;
@@ -78,6 +79,7 @@ mod mode;
 mod pair;
 mod retained;
 pub use retained::{check_retained_page, check_retained_page_for};
+mod horizontal_apply;
 mod session;
 pub use session::{Armed, Configured, Session};
 mod shape;
@@ -191,6 +193,24 @@ struct SignedResidual(i64);
 
 fn fine_numerator(v: &View, residual: SignedResidual) -> (i64, SamplePeriod) {
     (7 * v.dt + v.post_fine + residual.0, SamplePeriod(v.dt))
+}
+
+fn single_stray<'a>(
+    v: &View,
+    channel: AnalogChannel,
+    vertical: Vertical,
+    table: Option<&'a StrayTable>,
+) -> Result<Option<SingleStray<'a>>, String> {
+    if v.rate != SINGLE_HIGH_RATE {
+        return Ok(None);
+    }
+    if vertical.band != Band::Limit20 {
+        return Err("1 GSa/s requires the analogue 20 MHz limit".into());
+    }
+    let table =
+        table.filter(|table| table.input() == channel).ok_or("1 GSa/s requires this input's Stray calibration")?;
+    let (coarse, _) = single_residuals(channel);
+    Ok(Some(SingleStray::new(table, vertical.scale_nv, coarse[channel.index()] as u64)))
 }
 
 // ---- the unit's calibration (S1's reader)
@@ -1156,8 +1176,14 @@ impl<I: Io> Seq<'_, I> {
     }
 
     /// Apply the selected single-channel ADC mode at the prepared rate (bypass branch), then census 4 when asked.
-    fn single_adc(&mut self, s: &mut Shadows, mode: &SingleMode, census: bool) -> Result<(), String> {
-        let done = start::apply_single_mode(self.io, s, &mut self.s.fpga, mode)?;
+    fn single_adc(
+        &mut self,
+        s: &mut Shadows,
+        mode: &SingleMode,
+        census: bool,
+        stray: Option<&SingleStray<'_>>,
+    ) -> Result<(), String> {
+        let done = start::apply_single_mode_with_stray(self.io, s, &mut self.s.fpga, mode, stray)?;
         self.r.fpga_writes += done.fpga_writes;
         self.r.mode3 = Some(done);
         // census 4 (OOS's addition, read only): the ADCs as the channel mode leaves them, before anything is armed
@@ -1171,11 +1197,11 @@ impl<I: Io> Seq<'_, I> {
     /// `w`, the mask unit off and the system words, in the stock order (timing preparation, acquisition control, sample
     /// processing), with the lane filter flags of `band` and the lane inversion flags `inversion` (all four with the
     /// hardware-version word's inverting value).
-    fn configuration(&mut self, v: &View, wave: Wave, other: Option<Wave>, inversion: u32) {
-        self.configuration_lanes(v, [Some(wave), other, None, None], inversion);
+    fn configuration_lanes(&mut self, v: &View, waves: [Option<Wave>; 4], inversion: u32) {
+        self.configure_view(v, waves, inversion, None);
     }
 
-    fn configuration_lanes(&mut self, v: &View, waves: [Option<Wave>; 4], inversion: u32) {
+    fn configure_view(&mut self, v: &View, waves: [Option<Wave>; 4], inversion: u32, stray: Option<&SingleStray<'_>>) {
         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
@@ -1203,8 +1229,7 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::RATE_LOW, low);
         self.w(spu::RATE_COMPANION, 0);
         let grouped = self.s.lanes() != 1;
-        start::stray_low_rate(self.io, &mut self.s.fpga.adjust, grouped);
-        self.r.fpga_writes += 1;
+        self.r.fpga_writes += start::stray::configure(self.io, &mut self.s.fpga.adjust, grouped, stray);
         self.configure_mode(v, lane_max);
         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
         self.w(spu::DEPTH, v.depth);
@@ -1471,6 +1496,7 @@ pub fn run(
 /// with `census`), at `h`'s view. The report, and the shadows with the view to go on from (`Scope`), or Err with the
 /// reason after a failure (a horizontal setting that `view` refuses before any write). `fpga` follows the start's
 /// words as `run` updates them.
+#[cfg(test)]
 fn start(
     io: &mut impl Io,
     cal: &Cal,
@@ -1482,8 +1508,22 @@ fn start(
     overrides: &Overrides,
     census: bool,
 ) -> (Report, Result<(Scope, View), String>) {
+    start_with_stray(io, cal, settings, (h, None), shadows, fpga, afe, overrides, census)
+}
+
+fn start_with_stray(
+    io: &mut impl Io,
+    cal: &Cal,
+    settings: &Settings,
+    request: (&Horizontal, Option<&StrayTable>),
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    afe: &[(u8, u16)],
+    overrides: &Overrides,
+    census: bool,
+) -> (Report, Result<(Scope, View), String>) {
     let mut seq = Seq { io, r: Report::default(), s: Scope { fpga: *fpga, ..Scope::default() } };
-    let res = configure_first_target(&mut seq, cal, settings, h, shadows, afe, overrides, census);
+    let res = configure_first_target(&mut seq, cal, settings, request, shadows, afe, overrides, census);
     *fpga = seq.s.fpga;
     let s = seq.s;
     (seq.r, res.map(|v| (s, v)))
@@ -1605,28 +1645,6 @@ impl Scope {
         sweep: Sweep,
     ) -> Result<View, String> {
         self.horizontal_for_mode(io, (h, Processing::Normal), first, second, sweep)
-    }
-
-    /// Apply a prepared horizontal setting with the requested processing.
-    fn horizontal_for_mode(
-        &mut self,
-        io: &mut impl Io,
-        (h, processing): (&Horizontal, Processing),
-        first: Wave,
-        second: Option<Wave>,
-        sweep: Sweep,
-    ) -> Result<View, String> {
-        if self.lanes() == 4 || self.pair() != second.is_some() {
-            return Err("waveform settings do not match the capture mask".into());
-        }
-        let v = self.shape.view(h, processing)?;
-        check_before(&self.fpga, &[])?;
-        let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
-        self.with(io, |q| {
-            q.configuration(&v, first, second, inversion);
-            q.scu(sweep, v.h.timebase_fs);
-        });
-        Ok(v)
     }
 
     /// CH4's offset `s.offset_nv` at the configured scale, as the application ends: the DAC code
@@ -1854,7 +1872,7 @@ fn configure_first_target<I: Io>(
     seq: &mut Seq<I>,
     cal: &Cal,
     settings: &Settings,
-    h: &Horizontal,
+    (h, table): (&Horizontal, Option<&StrayTable>),
     shadows: &mut Shadows,
     afe: &[(u8, u16)],
     overrides: &Overrides,
@@ -1866,6 +1884,7 @@ fn configure_first_target<I: Io>(
     seq.r.channel = channel;
     let v = view(h)?;
     check_start(cal, settings)?;
+    let stray = single_stray(&v, channel, settings.vertical, table)?;
     let w = wpu(cal.record.gain);
     let dac = OffsetDac::of(cal).code(settings.offset_nv);
     let levels = levels(settings, w.effective);
@@ -1885,9 +1904,9 @@ fn configure_first_target<I: Io>(
     seq.tail();
     seq.bracketed(&ops)?;
     seq.trigger(levels.0, levels.1, settings.sweep, h.timebase_fs);
-    seq.single_adc(shadows, adc, census)?;
+    seq.single_adc(shadows, adc, census, stray.as_ref())?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
-    seq.configuration(&v, (w, settings.vertical.band), None, inversion);
+    seq.configure_view(&v, [Some((w, settings.vertical.band)), None, None, None], inversion, stray.as_ref());
     seq.scu(settings.sweep, h.timebase_fs);
     Ok(v)
 }
@@ -1901,7 +1920,7 @@ fn acquire<I: Io>(
     run_frames: usize,
     overrides: &Overrides,
 ) -> Result<Acquired, String> {
-    let v = configure_first_target(seq, cal, settings, &FIRST_HORIZONTAL, shadows, afe, overrides, true)?;
+    let v = configure_first_target(seq, cal, settings, (&FIRST_HORIZONTAL, None), shadows, afe, overrides, true)?;
     // Single: one frame from frame 0
     let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN)?;
     seq.capture(range);
@@ -2016,6 +2035,8 @@ pub fn afe_shadows(words: &[u16; 6]) -> Vec<(u8, u16)> {
 
 #[cfg(test)]
 mod tests {
+    mod high_rate;
+
     const CHANNEL: usize = 3; // physical input of the CH4 bench fixture
     const PAIR_MASK: u32 = 0b1001; // CH1 and CH4 fixture
     use super::*;

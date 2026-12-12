@@ -917,6 +917,7 @@ pub(super) struct FirstFrameFiles {
     pub channels: [Option<ff::Cal>; 4],
     pub description: String,
     pub model: String,
+    pub selector: u32,
     pub paths: Vec<String>,
 }
 
@@ -980,7 +981,7 @@ pub(super) fn first_frame_files_for(
         c.selection().bank,
         c.selection().slot
     );
-    Ok(FirstFrameFiles { channels, description: what, model: name, paths: from })
+    Ok(FirstFrameFiles { channels, description: what, model: name, selector, paths: from })
 }
 
 /// The first acquisition's access to the board: the ADC start's (register window, waits, clock), the front ends' bus,

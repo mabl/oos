@@ -1151,6 +1151,50 @@ constructions reproduce the reference quantization, including a small DC
 deficit. A reference is not permission to load a filter with insufficient
 accumulator headroom.
 
+#### Single-input Normal acquisition at 1 GSa/s
+
+The own path admits exactly 1 GSa/s above 500 MSa/s, with one active input,
+1 MΩ, an edge trigger and the analogue 20 MHz limit. The hardware lane maximum
+remains 4 GSa/s for preparing the view. At 1 GSa/s the rate-control word is
+`0x10d0 = 0x8004`: bit 15 selects the high-rate path and the divider is 4.
+The low-rate divider `0x10d8` is 1, the companion `0x10d4` is zero, and the
+Normal acquisition delay code in `0x1328[15:4]` is 6. The 20 MHz range uses
+bank 0, triplet `(0, 0, 5)` and all four lane filter flags. The Normal FPGA
+FIR is bypassed. The ordinary delay writer rounds the complete fine quotient
+to the nearest integer, ties away from zero, at this rate; it applies no
+software sample shift.
+
+The single-input configuration reads its interleave calibration stream from
+`/rigol/data`, with no default-directory lookup. An absent file selects the
+stock no-calibration values for every slot: nominal unity gain `0x4000`
+and both offsets zero. Stock still uploads these values with the correction
+path selected. Its cleared per-input flag does not gate the upload; its
+other effects are unknown. OOS labels the interleave uncorrected; it does
+not claim the resulting samples or timing equal bypass. A present but
+invalid or unreadable file refuses 1 GSa/s before applying the view.
+Stock ignores a checked-stream error, which can leave the coefficients
+partially overwritten. The 1 MΩ classes use the first ceiling at or above the scale:
+5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000 or 10000 mV/div. The
+correction words are the low halfwords of the selected class's 16 gains
+and two arrays of 16 offsets.
+
+The ADC mode pass requests Stray correction between ADC core gains and
+offsets. The acquisition pass repeats it after rate selection, including
+on changes that reuse the ADC mode. Both calls pulse `0x1574` bit 8, wait
+20 ms, set bit 4, clear bypass bit 0, wait 20 ms, then upload all 16 slots.
+In outer index order `i = 0..3`, each group takes the bit reversal of
+`(phase + 4*i) mod 16`, with `phase = ((coarse_fs / 1000 + 120000) / 250) mod 16`.
+Within that group, index `j = 0..3` selects slot `(i + 4*j) XOR 3`. For each
+slot, the gain, first offset and second offset take the ports
+`0x155c/0x1568`, `0x1560/0x156c` and `0x1564/0x1570` respectively. Each
+port takes the 16-bit value, a one-hot selection, then a cleared selection.
+
+On return to 500 MSa/s or below, a single input sets bypass and waits 20 ms.
+Grouped low-rate settings still clear bypass without an upload. The waits
+are the stock CPU sequence, not hardware completion checks. No safe Stray
+read-back is established. The host trace cannot establish the reset effect
+or the physical slot-to-sample mapping; grouped 1 GSa/s remains held.
+
 #### Normal wideband candidates at 1 GSa/s
 
 The host-only designs below preserve the DC-normalized reference response

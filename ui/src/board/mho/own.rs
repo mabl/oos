@@ -52,6 +52,9 @@ use std::sync::Mutex;
 
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
+pub(super) static STRAY_UNCORRECTED: AtomicBool = AtomicBool::new(false);
+pub(super) static STRAY_FAULT: Mutex<Option<String>> = Mutex::new(None);
 pub(super) static START_SOURCE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static MASK: AtomicUsize = AtomicUsize::new(1);
 /// The start's setting (`Start`), for the screen to start from (`seed`), and whether it has: from then on
@@ -274,6 +277,7 @@ struct Own {
     afe: ff::AfeShadow,
     probe: f64,
     primary: ff::AnalogChannel,
+    stray: Result<oos_hal::mho::calfiles::StrayTable, String>,
     others: [Option<Other>; 4],
     /// the screen's setting last refused (outside the limits or not covered), said once in the status line
     refused: Option<Wanted>,
@@ -318,6 +322,7 @@ impl Own {
             afe: afe_shadow(s, s.scope.channel()),
             probe: 1.0,
             primary: s.scope.channel(),
+            stray: Err("1 GSa/s requires this input's Stray calibration state".into()),
             others,
             refused: None,
             bank: 0,
@@ -361,7 +366,11 @@ impl Own {
                 return Err(format!("CH{}'s startup coarse gain does not match its calibration", ch.index() + 1));
             }
         }
-        Ok((cal, shape.view(&s.horizontal, ff::Processing::Normal)?, others))
+        let view = shape.view(&s.horizontal, ff::Processing::Normal)?;
+        if view.rate == ff::SINGLE_HIGH_RATE && s.settings.vertical.band != ff::Band::Limit20 {
+            return Err("the 1 GSa/s start is not using 20 MHz".into());
+        }
+        Ok((cal, view, others))
     }
 
     fn scope(&self) -> ff::Scope {
@@ -416,8 +425,24 @@ impl Own {
     /// the position in whole sample periods of its view (the screen's binary32 seconds are not exact), which `view`
     /// covers.
     fn target(&self, w: &Wanted) -> Result<(ff::Settings, ff::Cal, ff::Horizontal), String> {
-        let (to, cal) = vertical(w, self.settings, &self.cal, &self.book)?;
-        Ok((to, cal, self.requested_horizontal(w)?))
+        let h = self.requested_horizontal(w);
+        let high = h
+            .as_ref()
+            .is_ok_and(|h| self.scope().shape.view(h, w.processing).is_ok_and(|v| v.rate == ff::SINGLE_HIGH_RATE));
+        if high {
+            if w.pulse.is_some() {
+                return Err("1 GSa/s requires an edge trigger".into());
+            }
+            self.stray.as_ref().map_err(Clone::clone)?;
+        }
+        let effective = if high { Wanted { band: Some(ff::Band::Limit20), ..*w } } else { *w };
+        let (to, cal) = vertical(&effective, self.settings, &self.cal, &self.book)?;
+        Ok((to, cal, h?))
+    }
+
+    fn interleave_uncorrected(&self) -> bool {
+        self.view.rate == ff::SINGLE_HIGH_RATE
+            && self.stray.as_ref().is_ok_and(oos_hal::mho::calfiles::StrayTable::uncorrected)
     }
 
     fn requested_horizontal(&self, w: &Wanted) -> Result<ff::Horizontal, String> {
@@ -546,7 +571,9 @@ impl Own {
             }
         };
         let trigger = w.trigger()?;
+        let high = self.scope().shape.view(&h, w.processing)?.rate == ff::SINGLE_HIGH_RATE;
         let horizontal_changed = h != self.view.h || w.processing != self.view.processing;
+        let scale_changed = to.vertical.scale_nv != self.settings.vertical.scale_nv;
         if to == self.settings && !horizontal_changed && trigger == self.session.trigger() {
             if self.refused.take().is_some() {
                 self.waiting = false;
@@ -557,6 +584,17 @@ impl Own {
         self.refused = None;
         self.idle(io);
         self.enter_average(io, w.processing)?;
+        let before_wide = self.view.rate == ff::SINGLE_HIGH_RATE && !high && to.vertical.band != ff::Band::Limit20;
+        if before_wide {
+            self.view = self.session.configured()?.horizontal(
+                io,
+                (&h, w.processing),
+                wave(&self.settings, &self.cal),
+                None,
+                self.settings.sweep,
+            )?;
+            self.bank = 0;
+        }
         if to != self.settings {
             self.session.configured()?.change_input(
                 io,
@@ -569,7 +607,17 @@ impl Own {
         let (wpu, band) = wave(&self.settings, &self.cal);
         let mut configured = self.session.configured()?;
         configured.set_trigger(io, trigger, (&self.settings, wpu.effective));
-        if horizontal_changed {
+        if high && (horizontal_changed || scale_changed) {
+            let table = self.stray.as_ref().expect("checked in target");
+            self.view = configured.horizontal_single_calibrated(
+                io,
+                (&h, w.processing),
+                (wpu, band),
+                self.settings.sweep,
+                (table, self.settings.vertical),
+            )?;
+            self.bank = 0;
+        } else if horizontal_changed && !before_wide {
             self.view = configured.horizontal(io, (&h, w.processing), (wpu, band), None, self.settings.sweep)?;
             self.bank = 0;
         }
@@ -1178,6 +1226,30 @@ fn run(out: &HwShared) {
         return refused(&mut session, &e);
     }
     let mut own = Own::new(&state, book, prepared, session);
+    if own.scope().lanes() == 1 {
+        use oos_hal::mho::calfiles::{StrayTable, DATA_DIR};
+        own.stray =
+            StrayTable::read(own.primary, Path::new(DATA_DIR)).map_err(|error| format!("1 GSa/s refused: {error}"));
+        if own.view.rate == ff::SINGLE_HIGH_RATE {
+            if let Err(error) = &own.stray {
+                return refused(&mut own.session, error);
+            }
+            // The hand-over describes requests, not the current contents of
+            // the calibration file. Reapply the checked table before any UI arm.
+            let result = own.session.configured().map_err(str::to_owned).and_then(|mut configured| {
+                configured.horizontal_single_calibrated(
+                    &mut io,
+                    (&own.view.h, ff::Processing::Normal),
+                    wave(&own.settings, &own.cal),
+                    own.settings.sweep,
+                    (own.stray.as_ref().expect("checked above"), own.settings.vertical),
+                )
+            });
+            if let Err(error) = result {
+                return refused(&mut own.session, &error);
+            }
+        }
+    }
     let mut limits = lock(&LIMITS);
     for (_, c) in state.scope.shape.active() {
         let book = own.others[c.index()].as_ref().map_or(&own.book, |o| &o.book);
@@ -1196,11 +1268,16 @@ fn run(out: &HwShared) {
     START_SOURCE.store(channel, Ordering::Relaxed);
     MASK.store(state.scope.mask() as usize, Ordering::Relaxed);
     // Publish the hand-over channel before hold_to pins the screen's settings to it.
+    STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
+    *lock(&STRAY_FAULT) = own.stray.as_ref().err().cloned();
+    STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
     status(own.status());
     let mut watch = zone_watch();
     loop {
-        match own.pass(&mut io, out, &mut watch) {
+        let pass = own.pass(&mut io, out, &mut watch);
+        STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
+        match pass {
             Ok(Pass::Held) => io_sleep(PERIOD_US),
             Ok(_) => {}
             Err(e) => return fail(&mut own.session, Some(&mut io), out, &e, result, invalidate, supplies_off),
@@ -1503,6 +1580,7 @@ mod tests {
             afe: ff::AfeShadow::new(ff::AnalogChannel::Ch4, afe),
             probe: 1.0,
             primary: ff::AnalogChannel::Ch4,
+            stray: Err("1 GSa/s requires this input's Stray calibration state".into()),
             others: [None, None, None, None],
             refused: None,
             bank: 0,
@@ -2076,6 +2154,38 @@ mod tests {
         w
     }
 
+    #[test]
+    fn interleave_warning_tracks_the_applied_rate_and_a_bad_stream_is_refused() {
+        use oos_hal::mho::calfiles::StrayTable;
+        let mut o = own();
+        let mut b = Board::default();
+        let out = shared(want_h(1e-6, Some(10_000), 0.0));
+        let high = Wanted { timebase_fs: Some(1_000_000_000), depth: Some(10_000), ..wanted(0, 0) };
+        let low = Wanted { timebase_fs: Some(2_000_000_000), band: Some(ff::Band::Limit20), ..high };
+        o.stray = Err("1 GSa/s refused: payload CRC bad".into());
+        o.follow(&mut b, &out, high).unwrap();
+        assert!(b.log.is_empty());
+        assert!(lock(&out).status.contains("payload CRC bad"));
+        assert!(!o.interleave_uncorrected());
+
+        let dir = std::env::temp_dir().join(format!("oos-mho-ui-stray-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        o.stray = StrayTable::read(o.primary, &dir);
+        assert!(!o.interleave_uncorrected(), "the previous low-rate view is still applied");
+        o.follow(&mut b, &out, high).unwrap();
+        assert!(o.interleave_uncorrected());
+        o.follow(&mut b, &out, low).unwrap();
+        assert!(!o.interleave_uncorrected());
+        assert_eq!(writes(&b, 0x1574).last(), Some(&0x11));
+
+        let stream = oos_hal::dho::calfile::build(&[0; 3648], (2026, 12, 6, 12, 0, 0));
+        o.stray = StrayTable::from_stream(o.primary, &stream).map_err(|e| e.to_string());
+        o.follow(&mut b, &out, high).unwrap();
+        assert_eq!(o.view.rate, ff::SINGLE_HIGH_RATE);
+        assert!(!o.interleave_uncorrected(), "a valid stream is not the no-file path");
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     // Break it catches: the screen's time base, depth or position not on the board before the next capture, written
     // otherwise than `Scope::horizontal` writes it (the depth, pre and post points, the rate), a capture of the old
     // view's frames, size or bank, the trigger point of the frames not the new view's, the position not in whole samples
@@ -2125,8 +2235,8 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         // Not covered: stop the previous playback once, then refuse without changing the board's setting.
         for (w, why) in [
-            (want_h(1e-6, Some(10_000), 0.0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
-            (want_h(100e-6, None, 0.0), "is above the 500 MSa/s covered"),
+            (want_h(1e-6, Some(10_000), 0.0), "1 GSa/s requires this input's Stray calibration"),
+            (want_h(100e-6, None, 0.0), "1 GSa/s requires this input's Stray calibration"),
             (want_h(200e-6, Some(5_000_000), 0.0), "the depth 5M points is not covered"),
             (want_h(3e-6, Some(10_000), 0.0), "the time base is not a step of the 1-2-5 grid"),
             (want_h(200e-6, Some(1_000_000), 1e-3), "the trigger point inside the record"),

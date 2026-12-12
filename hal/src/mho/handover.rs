@@ -846,8 +846,10 @@ mod tests {
         let deep = Horizontal { timebase_fs: 20_000_000_000_000, depth: 1_000_000, delay_fs: 0 };
         assert!(result_line(1, 50_000_000, &deep).contains("20 ms/div, 1M points"));
         assert_eq!(serial_of(&result_line(7, 50_000_000, &deep)), Some(7));
-        let refused = Horizontal { timebase_fs: 1_000_000_000, depth: 10_000, delay_fs: 0 };
-        assert_eq!(serial_of(&result_line(7, 50_000_000, &refused)), None, "1 GSa/s: not covered");
+        let high = Horizontal { timebase_fs: 1_000_000_000, depth: 10_000, delay_fs: 0 };
+        assert_eq!(serial_of(&result_line(7, 50_000_000, &high)), Some(7));
+        let refused = Horizontal { timebase_fs: 500_000_000, ..high };
+        assert_eq!(serial_of(&result_line(7, 50_000_000, &refused)), None, "2 GSa/s: not covered");
         assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("1k points", "1000 points")), None);
         assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("200 ns/div", "0.2 us/div")), None);
     }
@@ -888,7 +890,7 @@ mod tests {
             (replace("horizontal", "horizontal 2e11 10000 0"), "whole time base"),
             (replace("horizontal", "horizontal 200000000000 10k 0"), "whole depth"),
             (replace("horizontal", "horizontal 200000000000 10000 x"), "whole position"),
-            (replace("horizontal", "horizontal 1000000000 10000 0"), "horizontal setting is not one covered"),
+            (replace("horizontal", "horizontal 500000000 10000 0"), "horizontal setting is not one covered"),
             (replace("horizontal", "horizontal 200000000000 5000000 0"), "horizontal setting is not one covered"),
             (replace("horizontal", "horizontal 200000000000 10000 1000000000000000"), "not one covered"),
             (replace("horizontal", "horizontal 200000000000 10000 -400000000000"), "position is not the start's 0"),

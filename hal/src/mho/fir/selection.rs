@@ -124,6 +124,7 @@ pub enum Hold {
     NeedsDesign,
     UnsafeReference,
     NeedsSplitGainBench,
+    NeedsHighRateBench,
     InvalidImpedancePath,
 }
 
@@ -136,8 +137,8 @@ pub enum PendingFilter {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Bypass,
-    /// Meets the host response gates. Not enabled by this module.
-    Offered(Design),
+    /// Single-input Normal with the analogue 20 MHz limit. No FPGA taps.
+    Bypass20Admitted,
     Held(Hold, Option<Design>),
     Pending50Ohm(PendingFilter),
 }
@@ -206,8 +207,20 @@ impl Effective {
         if !matches!(rate, 1..=500_000_000 | 1_000_000_000 | 2_000_000_000 | 4_000_000_000) {
             return hold(Hold::RateNotCovered);
         }
-        if rate <= 500_000_000 || matches!(self, Self::Mhz20 | Self::Mhz200) {
+        if rate <= 500_000_000 {
             return if high { Status::Bypass } else { Status::Pending50Ohm(PendingFilter::Bypass) };
+        }
+        if lanes != LaneMode::Single {
+            return hold(Hold::LaneLayout);
+        }
+        if self == Self::Mhz20 {
+            return if high && rate == 1_000_000_000 {
+                Status::Bypass20Admitted
+            } else if high {
+                hold(Hold::RateNotCovered)
+            } else {
+                Status::Pending50Ohm(PendingFilter::Bypass)
+            };
         }
         if !high {
             // A qualified termination would still need its own FIR. The
@@ -221,17 +234,15 @@ impl Effective {
         if rate != 1_000_000_000 {
             return hold(Hold::NeedsDesign);
         }
-        if lanes != LaneMode::Single {
-            return hold(Hold::LaneLayout);
-        }
         if special == SpecialRange::UnknownHardware && matches!(self, Self::Mhz350 | Self::Mhz500) {
             return hold(Hold::UnknownHardware);
         }
         match (self, special) {
-            (Self::Mhz250, _) => Status::Offered(Design::Limit250),
+            (Self::Mhz200, _) => hold(Hold::NeedsHighRateBench),
+            (Self::Mhz250, _) => Status::Held(Hold::NeedsHighRateBench, Some(Design::Limit250)),
             (Self::Mhz350, _) => Status::Held(Hold::NeedsSplitGainBench, Some(Design::Full350)),
             (Self::Mhz500, SpecialRange::Special) => Status::Held(Hold::NeedsSplitGainBench, Some(Design::Special500)),
-            (Self::Mhz500, _) => Status::Offered(Design::Full500),
+            (Self::Mhz500, _) => Status::Held(Hold::NeedsHighRateBench, Some(Design::Full500)),
             _ => unreachable!("other bandwidths were handled before FIR selection"),
         }
     }
@@ -318,17 +329,21 @@ mod tests {
         use Design::{Full350, Full500, Special500};
         use Hold::{NeedsDesign, NeedsSplitGainBench, UnsafeReference};
         use SpecialRange::{Ordinary, Special, UnknownHardware};
-        use Status::{Bypass, Held, Offered, Pending50Ohm};
+        use Status::{Bypass20Admitted, Held, Pending50Ohm};
 
         for (model, high, low) in MODELS {
             for (effective, impedance, special, status) in [
-                (Mhz20, OneMegohm, Ordinary, Bypass),
-                (Mhz250, OneMegohm, Ordinary, Offered(Design::Limit250)),
+                (Mhz20, OneMegohm, Ordinary, Bypass20Admitted),
+                (Mhz250, OneMegohm, Ordinary, Held(Hold::NeedsHighRateBench, Some(Design::Limit250))),
                 (
                     high,
                     OneMegohm,
                     Ordinary,
-                    if high == Mhz350 { Held(NeedsSplitGainBench, Some(Full350)) } else { Offered(Full500) },
+                    if high == Mhz350 {
+                        Held(NeedsSplitGainBench, Some(Full350))
+                    } else {
+                        Held(Hold::NeedsHighRateBench, Some(Full500))
+                    },
                 ),
                 (
                     high,
@@ -381,9 +396,9 @@ mod tests {
                                     assert!(matches!(selection.status, Status::Pending50Ohm(_)));
                                 }
                                 if rate > lanes.max_rate() || (model == Model::Mho982 && lanes == LaneMode::Quad) {
-                                    assert!(!matches!(selection.status, Status::Bypass | Status::Offered(_)));
+                                    assert!(!matches!(selection.status, Status::Bypass | Status::Bypass20Admitted));
                                 }
-                                if let Status::Offered(design) | Status::Held(_, Some(design)) = selection.status {
+                                if let Status::Held(_, Some(design)) = selection.status {
                                     assert_eq!(rate, 1_000_000_000);
                                     assert_eq!(lanes, LaneMode::Single);
                                     assert_eq!(impedance, OneMegohm);
