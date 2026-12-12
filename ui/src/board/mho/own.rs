@@ -554,9 +554,8 @@ impl Own {
     /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep and CH4's setting the
     /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then
     /// every `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
-    /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
-    /// the screen's stamp of the request the capture was armed for (`Asked::stamp`); after a SINGLE's frame the stop,
-    /// and nothing armed while the screen asks the SINGLE of that stamp. Err stops the thread.
+    /// anew), AUTO's limit, a queued FORCE and the gate, until frames are readable; the read and the frames handed to the screen with
+    /// the screen's stamp of the arm; after a SINGLE's frame the stop. Err stops the thread.
     fn pass(
         &mut self,
         io: &mut impl ff::Io,
@@ -623,6 +622,9 @@ impl Own {
                     "no frame readable within {} s of the arm with the sweep AUTO, which triggers by itself",
                     ff::TRIGGER_LIMIT_US / 1_000_000
                 ));
+            }
+            if std::mem::take(&mut lock(out).force) {
+                self.scope.force(io);
             }
             if let Some(n) = self.scope.gate(io, base, frames)? {
                 break n;
@@ -1039,6 +1041,7 @@ mod tests {
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<u8>,
         pair: bool,
+        force_releases: bool,
     }
 
     impl Bus for Board {
@@ -1047,6 +1050,9 @@ mod tests {
             if off == 0x4014 {
                 self.base = v;
                 self.looks = 0;
+            }
+            if self.force_releases && off == ff::trig::MODE && v & ff::trig::FORCE != 0 {
+                self.never = false;
             }
         }
         fn rd(&mut self, off: u32) -> u32 {
@@ -1914,6 +1920,54 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("990 ms maximum"));
         assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");
+    }
+
+    #[test]
+    fn force_pulses_once_on_a_waiting_normal_capture() {
+        let out = shared(want_at(false, 0.0, 0.0));
+        let mut b = Board { never: true, ready: 1, force_releases: true, ..Default::default() };
+        let mut o = own();
+        o.scope.s205c = 0x8000_1041;
+        let mut looks = 0;
+        let mut watch = || {
+            looks += 1;
+            if looks == 3 {
+                lock(&out).force = true;
+            }
+            Ok(())
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Published(1));
+        assert_eq!(writes(&b, ff::trig::MODE), [0x8000_1061, 0x8000_1041]);
+        let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        let pulse = b.log.iter().position(|&e| e == ('w', ff::trig::MODE, 0x8000_1061)).unwrap();
+        let c2h = b.log.iter().position(|e| e.0 == 'c').unwrap();
+        assert!(arm < pulse && pulse < c2h);
+        assert_eq!(b.log[pulse + 1], ('w', ff::trig::MODE, 0x8000_1041));
+        assert_eq!(o.scope.s205c, 0x8000_1041);
+        assert!(!lock(&out).force);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(writes(&b, ff::trig::MODE).len(), 2);
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn stop_cancels_the_old_force_but_not_a_new_force_from_stop() {
+        let out = shared(want_at(false, 0.0, 0.0));
+        let src = crate::wave::Source::Hw { shared: out.clone(), seen: 0 };
+        let mut m = Model::default();
+        assert!(src.force_hw());
+        src.hw_hold(&mut m, true, 1, false, false, |_| {});
+        assert!(!lock(&out).force);
+        assert!(src.force_hw());
+        src.hw_hold(&mut m, true, 1, false, false, |_| {});
+        src.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert!(lock(&out).force);
+        src.hw_hold(&mut m, true, 1, false, true, |_| {});
+        assert!(!lock(&out).force);
+        src.force_hw();
+        src.hw_hold(&mut m, true, 1, false, true, |_| {});
+        src.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert!(!lock(&out).force, "memory containment leaves no FORCE for the next run");
     }
 
     /// The board, and the screen pressing STOP at a given look at the gate.

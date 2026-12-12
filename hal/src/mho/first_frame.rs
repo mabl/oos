@@ -746,6 +746,8 @@ pub mod trig {
     /// cleared for an analog source with DC coupling).
     pub const MODE: u32 = 0x205c;
     pub const TRIGGER_MODE: u32 = 0x1f;
+    /// Software FORCE request; the stock system sets then immediately clears it in the shared mux word.
+    pub const FORCE: u32 = 1 << 5;
     pub const PROCESSING_BYPASS: u32 = 1 << 12;
     /// The trigger's IIR filter word: the selector (bits 1:0; 0 for DC), the source (bits 3:2), the coefficient code
     /// (bits 17:4; 0x800, the code the stock coupling setting writes); bits 31:18 kept.
@@ -1576,6 +1578,7 @@ impl Scope {
             (self.s201c & trig::EVENT == 0, "engine A's event selector is not clear"),
             (self.s2034 & trig::EVENT == 0, "engine B's event selector is not clear"),
             (self.s205c & trig::TRIGGER_MODE == 0, "the trigger mode is not the edge"),
+            (self.s205c & trig::FORCE == 0, "the FORCE request is set"),
             (self.s205c & trig::PROCESSING_BYPASS == 0, "the trigger processing bypass is set"),
             (self.s208c & !trig::IIR_KEEP == iir, "the trigger's IIR word is not DC on the selected channel"),
         ];

@@ -716,11 +716,11 @@ mod tests {
         beside.scope.s201c ^= !(trig::SOURCE | trig::PATTERN | trig::EVENT);
         beside.scope.s2034 ^= !trig::EVENT;
         beside.scope.s1004 ^= !spu::TRIGGER_PEAK_RISING;
-        beside.scope.s205c ^= !(trig::TRIGGER_MODE | trig::PROCESSING_BYPASS);
+        beside.scope.s205c ^= !(trig::TRIGGER_MODE | trig::PROCESSING_BYPASS | trig::FORCE);
         beside.scope.s208c ^= trig::IIR_KEEP;
         assert_eq!(parse(&text(&beside)).unwrap(), beside, "only the owned fields are compared");
         type Break = fn(&mut Scope);
-        let cases: [(Break, &str); 13] = [
+        let cases: [(Break, &str); 14] = [
             (|c| c.fpga.s4004 |= SCU_RUN, "run request is not clear"),
             (|c| c.s4008 |= 1, "capture mask"),
             (|c| c.s201c = (c.s201c & !trig::PATTERN) | trig::pattern(2, 0, 2, 0), "pattern is not the rising"),
@@ -730,6 +730,7 @@ mod tests {
             (|c| c.s201c |= 4 << 24, "engine A's event selector"),
             (|c| c.s2034 |= 2 << 24, "engine B's event selector"),
             (|c| c.s205c |= 1, "trigger mode is not the edge"),
+            (|c| c.s205c |= trig::FORCE, "FORCE request is set"),
             (|c| c.s205c |= trig::PROCESSING_BYPASS, "processing bypass is set"),
             (|c| c.s208c |= 1, "IIR word is not DC"),
             (|c| c.s208c ^= 1 << 2, "IIR word is not DC on the selected channel"),

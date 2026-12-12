@@ -296,6 +296,9 @@ fn a_live_force_trigger_asks_the_hardware_thread_to_pulse() {
     line(&mut s, &mut ui, &cv, ":TFOR");
     assert!(shared.lock().unwrap().force, "the acquisition thread pulses the FPGA force bit");
     assert_eq!(ui.m.run, RunState::Run);
+    shared.lock().unwrap().force = false;
+    ui.key(crate::ui::key::FORCE);
+    assert!(shared.lock().unwrap().force, "the screen queues the same request");
 }
 
 #[test]
