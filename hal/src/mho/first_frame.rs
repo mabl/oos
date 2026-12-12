@@ -189,40 +189,6 @@ pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
 
 // ---- vertical arithmetic (sample conversion)
 
-/// The waveform gain stage of a ready acquisition from the record's gain: the ADC gain code (1 below 2, else 2 with
-/// half the gain), the saved effective gain (binary64), the binary32 gain capped at 508, the Q10 gain word and the
-/// offset word.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Wpu {
-    pub code: u8,
-    pub effective: f64,
-    pub gain_word: u32,
-    pub offset_word: u32,
-}
-
-pub fn wpu(gamma: f64) -> Wpu {
-    let (code, effective) = if gamma < 2.0 { (1, gamma) } else { (2, gamma / 2.0) };
-    let g = (effective as f32).min(508.0);
-    let gain_word = (g * 1024.0) as i32 as u32;
-    let product = g * 32768.0;
-    let offset_word = (32768.0 - product) as i32 as u32;
-    Wpu { code, effective, gain_word, offset_word }
-}
-
-/// The waveform gain stage with the coupling: `wpu` for DC and AC; for GND the stock waveform setting's substitution,
-/// the ADC gain code and the saved effective gain as `wpu`, the gain word 0 and the offset word the ground code of the
-/// offset, `i32(f32(f32(O) / f32(S)) * 7500 + 32768)` in binary32: with the ground within the 16-bit codes every sample
-/// reads it, 0 V at the input; with 0 V beyond the codes' range (an offset of more than about 4.4 divisions) what the
-/// FPGA returns for an offset word outside 0..65535 is not established (the trace is off the screen either way).
-pub fn wpu_of(gamma: f64, coupling: Coupling, offset_nv: i64, scale_nv: i64) -> Wpu {
-    let w = wpu(gamma);
-    if coupling != Coupling::Gnd {
-        return w;
-    }
-    let ground = (offset_nv as f32 / scale_nv as f32) * 7500.0f32 + 32768.0f32;
-    Wpu { gain_word: 0, offset_word: ground as i32 as u32, ..w }
-}
-
 /// 0x105c for code 1 or 2 in lane mode 1 (the sample packer: the byte 85 * code in all four bytes).
 pub fn coarse_gain_word(code: u8) -> u32 {
     (85 * (code as u32 % 4)) * 0x0101_0101
@@ -1757,6 +1723,7 @@ impl Scope {
             return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
         }
         filter.coupling.check(to, to_cal.offset_limit_nv())?;
+        to_cal.check_gain(vt.coupling)?;
         let dac = OffsetDac::of(to_cal).code(to.offset_nv);
         let mut s = *afe;
         let mut ops = if vf.scale_nv != vt.scale_nv || vf.band != vt.band {
@@ -1866,6 +1833,7 @@ fn check_start(cal: &Cal, s: &Settings) -> Result<(), String> {
     if v.coupling != Coupling::Dc {
         return Err("the start configures DC coupling; AC and GND are a change after it".into());
     }
+    cal.check_gain(v.coupling)?;
     check_settings(s, cal.offset_limit_nv())
 }
 
@@ -2359,6 +2327,57 @@ mod tests {
 
     fn cal_of(p: &[Vec<u8>; 5], model: u32, v: &Vertical) -> Result<Cal, String> {
         cal(&p[0], &p[1], &p[2], &p[3], &p[4], model, v)
+    }
+
+    #[test]
+    fn only_ground_can_use_a_gain_outside_the_waveform_encoding() {
+        let mut p = payloads(SCALE_NV, Band::Full, [0, 1, 1, 1, 0, 3, 0]);
+        let at = calfiles::vertical_offset(3, CHANNEL, calfiles::slot(SCALE_NV).unwrap()).unwrap();
+        for (raw, word) in
+            [(2f64.powi(-20), None), (1016.25, None), (2f64.powi(-10), Some(1)), (1016.0, Some(508 * 1024))]
+        {
+            p[0][at + 40..at + 48].copy_from_slice(&raw.to_le_bytes());
+            for coupling in [Coupling::Dc, Coupling::Ac] {
+                let result = cal_of(&p, 17, &Vertical { coupling, ..FIRST });
+                if let Some(word) = word {
+                    let c = result.unwrap();
+                    assert_eq!(c.record.gain, raw);
+                    assert_eq!(wpu(c.record.gain).gain_word, word);
+                } else {
+                    assert!(result.unwrap_err().contains("cannot be encoded"));
+                }
+            }
+            let c = cal_of(&p, 17, &Vertical { coupling: Coupling::Gnd, ..FIRST }).unwrap();
+            assert_eq!(wpu_of(c.record.gain, Coupling::Gnd, 0, SCALE_NV).gain_word, 0);
+            assert_eq!(c.check_gain(Coupling::Dc).is_ok(), word.is_some());
+            if word.is_none() {
+                let mut board = Board::default();
+                let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+                let mut fpga = Fpga::default();
+                let (_, result) =
+                    run(&mut board, &c, &settings(), &mut shadows, &mut fpga, &[], 1, &Overrides::default());
+                assert!(result.unwrap_err().contains("cannot be encoded"));
+                assert!(board.log.is_empty() && board.afe.is_empty() && board.gears.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stock_origin_and_ground_quantization_are_distinct_from_the_cpu_codes() {
+        let w = wpu(1.000976);
+        assert_eq!((w.gain_word, w.offset_word as i32), (1024, -31));
+        // Model the affine transform, not a claim about FPGA rounding or clipping.
+        let affine = |raw| raw * w.gain_word as i32 / 1024 + w.offset_word as i32;
+        assert_eq!([32668, 32768, 32868].map(affine), [32637, 32737, 32837]);
+        for (offset, cpu, wpu) in
+            [(-10_000, 32767, 32767), (-5_000, 32768, 32767), (5_000, 32768, 32768), (10_000, 32769, 32769)]
+        {
+            let scale = 75_000_000;
+            assert_eq!(ground(offset, scale), cpu);
+            assert_eq!(wpu_of(1.0, Coupling::Gnd, offset, scale).offset_word, wpu);
+        }
+        assert_eq!(ground(-1_000_000, 66_000_000), 32655);
+        assert_eq!(wpu_of(1.0, Coupling::Gnd, -1_000_000, 66_000_000).offset_word, 32654);
     }
 
     #[test]

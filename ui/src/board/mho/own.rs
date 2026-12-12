@@ -844,6 +844,7 @@ fn vertical(
     let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, ..from };
     let key = |v: ff::Vertical| (v.scale_nv, v.band);
     let cal = if key(vertical) == key(from.vertical) { current.clone() } else { book.cal(&vertical)? };
+    cal.check_gain(coupling)?;
     w.filter.coupling.check(&to, cal.offset_limit_nv())?;
     Ok((to, cal))
 }

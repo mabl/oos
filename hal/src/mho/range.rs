@@ -110,6 +110,11 @@ pub struct Cal {
 }
 
 impl Cal {
+    /// Validate the raw record for this coupling, including when a cached GND record is reused for DC or AC.
+    pub fn check_gain(&self, coupling: Coupling) -> Result<(), &'static str> {
+        check_wave_gain(self.record.gain, coupling)
+    }
+
     /// The record's input-gain selector (0 to 3: `Book::cal` checks it).
     pub fn input(&self) -> usize {
         self.record.g[0] as usize
@@ -119,6 +124,62 @@ impl Cal {
     pub fn offset_limit_nv(&self) -> i64 {
         setting_limit_nv(self.selection.key_nv, self.input())
     }
+}
+
+/// The waveform gain stage of a ready acquisition: the ADC gain code (1 below 2, else 2 with half the raw gain),
+/// unquantized effective gain for the comparator, and the packed gain and origin for the waveform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wpu {
+    pub code: u8,
+    pub effective: f64,
+    pub gain_word: u32,
+    pub offset_word: u32,
+}
+
+const WAVE_GAIN_CAP: f32 = 508.0;
+const WAVE_GAIN_Q: f32 = 1024.0;
+
+fn check_wave_gain(raw: f64, coupling: Coupling) -> Result<(), &'static str> {
+    let (_, effective) = wave_gain(raw);
+    let bin32 = effective as f32;
+    if !raw.is_finite() || raw <= 0.0 || !bin32.is_finite() {
+        return Err("the record's gain is not usable (must be finite and positive)");
+    }
+    // Zero disables the signal in GND. Above the cap the waveform and comparator would use different gains.
+    if coupling != Coupling::Gnd && (bin32 * WAVE_GAIN_Q < 1.0 || bin32 > WAVE_GAIN_CAP) {
+        return Err("the record's gain cannot be encoded for DC or AC");
+    }
+    Ok(())
+}
+
+fn wave_gain(raw: f64) -> (u8, f64) {
+    if raw < 2.0 {
+        (1, raw)
+    } else {
+        (2, raw / 2.0)
+    }
+}
+
+pub fn wpu(raw: f64) -> Wpu {
+    let (code, effective) = wave_gain(raw);
+    let g = (effective as f32).min(WAVE_GAIN_CAP);
+    let gain_word = (g * WAVE_GAIN_Q) as i32 as u32;
+    // Keep stock's binary32 origin, not one derived from the truncated gain word; the analog effect is unqualified.
+    let product = g * 32768.0;
+    let offset_word = (32768.0 - product) as i32 as u32;
+    Wpu { code, effective, gain_word, offset_word }
+}
+
+/// GND keeps the ADC gain code and comparator gain, with waveform gain 0 and the stock binary32 ground word.
+/// The CPU ground truncates before adding midscale, so the two can differ by one code. What the FPGA returns when
+/// this word lies outside 0..=65535 (about 4.4 divisions of offset) is not established.
+pub fn wpu_of(raw: f64, coupling: Coupling, offset_nv: i64, scale_nv: i64) -> Wpu {
+    let w = wpu(raw);
+    if coupling != Coupling::Gnd {
+        return w;
+    }
+    let ground = (offset_nv as f32 / scale_nv as f32) * 7500.0f32 + 32768.0f32;
+    Wpu { gain_word: 0, offset_word: ground as i32 as u32, ..w }
 }
 
 /// The groups of zero corrections in a channel's block of `cal_afe_zero.hex` (35 words, 0x8c bytes) that the stock
@@ -266,7 +327,8 @@ impl Book {
     /// the MHO934's and the 500 MHz class the MHO954, MHO984 and MHO98 take at 1 MOhm; 2 for the 20 MHz limit); a
     /// record whose key is not the grid's; a selector of the record outside its field; a pairing of input gain and VGA
     /// for which the stock system writes no zero correction (`zero::at`); a gain that is not finite and positive or
-    /// whose effective gain overflows binary32; an offset-DAC coefficient that is 0 or not finite; offset-DAC inputs
+    /// whose waveform gain would pack to zero or hit the cap in DC or AC; an offset-DAC coefficient that is 0 or not
+    /// finite; offset-DAC inputs
     /// that fail `OffsetDac::check` (its codes at the setting's offset limits outside the DAC's range).
     pub fn cal(&self, v: &Vertical) -> Result<Cal, String> {
         let at = format!("CH{} at {} mV/div", self.channel + 1, v.scale_nv as f64 / 1e6);
@@ -307,10 +369,7 @@ impl Book {
                 at, input, vga
             ));
         };
-        let g = record.gain;
-        if !g.is_finite() || g <= 0.0 || !((if g < 2.0 { g } else { g / 2.0 }) as f32).is_finite() {
-            return Err(format!("cal_vertical.hex: {}: the record's gain is not usable (not finite and positive)", at));
-        }
+        check_wave_gain(record.gain, v.coupling).map_err(|why| format!("cal_vertical.hex: {at}: {why}"))?;
         let lsb = self.lsb[input as usize].ok_or("cal_lsb.hex: no coefficient")?;
         if !lsb.is_finite() || lsb == 0.0 {
             return Err(format!("cal_lsb.hex: {}: the offset-DAC coefficient is 0 or not finite", at));
