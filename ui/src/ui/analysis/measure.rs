@@ -289,7 +289,7 @@ impl Ui {
             return false;
         }
         match rec.raw.as_ref() {
-            Some(raw) if !raw.frame.envelope && raw.frame.ch.get(c).is_some_and(|v| v.len() >= 2) => false,
+            Some(raw) if raw.frame.native_samples() && raw.frame.ch.get(c).is_some_and(|v| v.len() >= 2) => false,
             raw => rec.pairs || raw.is_some_and(|r| r.frame.envelope),
         }
     }
@@ -302,10 +302,13 @@ impl Ui {
         c: usize,
     ) -> Option<(&'a [f32], f64, f64)> {
         let rec = self.measurement_record(rec);
+        if rec.input == crate::wave::SampleKind::Processed {
+            return None;
+        }
         let screen = rec.ch.get(c)?;
         let (samples, t0, dt) = if let Some(raw) = rec.raw.as_ref().filter(|raw| {
             rec.input != crate::wave::SampleKind::HiRes
-                && !raw.frame.envelope
+                && raw.frame.native_samples()
                 && raw.frame.ch.get(c).is_some_and(|v| v.len() >= 2)
         }) {
             (raw.frame.ch.get(c)?.as_slice(), raw.t0 - raw.i0 as f64 * raw.frame.dt, raw.frame.dt)
@@ -508,18 +511,21 @@ impl Ui {
             let mut worker = self.azr.ref_measure_worker.borrow_mut();
             let worker = worker.get_or_insert_with(RefMeasureWorker::open);
             if !worker.busy() && self.channel_has_turn(channel) {
-                let input =
-                    if let Some(raw) = record.raw.as_ref().filter(|_| record.input != crate::wave::SampleKind::HiRes) {
-                        let values = &raw.frame.ch[channel];
-                        let offset = (samples.as_ptr() as usize).checked_sub(values.as_ptr() as usize)?;
-                        let lo = offset / std::mem::size_of::<f32>();
-                        if lo.checked_add(samples.len())? > values.len() {
-                            return None;
-                        }
-                        MeasureSamples::Native { frame: Arc::clone(&raw.frame), channel, lo, hi: lo + samples.len() }
-                    } else {
-                        MeasureSamples::Owned(samples.to_vec())
-                    };
+                let input = if let Some(raw) = record.raw.as_ref().filter(|raw| {
+                    record.input != crate::wave::SampleKind::HiRes
+                        && raw.frame.native_samples()
+                        && raw.frame.ch[channel].len() >= 2
+                }) {
+                    let values = &raw.frame.ch[channel];
+                    let offset = (samples.as_ptr() as usize).checked_sub(values.as_ptr() as usize)?;
+                    let lo = offset / std::mem::size_of::<f32>();
+                    if lo.checked_add(samples.len())? > values.len() {
+                        return None;
+                    }
+                    MeasureSamples::Native { frame: Arc::clone(&raw.frame), channel, lo, hi: lo + samples.len() }
+                } else {
+                    MeasureSamples::Owned(samples.to_vec())
+                };
                 let job = RefMeasureJob {
                     source: WaveId::Ch(channel),
                     key,

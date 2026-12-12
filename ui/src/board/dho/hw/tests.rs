@@ -903,6 +903,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         captured: None,
         la: None,
         fixed_ti: None,
+        nominal_ti: None,
         hw_avg: false,
         basic: Default::default(),
     };

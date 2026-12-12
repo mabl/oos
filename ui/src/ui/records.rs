@@ -204,7 +204,7 @@ impl Ui {
         let r = self.last[0].as_ref()?.raw.as_ref()?;
         let v = r.frame.ch.get(c)?;
         // a compressed frame holds min/max pairs, not samples: then the screen record is the answer
-        (!v.is_empty() && !r.frame.envelope).then(|| (v.len(), r.frame.dt, r.t0 - r.i0 as f64 * r.frame.dt))
+        (!v.is_empty() && r.frame.native_samples()).then(|| (v.len(), r.frame.dt, r.t0 - r.i0 as f64 * r.frame.dt))
     }
 
     /// The samples of `raw_info`.
@@ -212,7 +212,7 @@ impl Ui {
     pub fn raw_volts(&self, c: usize) -> Option<Vec<f32>> {
         let r = self.last[0].as_ref()?.raw.as_ref()?;
         let v = r.frame.ch.get(c)?;
-        (!r.frame.envelope).then(|| v.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect())
+        r.frame.native_samples().then(|| v.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect())
     }
 
     pub fn record_volts(&self, c: usize) -> Vec<f32> {
@@ -235,6 +235,14 @@ impl Ui {
         let rec =
             if memory { self.stop.raw.as_ref().filter(|_| self.history.pos.is_none()) } else { self.stop_picture() }
                 .or(self.last[0].as_ref())?;
+        if !memory {
+            if let Some(frame) = rec.raw.as_ref().map(|r| &r.frame) {
+                if let Some(trigger) = frame.nominal_ti {
+                    let v = frame.ch.get(c)?;
+                    return (!v.is_empty()).then_some((v, frame.dt, -trigger * frame.dt));
+                }
+            }
+        }
         let v = rec.ch.get(c)?;
         (!v.is_empty()).then_some((v.as_slice(), rec.dt, rec.t0))
     }
@@ -249,7 +257,7 @@ impl Ui {
             .or(self.last[0].as_ref())?
             .raw
             .as_ref()
-            .filter(|r| !r.frame.envelope)?;
+            .filter(|r| r.frame.native_samples())?;
         let v = raw.frame.ch.get(c)?;
         (!v.is_empty() && raw.frame.dt.is_finite() && raw.frame.dt > 0.0)
             .then(|| (v.as_slice(), raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt))
@@ -269,6 +277,28 @@ impl Ui {
     /// `(dt, t0)` of that same record. None when it is empty.
     pub fn channel_origin(&self, c: usize, memory: bool) -> Option<(f64, f64)> {
         self.channel_view(c, memory).map(|(_, dt, t0)| (dt, t0))
+    }
+
+    /// The MHO own path's deep record cannot fall back to the screen in a RAW read.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_raw(
+        &self,
+        c: usize,
+    ) -> Option<(&crate::board::HwShared, Option<crate::board::mho::retained::Record>)> {
+        let crate::wave::Source::Hw { shared, .. } = &self.src else { return None };
+        let g = crate::board::lock(shared);
+        if !g.mho_raw.own
+            || (g.mho_raw.record.is_none() && g.frame.acq.1 <= 1_000_000 && mdepths()[self.m.mdepth].1 <= 1_000_000)
+        {
+            return None;
+        }
+        let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.seq);
+        Some((
+            shared,
+            g.mho_raw
+                .record
+                .filter(|r| g.hold && self.m.run == RunState::Stop && r.scale[c].is_some() && shown == Some(r.seq)),
+        ))
     }
 
     /// One page of a channel, 1-based inclusive, the same numbering as `:WAVeform:STARt` and `:WAVeform:STOP`.
@@ -584,7 +614,8 @@ impl Ui {
         rec: &Record,
         c: usize,
     ) -> Option<(std::sync::Arc<crate::board::Frame>, usize, usize)> {
-        let r = rec.raw.as_ref().filter(|_| rec.input != crate::wave::SampleKind::HiRes)?;
+        let r =
+            rec.raw.as_ref().filter(|r| rec.input != crate::wave::SampleKind::HiRes && !r.frame.screen_processed())?;
         (r.i1 <= r.frame.ch[c].len() && r.i1 - r.i0 > rec.ch[c].len()).then(|| (r.frame.clone(), r.i0, r.i1))
     }
 

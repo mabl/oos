@@ -446,8 +446,9 @@ yet known why. Take 10k points or more meanwhile.
 setup the screen restored, or CH1 alone without a saved setup. Each input has its own scale
 (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The supported edge
 source is the selected input, or either input in the pair. Startup uses a rising edge, on CH1
-for the pair. RUN, STOP, AUTO, NORMAL, SINGLE, the time base, supported depths (1k to 1M points
-per input) and position follow the screen up to 500 MSa/s. Another mask requires another
+for the pair. RUN, STOP, AUTO, NORMAL, SINGLE, the time base, Auto or supported explicit depths
+through 100M points with one input or 50M per input with the pair, and positions inside the record
+are subject to the [time base and read limits](protocols/mho-acquisition.md). Another mask requires another
 own start; the screen holds unsupported settings, including other masks, 50 Ohm and faster
 rates. The two channels of the pair are published from the same frame; both take the requested
 vertical setting at startup, then follow their own controls. The pair is synthetic-tested,

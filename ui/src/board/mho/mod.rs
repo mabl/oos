@@ -21,6 +21,7 @@ mod live;
 mod own;
 #[cfg(target_os = "linux")]
 mod poke;
+pub(crate) mod retained;
 #[cfg(target_os = "linux")]
 mod roll;
 #[cfg(target_os = "linux")]
@@ -161,6 +162,7 @@ impl Board for Mho {
             own_seeded: own_seeded(),
             depth: (m.mdepth != 0).then(|| {
                 let (rate, depth) = m.srate_depth();
+                let depth = if own_seeded() { crate::model::mdepths()[m.mdepth].1 } else { depth };
                 (rate, depth.min(u32::MAX as u64) as u32)
             }),
         }
@@ -495,14 +497,14 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// key of the grid from 1 mV/div to 10 V/div at the input (the probe ratio the screen's factor), DC, AC or GND, full
 /// bandwidth or the 20 MHz limit, its offset within the limit of its scale and bandwidth (`limits`: the offset limits
 /// the thread read, `Book::offset_limits`; without them the data sheet's ranges, `nominal_offset_limit_nv`; a scale
-/// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); a depth of 1k,
-/// 10k, 100k or 1M points, a time base that `first_frame::view` covers at it, the position within its limit
-/// (`first_frame::delay_limit_fs`: the trigger point on the screen; the thread takes it in whole sample periods),
+/// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); Auto or a
+/// covered explicit depth, a time base that `first_frame::view_for` covers at it, the trigger inside the record
+/// (`View::delay_limit`; the thread takes the position in whole sample periods),
 /// Normal acquisition; an edge trigger on an acquired channel, its level within 4.5 divisions of the screen's centre
 /// (`first_frame::level_limits`); the logic analyser off. Sets every unsupported setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
-/// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; another depth, Auto among
-/// them, to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
+/// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; an unsupported depth
+/// to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
 /// knob's direction); a position beyond its limit to the
 /// limit) and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and STOP and what only the screen does (display, measurements,
 /// cursors) stay the screen's.
@@ -564,7 +566,10 @@ fn own_target_from(
     }
     let depths = crate::model::mdepths();
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
-    if pin(!ff::DEPTHS.iter().any(|&d| d as u64 == points(m.mdepth)), "the memory depth (1k to 1M)") {
+    if pin(
+        m.mdepth != 0 && !ff::supported_depth(points(m.mdepth) as u32, pair),
+        "the memory depth for the active channels",
+    ) {
         m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
     }
     let depth = points(m.mdepth) as u32;
@@ -587,9 +592,9 @@ fn own_target_from(
         }
     }
     if let Some(v) = at(m.tscale) {
-        let limit = ff::delay_limit_fs(v.h.timebase_fs, v.dt);
+        let limit = v.delay_limit();
         let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
-        if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point on the screen)") {
+        if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
             m.delay = (limit as f64 / 1e15) as f32 * m.delay.signum();
         }
     }
@@ -755,7 +760,7 @@ mod tests {
     fn the_own_target_holds_what_the_start_does_not_cover_and_names_it() {
         let mut m = Model::default();
         let back = own_target(&mut m, None);
-        for what in ["CH1", "CH4 off", "the memory depth (1k to 1M)", "the trigger source"] {
+        for what in ["CH1", "CH4 off", "the trigger source"] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
         }
         let fixed = m.clone();
@@ -782,6 +787,7 @@ mod tests {
         let v = crate::model::VSCALES[m.ch[3].vscale] as f64 * m.ch[3].vfine as f64;
         assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(51_000_000), "the first key above 50.65 mV/div");
         m.ch[1].on = true;
+        m.mdepth = crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap();
         m.tscale = crate::model::tscales().iter().position(|&t| t == 1e-6).unwrap();
         m.trig_type = TrigType::Pulse;
         m.slope = Slope::Fall;
@@ -848,10 +854,10 @@ mod tests {
             assert!(own_target(&mut m, None).is_empty(), "{} s/div at {}", t, d);
         }
         (m.tscale, m.mdepth) = (step(200e-6), depth(10_000_000));
-        assert_eq!(own_target(&mut m, None), ["the memory depth (1k to 1M)"]);
-        assert_eq!((ts[m.tscale], crate::model::mdepths()[m.mdepth].1), (200e-6, 10_000));
+        assert_eq!(own_target(&mut m, None).len(), 1);
+        assert_eq!((ts[m.tscale], crate::model::mdepths()[m.mdepth].1), (2e-3, 10_000_000));
         m.mdepth = 0;
-        assert_eq!(own_target(&mut m, None), ["the memory depth (1k to 1M)"], "Auto");
+        assert!(own_target(&mut m, None).is_empty(), "Auto");
         (m.tscale, m.mdepth) = (step(2e-6), depth(1_000_000));
         assert_eq!(own_target(&mut m, None).len(), 1);
         assert_eq!(ts[m.tscale], 200e-6, "1M: from 200 us/div");
@@ -880,7 +886,7 @@ mod tests {
         assert!(own_target(&mut m, None).is_empty(), "10 us less 2 ns");
         for wide in [10e-6f32, -12e-6, 1.0] {
             m.delay = wide;
-            assert_eq!(own_target(&mut m, None), ["the horizontal position (the trigger point on the screen)"]);
+            assert_eq!(own_target(&mut m, None), ["the horizontal position (the trigger point inside the record)"]);
             assert!((m.delay.abs() - 9.998e-6).abs() < 1e-12 && m.delay.signum() == wide.signum(), "{}", m.delay);
             assert!(own_target(&mut m, None).is_empty(), "the clamped position stays");
         }

@@ -63,6 +63,7 @@ pub enum SampleKind {
     #[default]
     Raw,
     Envelope,
+    Processed,
     Peak,
     HiRes,
 }
@@ -71,6 +72,7 @@ impl SampleKind {
     pub fn timing_problem(self) -> Option<&'static str> {
         match self {
             Self::Envelope => Some("Min/max envelope has no sample timing"),
+            Self::Processed => Some("Compressed view has no native sample timing"),
             Self::Peak => Some("Peak min/max has no sample timing"),
             Self::Raw | Self::HiRes => None,
         }
@@ -1096,6 +1098,7 @@ fn acquire_replay(
         basic,
         la: None,
         fixed_ti: None,
+        nominal_ti: None,
         hw_avg: false,
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });

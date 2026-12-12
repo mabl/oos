@@ -29,7 +29,7 @@
 //! scale of the 1 MOhm grid (1 mV/div to 10 V/div at the input), DC, AC or GND coupling and the 20 MHz limit, each word
 //! from the same formulas as the start's and the unit's calibration record of the setting (`Book::cal`), and with
 //! another horizontal setting (`Scope::horizontal`): a time base, depth and position that `horizontal::view` covers
-//! (with 10k points 2 µs/div to 20 ms/div, the depths 1k to 1M, rates up to 500 MSa/s, the trigger point on the screen),
+//! (with 10k points 2 µs/div to 20 ms/div, rates up to 500 MSa/s, and the trigger point inside the record),
 //! written as the scope configuration of a start at it. `run` is `start` at the first target's 200 µs/div and 10k
 //! points (with census 4), one Single, the Run and the stop.
 //!
@@ -64,6 +64,8 @@ use super::{acq, afe_init};
 mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
 mod pair;
+mod retained;
+pub use retained::check_retained_page;
 mod shape;
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
@@ -524,7 +526,11 @@ impl<R: std::io::Read> std::io::Read for OneRead<R> {
         if std::mem::replace(&mut self.done, true) {
             return Ok(0);
         }
-        self.inner.read(buf)
+        let count = self.inner.read(buf)?;
+        if count > buf.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "C2H returned more bytes than requested"));
+        }
+        Ok(count)
     }
 }
 
@@ -902,7 +908,7 @@ pub mod spu {
     /// `COMPRESSION_FIXED`.
     pub const COMPRESSION_MAIN: u32 = 0x1170;
     pub const COMPRESSION_ZOOM: u32 = 0x1174;
-    pub const COMPRESSION_OFF: u32 = 1;
+    pub const COMPRESSION_ENABLE: u32 = 1 << 31;
     /// The transmit counts: the auxiliary analog count (1000, as the stock system writes it for this setting), main
     /// and zoom (the points rounded up to eight).
     pub const TRANSMIT_AUX: u32 = 0x11fc;
@@ -1236,7 +1242,7 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
         self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
-        self.w(spu::DEPTH, v.h.depth);
+        self.w(spu::DEPTH, v.depth);
         self.w(spu::PRE, v.pre);
         self.w(spu::POST, v.post);
         self.w(spu::ALLOCATION, v.q);
@@ -1285,9 +1291,10 @@ impl<I: Io> Seq<'_, I> {
             self.delay_word(spu::COARSE_DELAY_MAIN, selector, 0);
         }
         self.fine_delay(v, residual);
-        // 8: compression off (factor 1) for main and zoom, the transmit counts, the multiplier word
-        self.w(spu::COMPRESSION_MAIN, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
-        self.w(spu::COMPRESSION_ZOOM, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
+        // 8: main and zoom use the same prepared divisor (zoom is dormant); enable only above one.
+        let compression = compression_word(v.compression);
+        self.w(spu::COMPRESSION_MAIN, compression);
+        self.w(spu::COMPRESSION_ZOOM, compression);
         self.w(spu::TRANSMIT_AUX, spu::TRANSMIT_AUX_COUNT);
         self.w(spu::TRANSMIT_MAIN, tx8(v.points));
         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
@@ -1435,17 +1442,29 @@ impl<I: Io> Seq<'_, I> {
     /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
     /// one read of the n frames.
     fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
+        let last = n.checked_sub(1).and_then(|n| base.checked_add(n)).ok_or("invalid playback range")?;
+        let lanes = self.s.lanes();
+        let frame = 16 + 2 * u64::from(points) * u64::from(lanes);
+        if points == 0 || u64::from(n) > READ_MAX as u64 / frame {
+            return Err("playback frames do not fit one read".into());
+        }
         self.stop();
+        self.play(base, last);
+        let data = self.io.c2h((frame * u64::from(n)) as usize)?;
+        decode_lanes(&data, n as usize, points, lanes)
+    }
+
+    fn play(&mut self, base: u32, last: u32) {
         self.dispatch(|s| {
             s.w(SCU_INTERVAL, 0);
             s.w(SCU_TIMEOUT, 0);
-            s.range(base, base, base.wrapping_add(n - 1), RANGE_SELECT | PLAYBACK, BIT26);
+            s.range(base, base, last, RANGE_SELECT | PLAYBACK, BIT26);
         });
-        let lanes = self.s.lanes();
-        let bytes = n as usize * frame_bytes(points, lanes);
-        let data = self.io.c2h(bytes)?;
-        decode_lanes(&data, n as usize, points, lanes)
     }
+}
+
+fn compression_word(divisor: u32) -> u32 {
+    COMPRESSION_FIXED | (if divisor > 1 { spu::COMPRESSION_ENABLE } else { 0 }) | divisor
 }
 
 /// What a whole first acquisition hands back: the report, and the Single's frame with the Run's frames.
@@ -3244,7 +3263,7 @@ mod tests {
         let before = (b.log.len(), scope);
         let e =
             scope.horizontal(&mut b, &Horizontal { depth: 5_000_000, ..to }, &w, Band::Full, Sweep::Auto).unwrap_err();
-        assert!(e.contains("not one covered"), "{}", e);
+        assert!(e.contains("not covered"), "{}", e);
         scope.fpga.s1000 |= BRACKET;
         assert!(scope.horizontal(&mut b, &to, &w, Band::Full, Sweep::Auto).unwrap_err().contains("bit 8"));
         assert_eq!(b.log.len(), before.0);
@@ -3660,6 +3679,40 @@ mod tests {
             digest(&normal),
             digest(&auto)
         );
+    }
+
+    #[test]
+    fn a_retained_page_replays_one_slot_with_exact_bytes_and_restores_the_view() {
+        let mut io = Board::default();
+        let mut scope =
+            Scope { shape: AcquisitionShape::from_mask(9, AnalogChannel::Ch4).unwrap(), ..Scope::default() };
+        let h = Horizontal { depth: 10_000_000, timebase_fs: 5_000_000_000_000, delay_fs: 0 };
+        let v = view_for(&h, true).unwrap();
+        let slot = v.cap;
+        assert!(scope.read_retained(&mut io, &v, slot, v.depth - 1..v.depth + 1).is_err());
+        assert!(io.log.is_empty() && io.reads.is_empty());
+        let mut wire = vec![0xdb; 16];
+        for i in 0..8u16 {
+            wire.extend(i.to_le_bytes());
+            wire.extend((60_000 - i).to_le_bytes());
+        }
+        io.stream = Some(wire.clone());
+        let tail = v.depth - 8;
+        let frame = scope.read_retained(&mut io, &v, slot, tail + 1..tail + 3).unwrap();
+        assert_eq!(frame.codes, [1, 59_999, 2, 59_998]);
+        assert_eq!(io.reads, [48]);
+        assert_eq!(writes_to(&io, spu::MAIN_WINDOW_START), [tail, v.memory_start]);
+        assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [8, v.points]);
+        assert_eq!(writes_to(&io, spu::COMPRESSION_MAIN), [0x4000_0001, 0xc000_000a]);
+        assert_eq!(writes_to(&io, acq::scu::WINDOW[0]), [slot]);
+        assert!(writes_to(&io, spu::FINE_DELAY_MAIN).is_empty());
+        assert_eq!(scope.fpga.s4004 & SCU_RUN, 0);
+        for wrong in [47, 49] {
+            wire.resize(wrong, 0);
+            io.stream = Some(wire.clone());
+            let mut s = scope;
+            assert!(s.read_retained(&mut io, &v, slot, tail + 1..tail + 3).is_err());
+        }
     }
 
     // Break it catches: census 4 not right after the channel mode's last bridge write (before the acquisition words,

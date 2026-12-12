@@ -158,6 +158,7 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
         la: None,
         hw_avg: false,
         fixed_ti: None,
+        nominal_ti: None,
         basic: Default::default(),
         range: ranges(s),
         full_rate,

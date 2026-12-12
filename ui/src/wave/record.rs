@@ -96,6 +96,9 @@ pub fn trigger_point_in(
     window: f64,
     t_first: f64,
 ) -> Option<f64> {
+    if f.nominal_ti.is_some() {
+        return None;
+    }
     // the software trigger looks only around the hardware trigger point: searching whole 100 k-point frames for
     // every record cost most of the frame time; the video trigger counts fields and keeps the whole frame
     let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
@@ -319,7 +322,7 @@ pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow
 /// minimum and maximum in turn (`frame_peak`), which are drawn as the record's pairs. Peak at the full rate holds plain
 /// samples.
 pub fn drawn_as_record(f: &Frame, m: &Model) -> bool {
-    m.acq == AcqMode::HiRes || frame_peak(f, m)
+    m.acq == AcqMode::HiRes || f.nominal_ti.is_some() || frame_peak(f, m)
 }
 
 /// What the kept places of `places` were worked out for: `t_first`, `dt` and the sample interval as bits, and the
@@ -359,7 +362,7 @@ pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64)
         // scan: point 0 at the left edge of the screen
         -t_first / f.dt
     } else {
-        found.unwrap_or(f.pre as f64)
+        found.or(f.nominal_ti).unwrap_or(f.pre as f64)
     };
     resample(f, m, n, window, t_first, ti, Taken::now(f, m, found.is_some()))
 }
@@ -475,7 +478,9 @@ pub fn resample(
     });
     // LA: the same shift as the analog record (software trigger at `ti` instead of the hardware point `pre`)
     let la = f.la.as_ref().map(|l| crate::logic::LaRec { t0: l.t0 - (ti - f.pre as f64) * f.dt, ..l.clone() });
-    let input = if f.envelope {
+    let input = if f.screen_processed() {
+        crate::wave::SampleKind::Processed
+    } else if f.envelope {
         crate::wave::SampleKind::Envelope
     } else if peak {
         crate::wave::SampleKind::Peak
@@ -531,6 +536,7 @@ mod tests {
             captured: None,
             la: None,
             fixed_ti: None,
+            nominal_ti: None,
             hw_avg: false,
             basic: Default::default(),
         };
@@ -614,6 +620,7 @@ mod tests {
             captured: None,
             la: None,
             fixed_ti: None,
+            nominal_ti: None,
             hw_avg: false,
             basic: Default::default(),
         });
@@ -661,6 +668,7 @@ mod tests {
             captured: None,
             la: None,
             fixed_ti: None,
+            nominal_ti: None,
             hw_avg: false,
             basic: Default::default(),
         };
@@ -698,6 +706,7 @@ mod peak_detect {
             captured: None,
             la: None,
             fixed_ti: None,
+            nominal_ti: None,
             hw_avg: false,
             basic: Default::default(),
         });
@@ -906,6 +915,7 @@ mod bench {
                 captured: None,
                 la: None,
                 fixed_ti: None,
+                nominal_ti: None,
                 hw_avg: false,
                 basic: Default::default(),
             });

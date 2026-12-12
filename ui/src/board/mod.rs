@@ -310,6 +310,8 @@ pub struct Frame {
     /// a frame read again from the stored record in STOP (another part or zoom of it): the trigger is at this
     /// (fractional) sample, which may lie outside the frame, and no software trigger moves it
     pub fixed_ti: Option<f64>,
+    /// Nominal time-axis anchor, not evidence that the hardware trigger fired.
+    pub nominal_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
@@ -345,6 +347,18 @@ impl Frame {
     /// STOP has it, else `stamp`.
     pub fn capture_stamp(&self) -> u64 {
         self.captured.unwrap_or(self.stamp)
+    }
+}
+
+impl Frame {
+    /// A reduced screen transfer on a nominal grid, not the native acquisition samples.
+    pub fn screen_processed(&self) -> bool {
+        self.nominal_ti.is_some() && self.dt * self.acq.0 > 1.5
+    }
+
+    /// One value per sample on the native grid. A window with its trigger outside can still have native samples.
+    pub fn native_samples(&self) -> bool {
+        !self.envelope && !self.screen_processed()
     }
 }
 
@@ -483,6 +497,8 @@ pub struct Shared {
     /// for it when it changes, into `replay` (`hw::stop_window`), charged until the screen takes it or RUN drops it
     pub stop_view: Option<(f64, f64)>,
     pub replay: Option<Replay>,
+    #[cfg(oos_board = "mho")]
+    pub(crate) mho_raw: mho::retained::Retained,
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,

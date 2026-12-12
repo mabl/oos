@@ -221,6 +221,11 @@ BYTE uses unsigned 8-bit samples. WORD uses unsigned **little-endian** 16-bit sa
 
 A block is `#<N><N decimal length digits><payload>`, followed by the response newline. Read the announced byte length; never use newline splitting inside a binary payload. Use `:WAV:STARt`/`:WAV:STOP` for smaller pages; preamble origin is the time of the page's first point. Metadata borrows the record without copying samples. Before copying DATA, the server rejects pages whose worst-case encoded size exceeds 64 MiB with -223; ASCII uses a conservative 14 bytes per sample bound. Long pages still encode on the main-loop path and slow receivers can stall it within existing send timeouts. WORD generally uses less memory than ASCII.
 
+On the MHO900 own path, RAW pages of a deep record require STOP and a still-retained frame matching the stopped
+picture. Send explicit page bounds; use up to 1,000,000 points for one channel or 500,000 per source for the pair
+when the page is already eight-point-aligned. The page origin includes the requested start. An unavailable or
+out-of-record page is refused instead of returning part of the screen trace. Keep the scope stopped between pages.
+
 Minimal standard-library Python reader for a host build started as above:
 
 ```python
@@ -754,4 +759,3 @@ command does not take is refused with `-224`. `:HISTogram:ENABle` and the source
 | --- | --- | --- | --- | --- |
 | `:HISTogram:TYPE[?]` | `HORizontal`, `VERTical`; the query answers `HOR` or `VERT` (`VERT` while it is off) | `hist` | Histogram | The waveform histogram of the Display menu: off, vertical or horizontal. |
 <!-- settings:histogram:end -->
-

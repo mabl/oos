@@ -16,7 +16,7 @@
 //! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the edge trigger's
 //! level, slope, coupling, noise rejection and holdoff, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
-//! 20 ms/div, the depths 1k to 1M, up to 500 MSa/s, the trigger point on the screen; the screen's position in whole
+//! 20 ms/div, Auto or supported explicit depths, up to 500 MSa/s, the trigger inside the record; the position in whole
 //! sample periods), each applied with no capture armed, before the next one: the sweep as the stock configuration
 //! writes it (0x226c and AUTO's interval and timeout), the vertical setting and the level as the stock system
 //! writes them (`Scope::change`: the record of the scale and bandwidth from the unit's calibration files the start
@@ -41,6 +41,7 @@
 //! verified on hardware.
 
 use super::frames::publish_as;
+use super::retained;
 use crate::board::{lock, BasicStats, Frame, HwShared};
 use crate::model::Model;
 use oos_hal::mho::first_frame::{self as ff, Sweep};
@@ -326,7 +327,7 @@ impl Own {
             return format!(
                 "MHO900 (OOS's own start): CH1+CH4, 1 MOhm, {}, {} points/channel, edge trigger on CH{}",
                 ff::timebase_text(self.view.h.timebase_fs),
-                ff::depth_text(self.view.h.depth),
+                ff::depth_text(self.view.depth),
                 self.scope.channel().index() + 1
             );
         }
@@ -345,26 +346,30 @@ impl Own {
             if v.band == ff::Band::Limit20 { ", 20 MHz limit" } else { "" },
             s.offset_nv as f64 / 1e6,
             ff::timebase_text(h.timebase_fs),
-            ff::depth_text(h.depth),
+            ff::depth_text(self.view.depth),
             if h.delay_fs != 0 { format!(", position {} us", h.delay_fs as f64 / 1e9) } else { String::new() },
             s.level_nv as f64 / 1e6
         )
     }
 
     /// The setting the screen asks for, Err with why it is not covered: a scale off the grid, 50 Ohm, a bandwidth
-    /// limit other than 20 MHz, a time base off the grid, the depth Auto; its calibration inputs (`Book::cal`, the
+    /// limit other than 20 MHz, or a time base the requested depth does not support; its calibration inputs (`Book::cal`, the
     /// board's when the vertical setting is unchanged) and its limits (`check_settings`); the horizontal setting with
     /// the position in whole sample periods of its view (the screen's binary32 seconds are not exact), which `view`
     /// covers.
     fn target(&self, w: &Wanted) -> Result<(ff::Settings, ff::Cal, ff::Horizontal), String> {
         let (to, cal) = vertical(w, self.settings, &self.cal, &self.book)?;
+        Ok((to, cal, self.requested_horizontal(w)?))
+    }
+
+    fn requested_horizontal(&self, w: &Wanted) -> Result<ff::Horizontal, String> {
         let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
-        let depth = w.depth.ok_or("the memory depth Auto is not covered yet (1k, 10k, 100k, 1M)")?;
+        let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
         let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
         let dt = ff::view_for(&h, self.scope.pair())?.dt;
         let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
         ff::view_for(&h, self.scope.pair())?;
-        Ok((to, cal, h))
+        Ok(h)
     }
 
     fn follow_pair(&mut self, io: &mut impl ff::Io, out: &HwShared, request: &Asked) -> Result<bool, String> {
@@ -551,6 +556,74 @@ impl Own {
         Ok(())
     }
 
+    fn retain(&self, out: &HwShared, slot: u32) {
+        let v = self.view;
+        let scale =
+            |s: ff::Settings, probe: f64| (s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9);
+        let mut scales = [None; crate::model::NCH];
+        if let Some(ch) = self.scope.shape.physical_input(0) {
+            scales[ch.index()] = Some(scale(self.settings, self.probe));
+        }
+        if let Some(other) = &self.other {
+            scales[ff::CHANNEL] = Some(scale(other.settings, other.probe));
+        }
+        lock(out).mho_raw.record = (v.depth > 1_000_000).then_some(retained::Record {
+            seq: self.seq,
+            slot,
+            depth: v.depth,
+            dt: v.dt as f64 / 1e15,
+            t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
+            scale: scales,
+        });
+    }
+
+    fn serve_page(&mut self, io: &mut impl ff::Io, out: &HwShared) -> Result<(), String> {
+        let (page, record) = {
+            let mut g = lock(out);
+            let page = g.mho_raw.page.take();
+            g.mho_raw.inflight = page.is_some();
+            (page, g.mho_raw.record.filter(|_| g.hold))
+        };
+        let result = page.filter(|p| std::time::Instant::now() < p.expires).map(|p| self.reply_page(io, p, record));
+        lock(out).mho_raw.inflight = false;
+        result.unwrap_or(Ok(()))
+    }
+
+    fn reply_page(
+        &mut self,
+        io: &mut impl ff::Io,
+        p: retained::Page,
+        record: Option<retained::Record>,
+    ) -> Result<(), String> {
+        let Some(r) = record.filter(|r| r.seq == p.seq && r.scale.get(p.channel).is_some_and(Option::is_some)) else {
+            let _ = p.reply.send(Err("the stopped record has changed".into()));
+            return Ok(());
+        };
+        let lanes = self.scope.lanes() as usize;
+        let lane =
+            self.scope.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
+        if let Err(why) = ff::check_retained_page(r.depth, self.scope.pair(), &p.range) {
+            let _ = p.reply.send(Err(why.into()));
+            return Ok(());
+        }
+        let result = self.scope.read_retained(io, &self.view, r.slot, p.range).map(|f| {
+            let (s, probe) = if lane == 1 {
+                let o = self.other.as_ref().expect("pair settings");
+                (o.settings, o.probe)
+            } else {
+                (self.settings, self.probe)
+            };
+            let codes: Vec<_> = f.codes.into_iter().skip(lane).step_by(lanes).collect();
+            let mut volts =
+                ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
+            volts.iter_mut().for_each(|x| *x *= probe as f32);
+            volts
+        });
+        let fault = result.as_ref().err().cloned();
+        let _ = p.reply.send(result);
+        fault.map_or(Ok(()), Err)
+    }
+
     fn check_request(&self, now: &Asked) -> Result<(), String> {
         if let Some(w) = now.vertical {
             self.target(&w)?;
@@ -579,6 +652,7 @@ impl Own {
         };
         if now.hold {
             self.idle(io);
+            self.serve_page(io, out)?;
             let mut g = lock(out);
             g.final_ack = g.final_req;
             self.single_done = None;
@@ -610,6 +684,8 @@ impl Own {
             }
             return Ok(Pass::Held);
         }
+        let before =
+            (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
         self.follow_timers(io, sweep, holdoff)?;
         if self.scope.pair() {
             if !self.follow_pair(io, out, &now)? {
@@ -625,7 +701,15 @@ impl Own {
             (false, 0) => (0, v.run_frames),
             (false, _) => (v.cap, v.run_frames),
         };
-        let stamp = now.stamp;
+        let after =
+            (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+        let stamp = {
+            let mut g = lock(out);
+            if before != after || g.mho_raw.record.is_some_and(|r| (base..base + frames).contains(&r.slot)) {
+                g.mho_raw.record = None;
+            }
+            now.stamp
+        };
         self.scope.capture(io, base, frames);
         self.busy = true;
         let t0 = io.now_us();
@@ -662,6 +746,7 @@ impl Own {
             self.seq += 1;
             publish_as(out, self.screen_frame(f), self.seq, stamp);
         }
+        self.retain(out, base + n - 1);
         if now.single {
             self.single_done = Some(stamp);
             self.idle(io);
@@ -707,10 +792,12 @@ fn vertical(
 /// view's memory range, the part of the record where the screen is), the rate and the record's depth behind it, the
 /// range of codes 0 to 65535 in those volts.
 fn empty_frame(v: &ff::View) -> Frame {
+    let trigger = v.transfer_trigger();
     Frame {
-        dt: v.dt as f64 / 1e15,
+        dt: v.transfer_dt() as f64 / 1e15,
         pre: v.trigger_index() as usize,
-        acq: (v.rate as f64, v.h.depth as usize),
+        nominal_ti: (v.compression > 1 || !(0.0..v.points as f64).contains(&trigger)).then_some(trigger),
+        acq: (v.rate as f64, v.depth as usize),
         ..Frame::default()
     }
 }
@@ -739,6 +826,15 @@ fn fail<I: ff::Io>(
     result: &std::path::Path,
     off: impl FnOnce() -> String,
 ) {
+    let page = {
+        let mut g = lock(out);
+        g.mho_raw.live = false;
+        g.mho_raw.record = None;
+        g.mho_raw.page.take()
+    };
+    if let Some(p) = page {
+        let _ = p.reply.send(Err("the acquisition has stopped".into()));
+    }
     if let Some((own, io)) = board {
         own.scope.stop(io);
     }
@@ -783,7 +879,12 @@ fn zone_watch() -> impl FnMut() -> Result<(), String> {
 /// Starts the thread; its state is the board's `Shared`.
 pub(super) fn spawn() -> crate::board::HwShared {
     let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(crate::board::Shared::default()));
-    lock(&out).status = "MHO900: taking the board from OOS's own start".into();
+    {
+        let mut g = lock(&out);
+        g.status = "MHO900: taking the board from OOS's own start".into();
+        g.mho_raw.own = true;
+        g.mho_raw.live = true;
+    }
     let shared = out.clone();
     std::thread::spawn(move || run(&shared));
     out
@@ -1624,10 +1725,10 @@ mod tests {
         // Not covered: stop the previous playback once, then refuse without changing the board's setting.
         for (w, why) in [
             (want_h(1e-6, Some(10_000), 0.0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
-            (want_h(200e-6, None, 0.0), "the memory depth Auto is not covered yet"),
-            (want_h(200e-6, Some(10_000_000), 0.0), "the depth 10M points is not one covered"),
+            (want_h(100e-6, None, 0.0), "is above the 500 MSa/s covered"),
+            (want_h(200e-6, Some(5_000_000), 0.0), "the depth 5M points is not covered"),
             (want_h(3e-6, Some(10_000), 0.0), "the time base is not a step of the 1-2-5 grid"),
-            (want_h(200e-6, Some(1_000_000), 1e-3), "the trigger point on the screen"),
+            (want_h(200e-6, Some(1_000_000), 1e-3), "the trigger point inside the record"),
         ] {
             lock(&out).want = Some(w);
             let n = b.log.len();
