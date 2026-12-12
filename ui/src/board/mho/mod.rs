@@ -505,7 +505,7 @@ fn own_target_from(
     channel: usize,
     pair: bool,
 ) -> Vec<&'static str> {
-    use crate::model::{tscales, Slope, TrigCoup, TrigType};
+    use crate::model::{tscales, TrigCoup, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
     let mut pin = |differs: bool, what: &'static str| {
@@ -577,9 +577,6 @@ fn own_target_from(
     }
     if pin(m.trig_type != TrigType::Edge, "the trigger type") {
         m.trig_type = TrigType::Edge;
-    }
-    if pin(m.slope != Slope::Rise, "the slope") {
-        m.slope = Slope::Rise;
     }
     if pin(m.trig_coup != TrigCoup::Dc, "the trigger coupling") {
         m.trig_coup = TrigCoup::Dc;
@@ -744,14 +741,13 @@ mod tests {
             "CH2",
             "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)",
             "the trigger type",
-            "the slope",
             "the trigger coupling",
             "the acquisition mode",
             "the logic analyser",
         ] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
         }
-        assert_eq!(m.slope, Slope::Rise);
+        assert_eq!(m.slope, Slope::Fall);
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }

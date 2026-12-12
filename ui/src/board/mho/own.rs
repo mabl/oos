@@ -44,6 +44,7 @@ use crate::board::{lock, BasicStats, Frame, HwShared};
 use crate::model::Model;
 use oos_hal::mho::first_frame::{self as ff, Sweep};
 use oos_hal::mho::handover;
+use oos_hal::mho::tpu::Slope;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -104,6 +105,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
 /// the probe tip), the time base's step of the grid (None off it), the depth (None for Auto), the position in fs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
+    slope: Slope,
     scale_nv: Option<i64>,
     offset_nv: i64,
     level_nv: i64,
@@ -156,6 +158,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     let w = g.want.as_ref()?;
     let want = |channel: usize| {
         w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| Wanted {
+            slope: w.trig.slope,
             scale_nv: ff::grid_key(c.scale),
             offset_nv: super::screen_nv(c.vertical.offset),
             level_nv: super::screen_nv(if !scope.pair() || c.ch == w.trig.ch {
@@ -218,6 +221,7 @@ fn scale_text(nv: i64) -> String {
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
 /// bank of the next capture, the frames handed over so far, the stamp of the request whose SINGLE frame was taken.
 struct Own {
+    slope: Slope,
     scope: ff::Scope,
     view: ff::View,
     settings: ff::Settings,
@@ -289,6 +293,7 @@ impl Own {
             return Err("the calibration files do not give the start's offset DAC inputs and gain".into());
         }
         Ok(Own {
+            slope: Slope::Rising,
             scope: s.scope,
             view: ff::view_for(&s.horizontal, s.scope.pair())?,
             settings: s.settings,
@@ -323,7 +328,7 @@ impl Own {
         format!(
             "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} \
              mV; CH{ch}'s scale, offset, coupling and 20 MHz limit, the trigger level, the time base, depth and position, \
-             the sweep, RUN and STOP follow the screen, other settings not yet",
+             the slope, sweep, RUN and STOP follow the screen, other settings not yet",
             match v.coupling {
                 ff::Coupling::Dc => "DC",
                 ff::Coupling::Ac => "AC",
@@ -374,7 +379,9 @@ impl Own {
             }
         };
         let source_changed = self.scope.shape != request.shape;
-        let changed = first != self.settings || second != other.settings || h != self.view.h || source_changed;
+        let slope_changed = self.slope != a.slope;
+        let changed =
+            first != self.settings || second != other.settings || h != self.view.h || source_changed || slope_changed;
         if changed {
             self.idle(io);
         }
@@ -404,9 +411,12 @@ impl Own {
         let second = wave(&other.settings, &other.cal);
         if source_changed {
             let s = if source == ff::AnalogChannel::Ch1 { &self.settings } else { &other.settings };
-            self.view = self.scope.pair_trigger(io, (source, s), &h, [first, second], self.settings.sweep)?;
+            self.view = self.scope.pair_trigger(io, (source, a.slope, s), &h, [first, second], self.settings.sweep)?;
             self.bank = 0;
+        } else if slope_changed {
+            self.scope.slope(io, a.slope);
         }
+        self.slope = a.slope;
         if h != self.view.h {
             self.view = self.scope.horizontal_for(io, &h, first, Some(second), self.settings.sweep)?;
             self.bank = 0;
@@ -437,7 +447,7 @@ impl Own {
                 return Ok(());
             }
         };
-        if to == self.settings && h == self.view.h {
+        if to == self.settings && h == self.view.h && w.slope == self.slope {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -446,6 +456,10 @@ impl Own {
         }
         self.refused = None;
         self.idle(io);
+        if w.slope != self.slope {
+            self.scope.slope(io, w.slope);
+            self.slope = w.slope;
+        }
         if to != self.settings {
             self.scope.change(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal))?;
             (self.settings, self.cal) = (to, cal);
@@ -480,7 +494,7 @@ impl Own {
         }
         match (a.vertical, now.vertical) {
             (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => (p.0, p.2) != (q.0, q.2),
+                (Ok(p), Ok(q)) => (p.0, p.2, x.slope) != (q.0, q.2, y.slope),
                 _ => true,
             },
             _ => true,
@@ -1137,6 +1151,7 @@ mod tests {
         afe[7] = 0xc440;
         afe[0x2e] = 0x1ecb;
         Own {
+            slope: Slope::Rising,
             scope,
             view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
@@ -1157,6 +1172,7 @@ mod tests {
     /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
+            slope: Slope::Rising,
             scale_nv: Some(ff::SCALE_NV),
             offset_nv,
             level_nv,
@@ -1266,6 +1282,26 @@ mod tests {
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("50 Ohm"));
         assert_eq!(io.reads.len(), 3);
+    }
+
+    #[test]
+    fn slope_changes_before_arm_and_only_once() {
+        let mut w = want_at(true, 0.0, 0.0);
+        w.trig.slope = Slope::Either;
+        let out = shared(w);
+        let mut b = Board { ready: 1, ..Default::default() };
+        let mut o = own();
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        assert_eq!(o.slope, Slope::Either);
+        let mode = b.log.iter().position(|x| *x == ('w', 0x205c, 1)).unwrap();
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
+        assert!(mode < arm);
+        let n = b.log.len();
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        assert!(!b.log[n..].iter().any(|x| x.1 == 0x205c));
+        let before = asked(&out, o.scope).unwrap();
+        lock(&out).want.as_mut().unwrap().trig.slope = Slope::Falling;
+        assert!(o.changed(asked(&out, o.scope), &before));
     }
 
     // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
@@ -1746,6 +1782,37 @@ mod tests {
         let stops = b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
         assert!(stops >= 6, "the capture's stop and the stop after it: {}", stops);
         assert!(b.reads.is_empty());
+    }
+
+    #[test]
+    fn slope_only_change_stops_an_armed_capture_before_rearming() {
+        let w = want_at(false, 0.0, 0.0);
+        let out = shared(w.clone());
+        let mut next = w;
+        next.trig.slope = Slope::Falling;
+        let mut b = Board { never: true, ..Default::default() };
+        let mut o = own();
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
+        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(!o.busy && b.reads.is_empty());
+        assert_eq!(o.slope, Slope::Rising);
+        assert!(writes(&b, 0x205c).is_empty());
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
+        let mut stopped = Board::default();
+        o.scope.stop(&mut stopped);
+        assert!(b.log[arm + 1..].ends_with(&stopped.log), "full stop after arm");
+        let n = b.log.len();
+        b.never = false;
+        b.ready = 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let writes = &b.log[n..];
+        assert_eq!(writes[0].0, 'w');
+        assert_eq!(writes[0].1, 0x1004, "slope only after the completed stop");
+        let mode = writes.iter().rposition(|x| x.0 == 'w' && x.1 == 0x205c).unwrap();
+        let arm = writes.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
+        assert!(mode < arm);
+        assert_eq!(o.slope, Slope::Falling);
     }
 
     /// The board, and the screen pressing STOP at a given look at the gate.

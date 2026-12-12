@@ -1128,7 +1128,7 @@ impl<I: Io> Seq<'_, I> {
     /// timeout at the time base `timebase_fs`.
     fn trigger(&mut self, a: u32, b: u32, sweep: Sweep, timebase_fs: i64) {
         self.levels(a, b);
-        self.edge();
+        self.edge(crate::mho::tpu::Slope::Rising);
         self.w(trig::MODE, self.s.s205c);
         self.s.s208c = (self.s.s208c & trig::IIR_KEEP)
             | trig::iir(trig::IIR_DC, self.s.channel().index() as u32, trig::IIR_COEFFICIENT);
@@ -1145,8 +1145,11 @@ impl<I: Io> Seq<'_, I> {
     }
 
     /// CH4 analog edge configuration with DC trigger coupling, as the stock system sets it.
-    fn edge(&mut self) {
-        self.w1004(self.s.s1004 | spu::TRIGGER_PEAK_RISING);
+    fn edge(&mut self, slope: crate::mho::tpu::Slope) {
+        use crate::mho::tpu::Slope;
+        let rising = slope == Slope::Rising;
+        let either = slope == Slope::Either;
+        self.w1004((self.s.s1004 & !spu::TRIGGER_PEAK_RISING) | if rising { spu::TRIGGER_PEAK_RISING } else { 0 });
         self.s.s201c &= !trig::EVENT;
         self.w(trig::ENGINE_A, self.s.s201c);
         for o in trig::ENGINE_A_TIMES {
@@ -1161,13 +1164,24 @@ impl<I: Io> Seq<'_, I> {
         self.w(trig::MODE, self.s.s205c);
         let ca = 2 * self.s.channel().index() as u32;
         let cb = ca + 1;
-        let route = trig::source(ca, trig::BANK_A_QUALIFIER, cb, trig::BANK_B_QUALIFIER);
+        let rise = trig::source(ca, trig::BANK_A_QUALIFIER, cb, trig::BANK_B_QUALIFIER);
+        let fall = trig::source(cb, trig::BANK_B_QUALIFIER, ca, trig::BANK_A_QUALIFIER);
+        let route = if rising { rise } else { fall };
         self.s.s201c = (self.s.s201c & !trig::SOURCE) | route;
         self.w(trig::ENGINE_A, self.s.s201c);
-        self.s.s201c = (self.s.s201c & !trig::PATTERN) | trig::EDGE_PATTERN;
+        if either {
+            self.s.s2034 = (self.s.s2034 & !trig::SOURCE) | rise;
+            self.w(trig::ENGINE_B, self.s.s2034);
+        }
+        self.s.s201c =
+            (self.s.s201c & !trig::PATTERN) | if rising { trig::EDGE_PATTERN } else { trig::pattern(2, 0, 2, 0) };
         self.w(trig::ENGINE_A, self.s.s201c);
         let _ = self.rd(trig::ENGINE_A);
-        self.s.s205c &= !trig::TRIGGER_MODE;
+        if either {
+            self.s.s2034 = (self.s.s2034 & !trig::PATTERN) | trig::EDGE_PATTERN;
+            self.w(trig::ENGINE_B, self.s.s2034);
+        }
+        self.s.s205c = (self.s.s205c & !trig::TRIGGER_MODE) | u32::from(either);
         self.w(trig::MODE, self.s.s205c);
     }
 
@@ -1525,6 +1539,11 @@ impl Scope {
 
     pub fn pair(&self) -> bool {
         self.shape.is_pair()
+    }
+
+    /// Change the CH4 edge slope with no capture armed. Trigger coupling remains DC.
+    pub fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
+        self.with(io, |s| s.edge(slope));
     }
 
     /// One operation of the sequence over `io` from these shadows, which it updates.
@@ -2609,6 +2628,26 @@ mod tests {
         Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Normal, vertical: FIRST }
     }
 
+    #[test]
+    fn edge_slopes_keep_other_fields_and_engine_b_when_unused() {
+        use crate::mho::tpu::Slope;
+        let mut b = Board::default();
+        let mut s = Scope {
+            shape: AcquisitionShape::Single(AnalogChannel::Ch4),
+            s1004: 0x04004000,
+            s205c: 0x140,
+            ..Scope::default()
+        };
+        s.slope(&mut b, Slope::Either);
+        assert_eq!((s.s201c, s.s2034, s.s205c, s.s1004), (0x220647, 0xaa4706, 0x141, 0x04000000));
+        let n = b.log.len();
+        s.slope(&mut b, Slope::Falling);
+        assert_eq!((s.s201c, s.s2034, s.s205c), (0x220647, 0xaa4706, 0x140));
+        assert_eq!(writes_to_from(&b, n, trig::ENGINE_B), [0xaa4706]);
+        s.slope(&mut b, Slope::Rising);
+        assert_eq!((s.s201c, s.s2034, s.s205c, s.s1004), (0xaa4706, 0xaa4706, 0x140, 0x04004000));
+    }
+
     fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
@@ -2955,7 +2994,9 @@ mod tests {
 
         let at = io.log.len();
         let waves = [(wpu(a.record.gain), s1.vertical.band), (wpu(b.record.gain), s4.vertical.band)];
-        scope.pair_trigger(&mut io, (SingleChannel::Ch4, &s4), &h, waves, s1.sweep).unwrap();
+        scope
+            .pair_trigger(&mut io, (SingleChannel::Ch4, crate::mho::tpu::Slope::Rising, &s4), &h, waves, s1.sweep)
+            .unwrap();
         assert_eq!(scope.s201c & trig::SOURCE, 0x4706);
         assert_eq!(scope.s208c & !trig::IIR_KEEP, 0x800c);
         assert_eq!(&writes_to_from(&io, at, spu::FINE_DELAY_MAIN)[1..], &[0xc001_0007, 0xc002_0007]);
@@ -2966,6 +3007,7 @@ mod tests {
 
     #[test]
     fn pair_source_switch_reprograms_each_delay_stage_for_the_requested_rate() {
+        use crate::mho::tpu::Slope;
         // The channel and coarse words match stock at centred 10k and zero
         // deskew. Both main fine codes round to 7, whichever input triggers.
         let vectors = [
@@ -2986,7 +3028,7 @@ mod tests {
         for (fs, source, rate, ctrl, low, delay) in vectors {
             let h = Horizontal { timebase_fs: fs, ..FIRST_HORIZONTAL };
             let mut io = Board::default();
-            let v = scope.pair_trigger(&mut io, (source, &settings), &h, waves, Sweep::Normal).unwrap();
+            let v = scope.pair_trigger(&mut io, (source, Slope::Rising, &settings), &h, waves, Sweep::Normal).unwrap();
             assert_eq!((v.rate, v.memory_start, v.post_fine), (rate, 0, 0));
             let timing = io
                 .log

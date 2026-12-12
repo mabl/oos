@@ -4,6 +4,7 @@
 //! CH1+CH4's shared setup and the physical-channel to acquisition-lane mappings.
 
 use super::*;
+use crate::mho::tpu::Slope;
 
 /// Physical capture mask and payload order of the supported pair.
 pub const PAIR_MASK: u32 = 0b1001;
@@ -215,7 +216,7 @@ impl Scope {
     pub fn pair_trigger(
         &mut self,
         io: &mut impl Io,
-        (source, settings): (AnalogChannel, &Settings),
+        (source, slope, settings): (AnalogChannel, Slope, &Settings),
         h: &Horizontal,
         waves: [Wave; 2],
         sweep: Sweep,
@@ -232,7 +233,7 @@ impl Scope {
         self.with(io, |q| {
             q.s.shape = route;
             q.levels(a, b);
-            q.edge();
+            q.edge(slope);
             q.s.s208c =
                 (q.s.s208c & trig::IIR_KEEP) | trig::iir(trig::IIR_DC, source.index() as u32, trig::IIR_COEFFICIENT);
             q.w(trig::IIR, q.s.s208c);
