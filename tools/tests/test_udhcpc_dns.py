@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """DHCP DNS lease lifecycle with fake network commands; no network or privileged paths are used."""
 import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -71,7 +73,9 @@ class DhcpDns(unittest.TestCase):
         self.assertEqual(self.resolv.read_text(), "nameserver 192.0.2.53\nnameserver 2001:db8::53\n")
 
     def test_concurrent_interfaces_publish_separate_atomic_leases(self):
-        self.command("mv", 'echo ready\nread -r proceed\nexec /bin/mv "$@"\n')
+        # the real mv, wherever the system has it (PATH as the test started, before the fakes)
+        mv = shlex.quote(shutil.which("mv"))
+        self.command("mv", f'echo ready\nread -r proceed\nexec {mv} "$@"\n')
         processes = [self.start("bound", iface, dns) for iface, dns in
                      (("eth0", "192.0.2.53"), ("wlan0", "192.0.2.54"))]
         try:

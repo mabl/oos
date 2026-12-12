@@ -27,12 +27,12 @@ if [ "${1:-run}" = exit ]; then
     exit "$2"
 fi
 trap 'printf V >> "$OOS_WATCHDOG_DEV"; exit 0' TERM
-while :; do printf . >> "$OOS_WATCHDOG_DEV"; /bin/sleep 0.05; done
+while :; do printf . >> "$OOS_WATCHDOG_DEV"; PATH=$HOST_PATH sleep 0.05; done
 """
 # Records each delay; one named in $HOLD waits until it is killed, the others pass at once.
 FAKE_SLEEP = r"""#!/bin/sh
 echo "sleep $1" >> "$DIR/trace"
-case " $HOLD " in *" $1 "*) exec /bin/sleep 600 ;; esac
+case " $HOLD " in *" $1 "*) PATH=$HOST_PATH; exec sleep 600 ;; esac
 exit 0
 """
 
@@ -78,7 +78,8 @@ class Kicker(unittest.TestCase):
             (d / "bin" / name).write_text(body)
             (d / "bin" / name).chmod(0o755)
         env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), HOLD=hold, OOS_TMP=str(d / "tmp"),
-                   OOS_PROC=str(d / "proc"), OOS_UPTIME=str(d / "uptime"), OOS_WATCHDOG_DEV=str(d / "dev"))
+                   HOST_PATH=os.environ["PATH"], OOS_PROC=str(d / "proc"), OOS_UPTIME=str(d / "uptime"),
+                   OOS_WATCHDOG_DEV=str(d / "dev"))
         # its own process group: stop() ends a held fake sleep with it, which holds the output pipes open
         self.p = subprocess.Popen(["sh", str(BIN / "oos-watchdog")], env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -230,7 +231,7 @@ class PanicCount(unittest.TestCase):
         self.mounts()
         # sync is the real one's flush of the whole computer, which takes as long as the load on it
         fakes = {"mount": 'echo "mount $*" >> "$DIR/trace"', "sync": "exit 0",
-                 "mv": '[ -z "$FAIL_MV" ] || exit 1\nexec /bin/mv "$@"'}
+                 "mv": '[ -z "$FAIL_MV" ] || exit 1\nPATH=$HOST_PATH\nexec mv "$@"'}
         if not shutil.which("timeout"):
             fakes["timeout"] = 'shift\nexec "$@"'
         for name, body in fakes.items():
@@ -251,7 +252,8 @@ class PanicCount(unittest.TestCase):
                 f.unlink()
             for name, text in records.items():
                 (d / "pstore" / name).write_text(text)
-        e = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_PROC=str(d / "proc"),
+        e = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), HOST_PATH=os.environ["PATH"],
+                 OOS_PROC=str(d / "proc"),
                  OOS_DATA=str(d / "oos"), OOS_PSTORE=str(d / "pstore"), OOS_BOOT_ID=str(d / "boot_id"), **env)
         r = subprocess.run(["sh", str(BIN / "oos-panic-count")], env=e, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.stderr, "")

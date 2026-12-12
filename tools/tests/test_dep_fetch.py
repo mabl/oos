@@ -56,7 +56,8 @@ set -eu
 data=$(mktemp)
 trap 'rm -f "$data"' 0
 cat > "$data"
-sum=$(command -p sha256sum < "$data" 2>/dev/null || command -p shasum -a 256 < "$data")
+PATH=$HOST_PATH
+sum=$(sha256sum < "$data" 2>/dev/null || shasum -a 256 < "$data")
 if [ "$(cat "$data")" = "$FETCH_PAUSE_CONTENT" ]; then
     printf '%s\n' 'checksum paused' >&3
     read -r release <&4
@@ -179,7 +180,7 @@ class DepFetch(unittest.TestCase):
         sha256sum = self.work / "sha256sum"
         sha256sum.write_text(PAUSING_SHA256SUM)
         sha256sum.chmod(0o755)
-        env = dict(self.fetch_env("fail", "calls"), FETCH_PAUSE_CONTENT="bad cache")
+        env = dict(self.fetch_env("fail", "calls"), FETCH_PAUSE_CONTENT="bad cache", HOST_PATH=os.environ["PATH"])
         process = self.start_paused(env, "checksum paused")
         replacement = self.work / "verified.tar"
         replacement.write_bytes(self.archive)
