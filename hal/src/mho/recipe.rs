@@ -73,7 +73,7 @@ pub fn step_line(s: &Step) -> String {
     match s {
         Step::Wr(a, v) => format!("wr {:#x} {:#010x}", a, v),
         Step::Wait(ms) => format!("wait {}", ms),
-        Step::Adc(n, r, d) | Step::AdcRecorded(n, r, d) => format!("adc {} {:#04x} {:#06x}", n, r, d),
+        Step::Adc(n, r, d) => format!("adc {} {:#04x} {:#06x}", n, r, d),
         Step::AdcRead(n, r) => format!("adcread {} {:#04x}", n, r),
         Step::Afe(ch, r, d) => format!("afe {} {:#04x} {:#06x}", ch, r, d),
         Step::Select(n, v) => format!("select {} {}", n, *v as u8),
@@ -82,13 +82,6 @@ pub fn step_line(s: &Step) -> String {
 
 /// Reads a recipe. An error names the line.
 pub fn parse(text: &str) -> Result<Vec<Item>, String> {
-    parse_with(text, false)
-}
-
-/// `parse`, for an owner's recipe (`captured` false) or the steps of the unit's own capture of the stock start
-/// (`captured`): only a capture may hold writes to the ADCs' OTP control group (`Step::AdcRecorded`, each checked
-/// against the OTP rules), and its reads of the group are left out (OOS never reads it).
-fn parse_with(text: &str, captured: bool) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -115,25 +108,15 @@ fn parse_with(text: &str, captured: bool) -> Result<Vec<Item>, String> {
                 if a > 1 || r > 0x7f || d > 0xffff {
                     return Err(bad("ADC 0 or 1, register below 0x80, 16 bits of data".into()));
                 }
-                if acq::OTP_REGS.contains(&r) && !captured {
+                if acq::OTP_REGS.contains(&r) {
                     return Err(bad("a register of the ADCs' OTP control group, never written by a recipe".into()));
                 }
-                if acq::OTP_REGS.contains(&r) {
-                    if super::adc_start::otp_forbidden(r as u8, d as u16) {
-                        return Err(bad("a word that sets a bit the OTP rules forbid".into()));
-                    }
-                    Item::Step(Step::AdcRecorded(a, r as u8, d as u16))
-                } else {
-                    Item::Step(Step::Adc(a, r as u8, d as u16))
-                }
+                Item::Step(Step::Adc(a, r as u8, d as u16))
             }
             ["adcread", a, r] => {
                 let (a, r) = (n(a)?, n(r)?);
                 if a > 1 || r > 0x7f {
                     return Err(bad("ADC 0 or 1, register below 0x80".into()));
-                }
-                if acq::OTP_REGS.contains(&r) && captured {
-                    continue;
                 }
                 if acq::OTP_REGS.contains(&r) {
                     return Err(bad("a register of the ADCs' OTP control group, never read".into()));
@@ -201,7 +184,7 @@ pub fn parse_capture(text: &str) -> Result<Vec<Step>, String> {
     if !end {
         return Err("the capture ends before its line `end` (cut off?)".into());
     }
-    parse_with(&body, true)?
+    parse(&body)?
         .into_iter()
         .map(|i| match i {
             Item::Step(s) => Ok(s),
@@ -311,21 +294,5 @@ mod tests {
         assert!(parse_capture(&text.replace("end\n", "")).is_err());
         assert!(parse_capture(&text.replace("format 1", "format 2")).is_err());
         assert!(parse_capture(&text.replace("wait 10", "acquire")).is_err());
-    }
-
-    // Break it catches: the capture's own OTP-group writes refused again (the start from a capture fails at its first
-    // line there, mho-dev-97, issue #248), an owner's recipe let into the group, a forbidden bit let through, a
-    // captured read of the group kept.
-    #[test]
-    fn only_a_capture_writes_the_otp_group_and_only_allowed_words() {
-        let body = |l: &str| format!("{}\nformat {}\nwait 1\n{}\nadcread 0 0x63\nend\n", CAPTURE_MARK, FORMAT, l);
-        let steps = parse_capture(&body("adc 0 0x63 0x0000")).unwrap();
-        assert_eq!(steps, [Step::Wait(1), Step::AdcRecorded(0, 0x63, 0)]);
-        assert_eq!(step_line(&steps[1]), "adc 0 0x63 0x0000");
-        assert!(parse("adc 0 0x63 0x0000").unwrap_err().contains("never written by a recipe"));
-        assert!(parse_capture(&body("adc 1 0x64 0x2000")).unwrap_err().contains("OTP rules forbid"));
-        assert!(acq::adc_write_recorded(0, 0x63, 0).is_some());
-        assert_eq!(acq::adc_write_recorded(0, 0x64, 1 << 13), None);
-        assert_eq!(acq::adc_write(0, 0x63, 0), None, "the ordinary encoder still refuses the group");
     }
 }

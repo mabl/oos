@@ -536,22 +536,16 @@ pub fn check_write(reg: u8, wire: u16, at: Option<usize>) -> Result<(), String> 
             reg
         ));
     }
-    if otp_forbidden(reg, wire) {
-        return Err(format!("a write to register {:#04x} would set a bit the OTP rules forbid", reg));
-    }
-    Ok(())
-}
-
-/// Whether `wire` sets a bit of register `reg` the OTP rules forbid: 0x64 bits 13 and 14, 0x5f bit 12, 0x60 bits 4
-/// and 12.
-pub fn otp_forbidden(reg: u8, wire: u16) -> bool {
     let forbidden = match reg {
         0x64 => 1 << 13 | 1 << 14,
         0x5f => 1 << 12,
         0x60 => 1 << 4 | 1 << 12,
         _ => 0,
     };
-    wire & forbidden != 0
+    if wire & forbidden != 0 {
+        return Err(format!("a write to register {:#04x} would set a bit the OTP rules forbid", reg));
+    }
+    Ok(())
 }
 
 /// Whether register `reg` may be read: never one of `OTP_REGS`.

@@ -1122,9 +1122,7 @@ a word whose read-back differs from what was written shows the read-back. The st
 are left out, because a read might clear what the start is about to read. The report `mho-capture-<model>-<date>.txt` ends,
 after the line `---- oos capture ----`, with `format 1`, the steps in the order the stock program made them in the
 recipe form of section 10 (`adc`, `adcread`, `afe`, `select`, `wr`, and `wait` for pauses over 2 ms), then `end`.
-The ADC words are the ones the stock program wrote, its masks applied. The capture's writes to the ADCs' OTP control group (0x5f to
-0x65, which OOS otherwise never writes or reads) are replayed as recorded, each refused when it sets a bit the OTP rules
-forbid (`acq::adc_write_recorded`); its reads of the group are left out.
+The ADC words are the ones the stock program wrote, its masks applied.
 
 `tools/mho-settings.py <scope-ip>` (with `mho-check.py` next to it) records what the stock system sets per setting,
 for OOS to set the same: at a fixed depth of 10 k points it steps over SCPI, for each channel alone, through the time

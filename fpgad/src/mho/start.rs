@@ -356,12 +356,8 @@ fn apply(bar: &mut Bar1, afe: &Afe, st: &Step) -> Result<(), String> {
         }
         Step::Wr(a, v) => bar.wr(*a, *v),
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms as u64)),
-        Step::Adc(n, r, d) | Step::AdcRecorded(n, r, d) => {
-            let words = match st {
-                Step::AdcRecorded(..) => acq::adc_write_recorded(*n, *r as u32, *d),
-                _ => acq::adc_write(*n, *r as u32, *d),
-            };
-            for (off, v) in words.ok_or("no such ADC register, or a word the OTP rules forbid")? {
+        Step::Adc(n, r, d) => {
+            for (off, v) in acq::adc_write(*n, *r as u32, *d).ok_or("no such ADC register")? {
                 bar.wr(off, v);
                 std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
             }

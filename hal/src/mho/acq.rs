@@ -99,20 +99,6 @@ pub(crate) fn adc_write_otp(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32
     OTP_REGS.contains(&addr).then(|| adc_write_any(adc, addr, data))?
 }
 
-/// `adc_write` for a word the unit's own capture of the stock start recorded (`snapshot::Step::AdcRecorded`): the
-/// stock start writes the OTP control group at every power-on, and the start from a capture has replayed those words
-/// since the capture came in (mho-dev-14). A word of the group is refused when it sets a bit the OTP rules forbid
-/// (`adc_start::otp_forbidden`); every other register is `adc_write`'s.
-pub fn adc_write_recorded(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
-    if !OTP_REGS.contains(&addr) {
-        return adc_write(adc, addr, data);
-    }
-    if super::adc_start::otp_forbidden(addr as u8, data) {
-        return None;
-    }
-    adc_write_any(adc, addr, data)
-}
-
 fn adc_write_any(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
     let w = adc_select(adc)? | adc_addr(addr)? << 16 | data as u32;
     Some([(ADC_SPI, w | ADC_STROBE), (ADC_SPI, w)])
