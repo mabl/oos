@@ -7,7 +7,7 @@
 # /oos/mho-own-start (docs/mho.md); a file /oos/mho-manual leaves that to the owner.
 #
 #   oos-board has-hardware       exit 1: rcS starts no acquisition hardware (oos-mho-live does, in the background)
-#   oos-board early STATUS       gives the CPU's thermal zone the step_wise governor, which drives the fan from the
+#   oos-board early STATUS       binds the FPGA's configuration port to spidev; gives the CPU's thermal zone the step_wise governor, which drives the fan from the
 #                                zone's active trips (the device tree); mounts /rigol read only (oos-mount-rigol), so
 #                                vendor.bin gives the model and the MAC; starts oos-mho-live --boot 8 s later when
 #                                /oos/mho-snapshot.txt or /oos/mho-own-start is there
@@ -21,6 +21,13 @@
 case "$1" in
 has-hardware) exit 1;;
 early)
+	# the FPGA's configuration port: a mainline device tree describes it as what it is (Xilinx slave serial), and
+	# no kernel driver takes it; spidev gives the bring-up /dev/spidev5.0
+	d=/sys/bus/spi/devices/spi5.0
+	if [ -e $d ] && [ ! -e $d/driver ]; then
+		echo spidev > $d/driver_override 2>/dev/null
+		echo spi5.0 > /sys/bus/spi/drivers_probe 2>/dev/null
+	fi
 	for z in /sys/class/thermal/thermal_zone*; do
 		[ "$(cat "$z/type" 2>/dev/null)" = cpu-thermal ] && echo step_wise > "$z/policy" 2>/dev/null
 	done
