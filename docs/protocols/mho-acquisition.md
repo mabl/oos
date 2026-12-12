@@ -360,6 +360,20 @@ hardware step (a restart, the first acquisition). The comparison with the stock 
 3, warm): a start and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid;
 ADC 1's narrowest run 9 taps. `--line-check-seconds` has not run.
 
+The CH1+CH4 acquisition mode is 6. The two ADCs take CH1's and CH4's mux
+selectors respectively (`0x54`, then `0x55` on each ADC, unit 0 first).
+The reference codes are shared. The core offsets come from bank 6, the clock
+codes and the clock delays from bank 0. Core gain quarter calls run in order
+0, 2, 1, 3, using banks 0, 0, 3, 3 respectively. Fine-gain positions 0 to 7
+come from bank 0; positions 8 to 15 come from bank 3.
+
+At or below 500 MSa/s the preliminary correction call in mode application
+and the final call after the rate write both clear `0x1574` bit 0 for the
+pair, without a reset, slot write or wait. For one input both calls set that
+bit and wait 20 ms. The correction-slot reset and retention on the FPGA are
+not established (G-ACQ-25). A failed mode application does not publish an
+applied state. These are stock CPU sequences, not pair measurements.
+
 ### 1.4 The first acquisition without a recording (hardware code 3)
 
 After the ADC start the stock system finishes its start-up and configures the first acquisition; OOS composes the
