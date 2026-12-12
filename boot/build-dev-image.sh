@@ -95,6 +95,23 @@ rm -f "$ssh_seed/authorized_keys"
 if [ -n "${OOS_SSH_AUTHORIZED_KEYS:-}" ]; then
 	python3 -I "$root/tools/ssh-keys.py" validate "$OOS_SSH_AUTHORIZED_KEYS" --out "$ssh_seed/authorized_keys"
 fi
+# developer access (docs/ssh.md): OOS_SSH_DEV_ALLOW=<net.allow list> with OOS_SSH_AUTHORIZED_KEYS, SSH at every start
+# for those keys only, from that list, whatever the scope's settings. An image for development, never one passed on
+rm -f "$ssh_seed/dev-access"
+if [ -n "${OOS_SSH_DEV_ALLOW:-}" ]; then
+	[ -s "$ssh_seed/authorized_keys" ] || { echo "OOS_SSH_DEV_ALLOW needs OOS_SSH_AUTHORIZED_KEYS" >&2; exit 1; }
+	echo "net.allow = $OOS_SSH_DEV_ALLOW" > "$ssh_seed/dev-access"
+	# address prefixes only, each one as the firewall takes it (oos-firewall --dev-prefixes names what it leaves out)
+	dev_fw() {
+		OOS_DEV_ACCESS="$ssh_seed/dev-access" OOS_CONF_FILES=/dev/null sh "$root/rootfs/initramfs/bin/oos-firewall" \
+			--dev-prefixes
+	}
+	if [ -n "$(dev_fw 2>&1 >/dev/null)" ] || [ -z "$(dev_fw 2>/dev/null)" ]; then
+		rm -f "$ssh_seed/dev-access"
+		echo "OOS_SSH_DEV_ALLOW=$OOS_SSH_DEV_ALLOW: address prefixes (a.b.c.d/n, IPv6/n) only, each one usable" >&2
+		exit 1
+	fi
+fi
 # an update with another device tree is tried by kexec_load with that tree (docs/update.md)
 if dep_stale "$o/kexec" "$root/rootfs/build-kexec.sh" kexec-tools; then "$root/rootfs/build-kexec.sh"; fi
 # System > Graphics = GPU: the helper oos-gpu and Mesa (gpu/README.md), again when gpu/build.sh, oos-gpu.c or the Mesa
@@ -129,6 +146,7 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	if [ -s /wlan/ssh-seed/authorized_keys ]; then
 		mkdir -p $r/etc/oos-ssh; cp /wlan/ssh-seed/authorized_keys $r/etc/oos-ssh/authorized_keys
 		chmod 700 $r/etc/oos-ssh; chmod 600 $r/etc/oos-ssh/authorized_keys
+		if [ -s /wlan/ssh-seed/dev-access ]; then cp /wlan/ssh-seed/dev-access $r/etc/oos-ssh/dev-access; chmod 600 $r/etc/oos-ssh/dev-access; fi
 	fi
 	mkdir -p $r/etc/licenses; cp /wlan/busybox.COPYING $r/etc/licenses/busybox; cp /wlan/wpa_supplicant.COPYING $r/etc/licenses/wpa_supplicant; cp /wlan/e2fsck.COPYING $r/etc/licenses/e2fsck; cp /wlan/kexec.COPYING $r/etc/licenses/kexec-tools
 	for l in bluez dbus expat pcre2; do cp /wlan/$l.COPYING $r/etc/licenses/$l; done

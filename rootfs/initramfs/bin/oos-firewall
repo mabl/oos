@@ -22,9 +22,14 @@
 #   oos-firewall reload      oos-ui after a change of `net.allow` (Remote services > Allowed): the watcher of the old
 #                            list stopped, the list applied, a watcher started as rcS starts it. Without a list the
 #                            scope is left as a start without one leaves it: this network only, with its watcher
-#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES; OOS_ROUTES4, OOS_ROUTES6 = a file
-#                            in place of `ip -4 route show`, `ip -6 route show`)
+#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES, OOS_DEV_ACCESS; OOS_ROUTES4,
+#                            OOS_ROUTES6 = a file in place of `ip -4 route show`, `ip -6 route show`)
 #   oos-firewall --prefixes  print the prefixes on the link only, IPv4 then IPv6
+#   oos-firewall --dev-prefixes  developer access: the prefixes of its list that SSH is open to (oos-ssh)
+# Developer access (oos-ssh, docs/ssh.md): an image with /etc/oos-ssh/dev-access has TCP port 22 open to the address
+# prefixes of that file's `net.allow` and to nobody else (loopback aside), ahead of every other rule; every other port
+# keeps the rules of the settings' list.
+dev=${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}
 allow=$("$(dirname "$0")/oos-conf" net.allow)
 usb=$("$(dirname "$0")/oos-gadget" prefix 2>/dev/null)
 log() { echo "oos-firewall: $*" >&2; [ ! -w /dev/kmsg ] || echo "oos-firewall: $*" > /dev/kmsg; }
@@ -49,6 +54,52 @@ prefixes4() {
 			print $1
 		}' | sort -u
 }
+octet() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -le 255 ]; }
+# IPv6: groups of 1 to 4 hex digits, eight of them or fewer with one `::` (`2001:db8:::1` made nft refuse everything)
+v6ok() {
+	echo "$1" | awk -F: '{
+		d = gsub(/::/, "&"); if (d > 1 || $0 ~ /:::/) exit 1
+		n = 0
+		for (i = 1; i <= NF; i++) { if ($i == "") continue; if ($i !~ /^[0-9A-Fa-f]+$/ || length($i) > 4) exit 1; n++ }
+		if (d ? n > 7 : n != 8) exit 1
+	}'
+}
+# parse LIST: the usable words of a net.allow list into v4 and v6 (nft lists), on6 (`onlink6` named) and bad (left out)
+parse() {
+	v4=; v6=; on6=; bad=
+	for w in $(echo "$1" | tr ',' ' '); do
+		# `a/` with nothing after the slash is no prefix length (nft refused the ruleset for it)
+		a=${w%%/*}; n=; case "$w" in */*) n=${w#*/}; [ -n "$n" ] || n=none;; esac
+		case "$a" in
+		onlink6) on6=1;;
+		*:*)
+			if v6ok "$a" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 128 ]; }; }; then
+				v6="$v6${v6:+, }$w"
+			else bad="$bad $w"; fi;;
+		*)
+			IFS=. read -r o1 o2 o3 o4 rest <<-X
+			$a
+			X
+			if [ -z "$rest" ] && octet "$o1" && octet "$o2" && octet "$o3" && octet "$o4" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 32 ]; }; }; then
+				v4="$v4${v4:+, }$w"
+			else bad="$bad $w"; fi;;
+		esac
+	done
+}
+d4=; d6=; dbad=; devon=
+if [ -f "$dev" ]; then
+	devon=1
+	parse "$(OOS_CONF_FILES=$dev "$(dirname "$0")/oos-conf" net.allow)"
+	# address prefixes only: `onlink6` would take this network's set, which follows the settings' list
+	[ -n "$on6" ] && bad="$bad onlink6"
+	d4=$v4 d6=$v6 dbad=$bad
+fi
+dlist="$d4${d4:+${d6:+, }}$d6"
+if [ "${1:-}" = --dev-prefixes ]; then
+	[ -n "$dbad" ] && echo "oos-firewall: developer access: net.allow: left out:$dbad" >&2
+	[ -n "$dlist" ] && echo "$dlist"
+	exit 0
+fi
 if [ "${1:-}" = --prefixes ]; then prefixes4; prefixes; exit 0; fi
 if [ "${1:-}" = reload ]; then
 	# the watcher knows the list it started with only; a pid of another program is left alone
@@ -60,39 +111,14 @@ if [ "${1:-}" = reload ]; then
 	(setsid "$0" watch < /dev/null > /dev/null &)
 	exit $r
 fi
-v4=; v6=; bad=; on4=; on6=
+parse "$allow"
+on4=
 # no list: this network only (link-local and the prefixes on the link), not every address
 [ -z "$allow" ] && v4=169.254.0.0/16 v6=fe80::/10 on4=1 on6=1
-octet() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -le 255 ]; }
-# IPv6: groups of 1 to 4 hex digits, eight of them or fewer with one `::` (`2001:db8:::1` made nft refuse everything)
-v6ok() {
-	echo "$1" | awk -F: '{
-		d = gsub(/::/, "&"); if (d > 1 || $0 ~ /:::/) exit 1
-		n = 0
-		for (i = 1; i <= NF; i++) { if ($i == "") continue; if ($i !~ /^[0-9A-Fa-f]+$/ || length($i) > 4) exit 1; n++ }
-		if (d ? n > 7 : n != 8) exit 1
-	}'
-}
-for w in $(echo "$allow" | tr ',' ' '); do
-	# `a/` with nothing after the slash is no prefix length (nft refused the ruleset for it)
-	a=${w%%/*}; n=; case "$w" in */*) n=${w#*/}; [ -n "$n" ] || n=none;; esac
-	case "$a" in
-	onlink6) on6=1;;
-	*:*)
-		if v6ok "$a" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 128 ]; }; }; then
-			v6="$v6${v6:+, }$w"
-		else bad="$bad $w"; fi;;
-	*)
-		IFS=. read -r o1 o2 o3 o4 rest <<-X
-		$a
-		X
-		if [ -z "$rest" ] && octet "$o1" && octet "$o2" && octet "$o3" && octet "$o4" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 32 ]; }; }; then
-			v4="$v4${v4:+, }$w"
-		else bad="$bad $w"; fi;;
-	esac
-done
 [ -n "$bad" ] && log "net.allow: left out:$bad"
 [ -z "$v4$v6$on6" ] && log "net.allow names nothing usable: inbound closed except loopback"
+[ -n "$dbad" ] && log "developer access: net.allow: left out:$dbad"
+[ -n "$devon" ] && [ -z "$dlist" ] && log "developer access: net.allow names nothing usable: SSH closed"
 # the prefixes as an nft list, `a/64, b/56`
 list() { echo $1 | sed 's/ /, /g'; }
 p4=; p6=
@@ -119,6 +145,13 @@ rules() {
 	echo "		iif lo accept"
 	echo "		ct state established,related accept"
 	echo "		ct state invalid drop"
+	if [ -n "$devon" ]; then
+		# developer access: SSH from the image's list only, before the rear USB port, the settings' list and this
+		# network, which admit every other port as without it; loopback (above) stays open
+		[ -n "$d4" ] && echo "		tcp dport 22 ip saddr { $d4 } accept"
+		[ -n "$d6" ] && echo "		tcp dport 22 ip6 saddr { $d6 } accept"
+		echo "		tcp dport 22 drop"
+	fi
 	echo "		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } ip6 hoplimit 255 accept"
 	# the DHCP client before it has an address (udhcpc reads on a raw socket, this is for its later renewals)
 	echo "		udp sport 67 udp dport 68 accept"
@@ -178,10 +211,11 @@ if /bin/nft -f /tmp/oos-firewall.nft; then
 		rm -f $PFX
 	fi
 	log "inbound only from ${what}${on6log}"
+	if [ -n "$devon" ]; then log "SSH (developer access) only from ${dlist:-nobody}"; fi
 else
 	# closed rather than open: loopback only, as for a list of which nothing parses
 	log "nft refused the ruleset (/tmp/oos-firewall.nft): inbound closed except loopback"
-	v4=; v6=; on4=; on6=
+	v4=; v6=; on4=; on6=; d4=; d6=
 	rules > /tmp/oos-firewall-closed.nft
 	/bin/nft -f /tmp/oos-firewall-closed.nft || log "nft refused the closed ruleset too: NO firewall"
 	exit 1

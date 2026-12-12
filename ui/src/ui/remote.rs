@@ -161,7 +161,7 @@ impl Ui {
         add(s.remote_scpi, "_scpi-raw._tcp", scpi_port, &[]);
         add(s.remote_vxi11, "_vxi-11._tcp", 111, &[]);
         // SSH (docs/network.md 7): announced only while oos-ssh would listen (it needs `net.allow` as well)
-        add(s.remote_ssh && crate::ssh::listens(), "_ssh._tcp", 22, &[]);
+        add(self.ssh_announced(crate::ssh::listens()), "_ssh._tcp", 22, &[]);
         mdns::Config {
             on: s.remote_mdns,
             instance: mdns::instance_name(&p.caps.name, p.serial.as_deref(), &name),
@@ -169,6 +169,12 @@ impl Ui {
             services,
             v6: crate::net6::enabled(),
         }
+    }
+
+    /// Whether mDNS announces SSH, the listener's state being `listens`: while its switch is on, or with developer access
+    /// (docs/ssh.md), which listens whatever the switch saved on the card says.
+    fn ssh_announced(&self, listens: bool) -> bool {
+        (self.sys.remote_ssh || self.ssh_dev()) && listens
     }
 
     /// The name's row: `<name>.local` while mDNS is on (the one in use: `-2` after a conflict), else the name.
@@ -322,7 +328,8 @@ impl Ui {
     /// The firewall and SSH for the list `now`, on the thread of the runs: the scripts take a moment, the frame loop
     /// does not wait. A change made while a run is out waits for its answer.
     fn allow_run(&mut self, run: Runner, now: &str) {
-        let steps = crate::remote::allow_steps(self.sys.remote_ssh, !now.is_empty());
+        // developer access: SSH follows the image's list, not this one; a restart would only end its sessions
+        let steps = crate::remote::allow_steps(self.sys.remote_ssh && !self.ssh_dev(), !now.is_empty());
         self.remote.failed = false;
         self.allow_submit((run, steps));
     }
@@ -434,16 +441,18 @@ impl Ui {
         "\u{2026}".into()
     }
 
-    /// Firewall's row: the state in force, or the run of a change that has not answered yet or failed.
+    /// Firewall's row: the state in force, or the run of a change that has not answered yet or failed. With developer
+    /// access SSH has a list of its own, the image's (docs/ssh.md).
     fn firewall_value(&self) -> String {
+        let on = if self.sys.net_allow().is_empty() { "on: this network" } else { "on" };
         if self.allow_applying() {
             "applying".into()
         } else if self.remote.failed {
             "failed: see the log".into()
-        } else if self.sys.net_allow().is_empty() {
-            "on: this network".into()
+        } else if self.ssh_dev() {
+            format!("{}; SSH: developer list", on)
         } else {
-            "on".into()
+            on.into()
         }
     }
 
@@ -493,6 +502,7 @@ impl Ui {
             Item::RemScpi => on_off(s.remote_scpi),
             Item::RemVxi => on_off(vxi11),
             Item::RemHislip => on_off(hislip.is_some()),
+            Item::RemSsh if self.ssh_dev() => super::ssh::DEV_ROW.into(),
             Item::RemSsh => on_off(s.remote_ssh),
             Item::RemMdns => on_off(s.remote_mdns),
             Item::RemName => self.name_value(),
@@ -533,6 +543,10 @@ impl Ui {
             } else {
                 "HiSLIP always listens on a computer"
             });
+            return true;
+        }
+        if it == Item::RemSsh && self.ssh_dev() {
+            self.toast(super::ssh::DEV_SET);
             return true;
         }
         let s = &mut self.sys;
@@ -843,6 +857,40 @@ mod tests {
         assert_eq!(u.sys.net_allow(), "");
         assert!(servers.permits(ip("169.254.1.1")) && !servers.permits(ip("192.0.2.9")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Break it catches: an image with developer access whose SSH listens but is not announced because the card's
+    // `remote.ssh` is off, or announced while it does not listen
+    #[test]
+    fn mdns_announces_developer_ssh_while_it_listens() {
+        let mut u = crate::ui::testkit::demo_ui();
+        assert!(!u.sys.remote_ssh);
+        assert!(!u.ssh_announced(true), "switched off: not announced");
+        u.sys.remote_ssh = true;
+        assert!(u.ssh_announced(true) && !u.ssh_announced(false));
+        u.sys.remote_ssh = false;
+        u.set_ssh_dev(std::env::temp_dir());
+        assert!(u.ssh_announced(true), "developer access listens whatever the switch saved");
+        assert!(!u.ssh_announced(false));
+    }
+
+    // Break it catches: a change of Allowed that restarts developer SSH (ending its sessions) or stops it, though it
+    // follows the image's list, not this one
+    #[test]
+    fn a_change_of_allowed_leaves_developer_ssh_alone() {
+        let mut u = crate::ui::testkit::demo_ui();
+        let (run, ran) = recorder(None);
+        u.set_allow_runner(run);
+        u.set_ssh_dev(std::env::temp_dir());
+        u.open_menu(MenuId::Remote);
+        for (ssh, list) in [(true, "192.0.2.0/24"), (true, ""), (false, "198.51.100.0/24"), (false, "")] {
+            u.sys.remote_ssh = ssh;
+            ran.lock().unwrap().clear();
+            assert!(u.allow_osk_done(list));
+            u.allow_wait();
+            assert_eq!(*ran.lock().unwrap(), vec!["/bin/oos-firewall reload >> /tmp/oos-net.log".to_string()]);
+        }
+        assert_eq!(u.value(Item::RemFirewall), "on: this network; SSH: developer list");
     }
 
     /// A runner that keeps what it was asked to run and fails `fail` (the scope's scripts are never run in a test).

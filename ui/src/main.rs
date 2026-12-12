@@ -809,6 +809,9 @@ fn restore_settings(ui: &mut Ui, safe: bool) {
     // settings of the scope itself: NTP, time zone, Ethernet (/oos/system.conf)
     ui.load_system(sysconf::default_path());
     ui.set_ssh_dir(ssh::dir());
+    if ssh::dev_access() {
+        ui.set_ssh_dev(ssh::IMAGE_KEYS_DIR.into());
+    }
 }
 
 /// Applied after restoring settings and before the first acquisition step, also in host regressions.

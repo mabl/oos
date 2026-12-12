@@ -461,6 +461,12 @@ DHO804 unit image sets `remote.ssh = on` together with its `net.allow`, so that 
 a LAN that is already limited to one prefix, a random password is an acceptable first login, and it is what lets
 `ssh-copy-id` add the first key.
 
+**Developer access.** An image built with `/etc/oos-ssh/dev-access` (a `net.allow` line of address prefixes) listens at
+every start for the keys of its own `/etc/oos-ssh/authorized_keys` only, whatever `remote.ssh`, `ssh.password` and
+`net.allow` say; the firewall opens port 22 to the file's list alone, ahead of its other rules, and keeps the settings'
+list for every other port; host keys and password are made in `/run/oos-ssh` in RAM ([ssh.md](ssh.md), Developer
+access).
+
 **First start.** The scope makes, once, in `/oos/ssh` on the data partition (kept over updates and power-offs; without
 the partition in `/run/oos-ssh`, made again at every start; not under `/tmp`, which everyone may write to, as
 Dropbear takes no key below such a folder):

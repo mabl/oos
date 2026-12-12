@@ -517,6 +517,11 @@ pub(super) const LAYOUTS: &[Layout] = &[
         },
         &[],
     ),
+    // an image with developer access (docs/ssh.md): the SSH row and Password login as text, the Firewall row with
+    // SSH's own list, the Network page's Other access line
+    (MenuId::Remote, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
+    (MenuId::Ssh, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
+    (MenuId::Network, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
 ];
 
 /// One `MenuId` of every kind but `Pick`. The `match` makes a new variant a compile error here until it is listed.
