@@ -1,14 +1,36 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The keys of `vendor.bin`, found at run time in the stock software of the unit itself: this source holds none. A
-//! candidate counts only if the unit's own file decodes with it: checksum for the outer key, a known model name for the
-//! inner one. What was found is kept on the data partition of the unit, so later starts need no search.
+//! The keys of `vendor.bin`. On the DHO800/DHO900 they are found at run time in the stock software of the unit itself,
+//! and this source holds none; a candidate counts only if the unit's own file decodes with it: checksum for the outer
+//! key, a known model name for the inner one. What was found is kept on the data partition of the unit, so later starts
+//! need no search. On the MHO900 the outer key is derived from the unit's own FPGA DNA (stored by the stock software
+//! in `cal_tmp_hex.log`) at every start, nothing is kept and the stock software is not searched; the inner key is a
+//! constant of the stock firmware, the same on every unit. No key of a unit is in this source either.
 
 use crate::model::{self, Keys};
 
 /// Where the stock software is: its application package.
 const STOCK_FILES: [&str; 1] = ["/rigol/app/Sparrow.apk"];
 const KEEP: &str = "/oos/vendor.keys";
+
+/// Where the stock software keeps its copy of the FPGA's DNA (the MHO900). `OOS_DNA_LOG` names another file, for a
+/// host that decodes a copy and for the tests.
+#[cfg(oos_board = "mho")]
+const DNA_LOG: &str = "/rigol/data/cal_tmp_hex.log";
+/// The key over the DNA log: a fixed constant of the stock firmware, the same on every unit.
+#[cfg(oos_board = "mho")]
+const DNA_LOG_KEY: [u32; 4] = [0xe930_bc12, 0x7edc_358a, 0xef54_76ca, 0x18de_fc56];
+/// The DNA log: three characters for each bit of the 57-bit DNA, padded to 172 bytes.
+#[cfg(oos_board = "mho")]
+const DNA_LOG_SIZE: usize = 172;
+/// The FPGA's DNA has 57 bits, the mask the stock driver applies when it reads it.
+#[cfg(oos_board = "mho")]
+const DNA_BITS: usize = 57;
+#[cfg(oos_board = "mho")]
+const DNA_MASK: u64 = (1 << DNA_BITS) - 1;
+/// The key over each item of the file: a constant of the stock firmware, the same on every unit.
+#[cfg(oos_board = "mho")]
+const ITEM_KEY: [u32; 4] = [0x0392_0001, 0x0841_0841, 0x18c3_2104, 0x3186_39c7];
 
 fn word(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -219,6 +241,160 @@ fn inputs(vendor: &[u8]) -> String {
     s
 }
 
+/// The DNA in the plaintext of a DNA log: character `3*i` is bit `i` as `'0'` or `'1'`, for the 57 bits.
+#[cfg(oos_board = "mho")]
+pub(crate) fn dna_from_log(log: &[u8]) -> Result<u64, String> {
+    if log.len() != DNA_LOG_SIZE {
+        return Err(format!("{} bytes, not the {} of a DNA log", log.len(), DNA_LOG_SIZE));
+    }
+    let mut w: Vec<u32> = log.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+    model::xxtea_decode(&mut w, &DNA_LOG_KEY);
+    let plain: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut dna = 0u64;
+    for i in 0..DNA_BITS {
+        match plain[3 * i] {
+            b'0' => {}
+            b'1' => dna |= 1 << i,
+            _ => return Err(format!("byte {} of its plaintext is not '0' or '1': not a DNA log", 3 * i)),
+        }
+    }
+    Ok(dna)
+}
+
+/// The outer key from the DNA, as the stock software derives it.
+#[cfg(oos_board = "mho")]
+fn dna_key(dna: u64) -> [u32; 4] {
+    let lo = dna as u32;
+    [lo, (dna ^ (dna >> 1)) as u32, lo, (dna >> 32) as u32]
+}
+
+/// The DNA values the stock loader tries in order when the file's checksum does not match: the stored one, with bit
+/// 56 cleared, shifted right by one, and rotated left by one through bit 56.
+#[cfg(oos_board = "mho")]
+fn dna_variants(dna: u64) -> [u64; 4] {
+    let dna = dna & DNA_MASK;
+    let no56 = dna & !(1 << 56);
+    [dna, no56, dna >> 1, no56 << 1 | dna >> 56 & 1]
+}
+
+/// The MHO900's vendor file decoded with the DNA of the log `log` (its bytes as read): the stored DNA first, then the
+/// three variants the stock loader tries; the first whose checksum matches is the unit's, and then the whole file must
+/// be sound (`model::vendor_payload_strict`, `model::items_strict`): a fault there is reported, no other DNA is tried
+/// and nothing of the file is taken. No error names the DNA or a key.
+#[cfg(oos_board = "mho")]
+pub(crate) fn decode_with_dna_log(vendor: &[u8], log: &[u8]) -> Result<model::Vendor, String> {
+    let dna = dna_from_log(log)?;
+    if vendor.len() < 8 || !vendor.len().is_multiple_of(4) {
+        return Err(format!("the vendor file is {} bytes, not whole words of at least two", vendor.len()));
+    }
+    for (i, v) in dna_variants(dna).into_iter().enumerate() {
+        let which = match i {
+            0 => "the stored DNA".to_string(),
+            _ => format!("variant {} of the stored DNA", i),
+        };
+        let opened = |e: String| format!("the vendor file opens with {}, but {}", which, e);
+        let Some(payload) = model::vendor_payload_strict(vendor, &dna_key(v)).map_err(opened)? else { continue };
+        return model::items_strict(&payload, &ITEM_KEY).map_err(opened);
+    }
+    Err("the vendor file's checksum matches neither the stored DNA nor the three variants the stock loader tries: \
+         the file belongs to another unit, or to another firmware"
+        .into())
+}
+
+/// The MHO900's vendor file decoded with the DNA log at `path`. At most one byte more than a log is read, so a larger
+/// file is refused without reading it whole.
+#[cfg(oos_board = "mho")]
+pub(crate) fn decode_at(vendor: &[u8], path: &str) -> Result<model::Vendor, String> {
+    use std::io::Read;
+    let mut log = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(DNA_LOG_SIZE as u64 + 1).read_to_end(&mut log))
+        .map_err(|e| format!("{}: the DNA log cannot be read: {}", path, e))?;
+    decode_with_dna_log(vendor, &log).map_err(|e| format!("{}: {}", path, e))
+}
+
+/// The MHO900's vendor file decoded with the unit's own DNA log (`OOS_DNA_LOG` names another, for a host that decodes
+/// a copy). Neither the keep file nor the stock software is consulted: the keys follow from the log alone.
+#[cfg(oos_board = "mho")]
+pub fn decode_own(vendor: &[u8]) -> Result<model::Vendor, String> {
+    let path = std::env::var("OOS_DNA_LOG").unwrap_or_else(|_| DNA_LOG.to_string());
+    decode_at(vendor, &path)
+}
+
+/// Builders of the MHO900's files for the tests: a DNA log, a record, an outer layer around any payload.
+#[cfg(all(test, oos_board = "mho"))]
+pub(crate) mod build {
+    use super::*;
+
+    /// `b` after XXTEA with `k`.
+    pub(crate) fn encrypt(b: &[u8], k: &[u32; 4]) -> Vec<u8> {
+        let mut w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        model::xxtea_encode(&mut w, k);
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// The 172 bytes of a DNA log before its XXTEA layer: bit `i` at character `3*i`, the rest filler.
+    pub(crate) fn log_plain(dna: u64) -> Vec<u8> {
+        let mut p = vec![b'A'; DNA_LOG_SIZE];
+        for i in 0..DNA_BITS {
+            p[3 * i] = if dna >> i & 1 == 1 { b'1' } else { b'0' };
+        }
+        p
+    }
+
+    /// The encrypted DNA log of `dna`.
+    pub(crate) fn log(dna: u64) -> Vec<u8> {
+        encrypt(&log_plain(dna), &DNA_LOG_KEY)
+    }
+
+    /// The value of a record holding `s` (the bytes as given), under the item key.
+    pub(crate) fn value(s: &[u8]) -> Vec<u8> {
+        let mut data = s.to_vec();
+        data.resize(s.len().div_ceil(4).max(2) * 4, 0);
+        let enc = encrypt(&data, &ITEM_KEY);
+        let mut signed = (s.len() as u32).to_le_bytes().to_vec();
+        signed.extend_from_slice(&enc);
+        let mut v = crate::crc32(&signed).to_le_bytes().to_vec();
+        v.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        v.extend_from_slice(&signed);
+        v
+    }
+
+    /// A record: ID length, the ID (padded to `id_len`), value length, value.
+    pub(crate) fn record(id_len: u32, id: u32, value: &[u8]) -> Vec<u8> {
+        let mut r = id_len.to_le_bytes().to_vec();
+        let mut ide = id.to_le_bytes().to_vec();
+        ide.resize(id_len.max(4) as usize, 0);
+        r.extend_from_slice(&ide[..id_len as usize]);
+        r.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        r.extend_from_slice(value);
+        r
+    }
+
+    /// The records of `items` with 4-byte IDs.
+    pub(crate) fn payload(items: &[(u32, &str)]) -> Vec<u8> {
+        items.iter().flat_map(|&(id, s)| record(4, id, &value(s.as_bytes()))).collect()
+    }
+
+    /// The outer layer around `payload` under the key of `dna`: checksum, length, payload, then `pad` (ASCII '0' to
+    /// the word when `None`); the whole must be whole words.
+    pub(crate) fn seal(payload: &[u8], dna: u64, pad: Option<&[u8]>) -> Vec<u8> {
+        let mut f = crate::crc32(payload).to_le_bytes().to_vec();
+        f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        f.extend_from_slice(payload);
+        match pad {
+            Some(p) => f.extend_from_slice(p),
+            None => f.resize(f.len().div_ceil(4) * 4, b'0'),
+        }
+        encrypt(&f, &dna_key(dna))
+    }
+
+    /// A sound vendor file of `items` under `dna`.
+    pub(crate) fn vendor(items: &[(u32, &str)], dna: u64) -> Vec<u8> {
+        seal(&payload(items), dna, None)
+    }
+}
+
 /// The keys for `vendor`: those kept on this unit, else from its stock software; what was searched if neither opens
 /// the file.
 pub fn for_file(vendor: &[u8]) -> Result<Keys, String> {
@@ -376,6 +552,147 @@ mod tests {
     fn kept_keys_read_back() {
         assert_eq!(parse(&text(&TEST_KEYS)), Some(TEST_KEYS));
         assert_eq!(parse("1 2 3"), None);
+    }
+
+    /// A DNA of the tests (made up).
+    #[cfg(oos_board = "mho")]
+    const DNA: u64 = 0x0123_4567_89ab_cdef & DNA_MASK;
+
+    #[cfg(oos_board = "mho")]
+    const IDENTITY: [(u32, &str); 3] = [(5, "MHO984"), (7, "MHO9A000000000"), (9, "02:00:00:00:00:01")];
+
+    /// The unit's DNA log opens its own file, and its records name model, serial and MAC.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_dna_opens_the_vendor_file_of_its_unit() {
+        assert_eq!(dna_key(0x0123_4567_89ab_cdef), [0x89ab_cdef, 0x4d7e_2b18, 0x89ab_cdef, 0x0123_4567]);
+        assert_eq!(dna_from_log(&build::log(DNA)), Ok(DNA));
+        let d = decode_with_dna_log(&build::vendor(&IDENTITY, DNA), &build::log(DNA)).unwrap();
+        assert_eq!(
+            (d.model.as_deref(), d.serial.as_deref(), d.mac.as_deref()),
+            (Some("MHO984"), Some("MHO9A000000000"), Some("02:00:00:00:00:01"))
+        );
+        // an unknown record is read the same way and kept
+        let d = decode_with_dna_log(&build::vendor(&[(5, "MHO984"), (42, "other")], DNA), &build::log(DNA)).unwrap();
+        assert_eq!(d.items, vec![(5, "MHO984".to_string()), (42, "other".to_string())]);
+    }
+
+    /// Each of the three variants the stock loader tries opens the file keyed for it, in the stock order.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_three_variants_the_stock_loader_tries_are_found() {
+        let vs = dna_variants(0x0123_4567_89ab_cdef);
+        assert_eq!(vs, [0x0123_4567_89ab_cdef, 0x0023_4567_89ab_cdef, 0x0091_a2b3_c4d5_e6f7, 0x0046_8acf_1357_9bdf]);
+        for v in vs {
+            let d = decode_with_dna_log(&build::vendor(&IDENTITY, v), &build::log(vs[0])).unwrap();
+            assert_eq!(d.model.as_deref(), Some("MHO984"), "DNA variant {v:014x}");
+        }
+    }
+
+    /// The DNA has 57 bits: the stock driver's mask, and no more in the log.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_dna_has_57_bits() {
+        assert_eq!(DNA_MASK, 0x01ff_ffff_ffff_ffff);
+        assert_eq!(dna_variants(u64::MAX), dna_variants(DNA_MASK));
+        assert_eq!(dna_from_log(&build::log(DNA_MASK)), Ok(DNA_MASK));
+    }
+
+    /// Every fault of the DNA log is named, and none names the DNA.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn every_fault_of_the_dna_log_is_named() {
+        let v = build::vendor(&IDENTITY, DNA);
+        let log = build::log(DNA);
+        let e = decode_with_dna_log(&v, &log[..DNA_LOG_SIZE - 1]).unwrap_err();
+        assert!(e.contains("171 bytes, not the 172"), "{e}");
+        let mut long = log.clone();
+        long.extend_from_slice(&[0; 4]);
+        assert!(decode_with_dna_log(&v, &long).unwrap_err().contains("176 bytes, not the 172"));
+        let mut plain = build::log_plain(DNA);
+        plain[3] = b'x';
+        let e = decode_with_dna_log(&v, &build::encrypt(&plain, &DNA_LOG_KEY)).unwrap_err();
+        assert!(e.contains("byte 3 of its plaintext is not '0' or '1'"), "{e}");
+        let e = decode_with_dna_log(&v, &build::log(DNA ^ 0x10)).unwrap_err();
+        assert!(e.contains("matches neither the stored DNA nor the three variants"), "{e}");
+        for e in [e, decode_with_dna_log(&v, &build::log(DNA ^ 0x10)).unwrap_err()] {
+            assert!(!e.contains("0123") && !e.contains("89ab"), "the DNA in an error: {e}");
+        }
+    }
+
+    /// The log is read from its path, at most one byte more than a log; a missing log is named with its path.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_log_is_read_from_its_path() {
+        let dir = std::env::temp_dir().join(format!("oos-dna-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cal_tmp_hex.log");
+        let path_s = path.to_string_lossy().into_owned();
+        let v = build::vendor(&IDENTITY, DNA);
+        let _ = std::fs::remove_file(&path);
+        let e = decode_at(&v, &path_s).unwrap_err();
+        assert!(e.starts_with(&path_s) && e.contains("the DNA log cannot be read"), "{e}");
+        std::fs::write(&path, build::log(DNA)).unwrap();
+        assert_eq!(decode_at(&v, &path_s).unwrap().serial.as_deref(), Some("MHO9A000000000"));
+        let mut big = build::log(DNA);
+        big.resize(1 << 20, 0);
+        std::fs::write(&path, &big).unwrap();
+        let e = decode_at(&v, &path_s).unwrap_err();
+        assert!(e.contains("173 bytes, not the 172"), "read at most one byte more: {e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole file must be sound once a DNA opens it: a fault in any record or around the payload refuses all of
+    /// it, with no other DNA tried and no partial identity.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn a_fault_anywhere_refuses_the_whole_file() {
+        let log = build::log(DNA);
+        let good = build::payload(&IDENTITY);
+        let refused = |f: Vec<u8>, what: &str| {
+            let e = decode_with_dna_log(&f, &log).unwrap_err();
+            assert!(e.contains("opens with the stored DNA") && e.contains(what), "{what}: {e}");
+        };
+        // a sound model followed by a record whose checksum is wrong
+        let mut bad_serial = build::value(b"MHO9A000000000");
+        *bad_serial.last_mut().unwrap() ^= 1;
+        let mut p = build::payload(&IDENTITY[..1]);
+        p.extend(build::record(4, 7, &bad_serial));
+        refused(build::seal(&p, DNA, None), "record 7: its checksum does not match");
+        // the same ID twice
+        let mut p = good.clone();
+        p.extend(build::payload(&IDENTITY[..1]));
+        refused(build::seal(&p, DNA, None), "record 5 a second time");
+        // an ID field shorter than an ID
+        let mut p = good.clone();
+        p.extend(build::record(2, 11, &build::value(b"x")));
+        refused(build::seal(&p, DNA, None), "ID field of 2 bytes");
+        // a record cut short
+        refused(build::seal(&good[..good.len() - 3], DNA, None), "record 9");
+        // text that is not UTF-8
+        let mut p = good.clone();
+        p.extend(build::record(4, 11, &build::value(&[0xff, 0xfe])));
+        refused(build::seal(&p, DNA, None), "record 11: its text is not UTF-8");
+        // a value whose cipher text is less than two words, or not whole words
+        let mut short = build::value(b"MHO984");
+        short[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let mut p = build::payload(&IDENTITY[..1]);
+        p.extend(build::record(4, 7, &short));
+        refused(build::seal(&p, DNA, None), "record 7: 4 bytes of cipher text");
+        // the padding: not ASCII '0', a word too many
+        let mut p = good.clone();
+        p.push(0);
+        let n = (4 - (8 + p.len()) % 4) % 4;
+        refused(build::seal(&p, DNA, Some(&vec![b'1'; n])), "padding");
+        refused(build::seal(&good, DNA, Some(b"0000")), "4 bytes after a payload");
+        // with an extended ID field (more than 4 bytes) the first four are the ID
+        let mut p = build::record(8, 5, &build::value(b"MHO984"));
+        p.extend(build::payload(&IDENTITY[1..]));
+        let d = decode_with_dna_log(&build::seal(&p, DNA, None), &log).unwrap();
+        assert_eq!(d.model.as_deref(), Some("MHO984"));
+        // a model outside the table is the file's: decoded, and left to the platform to judge
+        let d = decode_with_dna_log(&build::vendor(&[(5, "XYZ1")], DNA), &log).unwrap();
+        assert_eq!(d.model.as_deref(), Some("XYZ1"));
     }
 
     /// The real thing, when the environment names a stock file and the unit's vendor file (not distributed).
