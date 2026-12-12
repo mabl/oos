@@ -508,17 +508,18 @@ fn first_target(
                 words[c][reg as usize] = word;
             }
         }
+        let mut shadow = std::array::from_fn(|i| ff::AfeShadow::new(ff::PAIR_CHANNELS[i], words[i]));
         let (scope, view) = ff::start_pair(
             io,
             (i.shape.trigger(), [(&i.cal, &i.settings), (cal, &i.settings)]),
             &i.horizontal,
             (shadows, fpga),
-            &mut words,
+            &mut shadow,
             cal.pair_adc()?,
         )?;
         let mut all = afe_words(chips, &[], ch);
         for (c, channel) in ff::PAIR_CHANNELS.into_iter().enumerate() {
-            all[channel.index()] = handover::AFE_REGS.map(|r| words[c][r as usize]);
+            all[channel.index()] = handover::AFE_REGS.map(|r| shadow[c].words()[r as usize]);
         }
         return Ok((scope, view, all));
     }

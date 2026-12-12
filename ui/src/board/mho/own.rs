@@ -258,7 +258,7 @@ struct Own {
     settings: ff::Settings,
     cal: ff::Cal,
     book: ff::Book,
-    afe: [u16; 0x40],
+    afe: ff::AfeShadow,
     probe: f64,
     other: Option<Other>,
     /// the screen's setting last refused (outside the limits or not covered), said once in the status line
@@ -276,16 +276,16 @@ struct Other {
     settings: ff::Settings,
     cal: ff::Cal,
     book: ff::Book,
-    afe: [u16; 0x40],
+    afe: ff::AfeShadow,
     probe: f64,
 }
 
-fn afe_shadow(s: &handover::State, channel: usize) -> [u16; 0x40] {
+fn afe_shadow(s: &handover::State, channel: ff::AnalogChannel) -> ff::AfeShadow {
     let mut afe = [0; 0x40];
     for (i, &r) in handover::AFE_REGS.iter().enumerate() {
-        afe[r as usize] = s.afe[channel][i];
+        afe[r as usize] = s.afe[channel.index()][i];
     }
-    afe
+    ff::AfeShadow::new(channel, afe)
 }
 
 fn wave(s: &ff::Settings, cal: &ff::Cal) -> ff::Wave {
@@ -310,7 +310,7 @@ impl Own {
                 if ff::OffsetDac::of(&cal) != dac || ff::wpu(cal.record.gain).effective != gain {
                     return Err("the calibration files do not give CH4's startup gain and DAC".into());
                 }
-                Some(Other { settings: s.settings, cal, book, afe: afe_shadow(s, ff::CHANNEL), probe: 1.0 })
+                Some(Other { settings: s.settings, cal, book, afe: afe_shadow(s, ff::AnalogChannel::Ch4), probe: 1.0 })
             }
             _ => return Err("the calibration does not match the capture mask".into()),
         };
@@ -328,7 +328,7 @@ impl Own {
             settings: s.settings,
             cal,
             book,
-            afe: afe_shadow(s, front),
+            afe: afe_shadow(s, s.scope.shape.physical_input(0).expect("first lane")),
             probe: 1.0,
             other,
             refused: None,
@@ -431,23 +431,11 @@ impl Own {
         let other = self.other.as_mut().expect("checked above");
         (self.probe, other.probe) = (a.probe(), b.probe());
         if first != self.settings {
-            self.scope.change_channel_filtered(
-                io,
-                ff::SingleChannel::Ch1,
-                &mut self.afe,
-                (&self.settings, &self.cal),
-                (&first, &cal, a.filter),
-            )?;
+            self.scope.change_input(io, &mut self.afe, (&self.settings, &self.cal), (&first, &cal, a.filter))?;
             (self.settings, self.cal) = (first, cal);
         }
         if second != other.settings {
-            self.scope.change_channel_filtered(
-                io,
-                ff::SingleChannel::Ch4,
-                &mut other.afe,
-                (&other.settings, &other.cal),
-                (&second, &cal4, b.filter),
-            )?;
+            self.scope.change_input(io, &mut other.afe, (&other.settings, &other.cal), (&second, &cal4, b.filter))?;
             (other.settings, other.cal) = (second, cal4);
         }
         let first = wave(&self.settings, &self.cal);
@@ -513,13 +501,7 @@ impl Own {
         self.idle(io);
         self.enter_average(io, w.processing);
         if to != self.settings {
-            self.scope.change_channel_filtered(
-                io,
-                self.scope.channel(),
-                &mut self.afe,
-                (&self.settings, &self.cal),
-                (&to, &cal, w.filter),
-            )?;
+            self.scope.change_input(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal, w.filter))?;
             (self.settings, self.cal) = (to, cal);
         }
         let (wpu, band) = wave(&self.settings, &self.cal);
@@ -967,7 +949,7 @@ struct OwnIo {
     afe: oos_hal::mho::afe_init::GpioBus,
     /// CH4's gear lines a, b, c once requested, and the code they hold (the start's from the hand-over until then)
     gear: [Option<[oos_hal::mho::afe_bus::Line; 3]>; 4],
-    gear_now: [Option<u8>; 4],
+    gear_now: [Option<ff::Gear>; 4],
 }
 
 /// The front-end writes the screen makes: CH4's registers 6, 7 and 0x20 to 0x37 (the range, coupling, corrections and
@@ -981,28 +963,6 @@ fn screen_afe(mask: u32, chip: usize, reg: u8) -> Result<(), String> {
             reg,
             chip + 1
         ))
-    }
-}
-
-/// The order in which the three gear lines of a gear code change from the code `from` (None: not known) to `to`, as
-/// (line, level), line 0 = a (code bit 0), 1 = b, 2 = c: the lines that go low first, then those that go high, so that
-/// between two of the stock codes (0, 1, 2, 4: one line high at most) the lines pass through code 0, another stock code,
-/// and never hold two lines high; lines that keep their level are not set (all three when `from` is not known).
-fn gear_steps(from: Option<u8>, to: u8) -> Vec<(usize, bool)> {
-    let level = |code: u8, k: usize| code >> k & 1 != 0;
-    let changes = |k: usize| from.is_none_or(|f| level(f, k) != level(to, k));
-    let low = (0..3).filter(|&k| changes(k) && !level(to, k)).map(|k| (k, false));
-    let high = (0..3).filter(|&k| changes(k) && level(to, k)).map(|k| (k, true));
-    low.chain(high).collect()
-}
-
-/// The order and levels of the first request of the three gear lines: at the levels of the code they hold (`now`, the
-/// start's from the hand-over, which checks it against the record's input gain), or, not known, at the new code `to`'s;
-/// the low lines first either way, so that no request raises a line while another may still be high.
-fn gear_request(now: Option<u8>, to: u8) -> Vec<(usize, bool)> {
-    match now {
-        Some(n) => gear_steps(None, n),
-        None => gear_steps(None, to),
     }
 }
 
@@ -1031,24 +991,26 @@ impl ff::Io for OwnIo {
     }
     /// CH4's gear code on its select lines a, b, c (GPIO122, 123, 124; code bit 0 on a, 1 on b, 2 on c): requested
     /// once, each at the level the start left (the hand-over's code), so that the request changes nothing; then the
-    /// lines in `gear_steps`' order.
+    /// lines deassert before other lines assert.
     fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
         use oos_hal::mho::acq::afe::{select_name, SELECT_A, SELECT_B, SELECT_C};
         use oos_hal::mho::afe_bus::Line;
-        if chip >= 4 || self.shape.mask() & (1 << chip) == 0 || code.count_ones() > 1 || code > 7 {
+        let gear = ff::Gear::try_from(code);
+        if chip >= 4 || self.shape.mask() & (1 << chip) == 0 || gear.is_err() {
             return Err(format!(
                 "the screen sets selected inputs' gear lines to stock codes only, not code {} of CH{}",
                 code,
                 chip + 1
             ));
         }
+        let gear = gear?;
         let names: Vec<String> = [SELECT_A[chip], SELECT_B[chip], SELECT_C[chip]]
             .iter()
             .map(|&g| select_name(g).unwrap_or_default())
             .collect();
-        let steps = gear_steps(self.gear_now[chip], code);
+        let steps = gear.steps(self.gear_now[chip]);
         if self.gear[chip].is_none() {
-            let request = gear_request(self.gear_now[chip], code);
+            let request = self.gear_now[chip].unwrap_or(gear).steps(None);
             let mut held: [Option<Line>; 3] = [None, None, None];
             for (k, level) in request {
                 held[k] = Some(Line::output(&names[k], level).map_err(|e| format!("{}: {}", names[k], e))?);
@@ -1056,7 +1018,7 @@ impl ff::Io for OwnIo {
             let [Some(a), Some(b), Some(c)] = held else { return Err("a gear line was not requested".into()) };
             self.gear[chip] = Some([a, b, c]);
             if self.gear_now[chip].is_none() {
-                self.gear_now[chip] = Some(code);
+                self.gear_now[chip] = Some(gear);
                 return Ok(());
             }
         }
@@ -1065,7 +1027,7 @@ impl ff::Io for OwnIo {
                 lines[k].set(level).map_err(|e| format!("{}: {}", names[k], e))?;
             }
         }
-        self.gear_now[chip] = Some(code);
+        self.gear_now[chip] = Some(gear);
         Ok(())
     }
     fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
@@ -1399,7 +1361,7 @@ mod tests {
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
             cal: book.cal(&ff::FIRST).unwrap(),
             book,
-            afe,
+            afe: ff::AfeShadow::new(ff::AnalogChannel::Ch4, afe),
             probe: 1.0,
             other: None,
             refused: None,
@@ -1443,6 +1405,7 @@ mod tests {
         let mut o = own();
         let first = book_for(0);
         o.other = Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
+        o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
         o.cal = first.cal(&ff::FIRST).unwrap();
         o.book = first;
         o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
@@ -1724,6 +1687,7 @@ mod tests {
                     let first = book_for(0);
                     o.other =
                         Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
+                    o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
                     o.cal = first.cal(&ff::FIRST).unwrap();
                     o.book = first;
                     o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
@@ -1905,7 +1869,10 @@ mod tests {
         let mut o = own();
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         assert_eq!(b.gears, [4], "input gain 1 at 100 mV/div: gear 4");
-        assert!(b.afe.iter().all(|x| x.0 == ff::CHANNEL && x.1 != 0x2e || x.2 & 0x06ff == o.afe[0x2e] & 0x06ff));
+        assert!(b
+            .afe
+            .iter()
+            .all(|x| x.0 == ff::CHANNEL && x.1 != 0x2e || x.2 & 0x06ff == o.afe.words()[0x2e] & 0x06ff));
         assert!(
             b.afe.iter().any(|x| x.1 == 0x20) && b.afe.iter().any(|x| x.1 == 0x26),
             "input 1's fields and zero group"
@@ -1913,7 +1880,7 @@ mod tests {
         let to = o.book.cal(&ff::Vertical { scale_nv: 100_000_000, ..ff::FIRST }).unwrap();
         assert_eq!(b.afe.last(), Some(&(ff::CHANNEL, 0x28, ff::OffsetDac::of(&to).code(0))));
         assert_eq!((o.settings.vertical.scale_nv, o.cal.selection().slot), (100_000_000, to.selection().slot));
-        assert_eq!(o.afe[0x28], ff::OffsetDac::of(&to).code(0));
+        assert_eq!(o.afe.words()[0x28], ff::OffsetDac::of(&to).code(0));
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
         let last_afe = b.log.iter().rposition(|x| x.0 == 'a').unwrap();
         assert!(last_afe < arm, "applied before the capture");
@@ -1974,25 +1941,23 @@ mod tests {
     // when the level is not known.
     #[test]
     fn the_gear_lines_pass_through_code_0() {
-        assert_eq!(gear_steps(Some(4), 1), [(2, false), (0, true)]);
-        assert_eq!(gear_steps(Some(1), 4), [(0, false), (2, true)]);
-        assert_eq!(gear_steps(Some(0), 4), [(2, true)]);
-        assert_eq!(gear_steps(Some(4), 4), []);
-        assert_eq!(gear_steps(None, 4), [(0, false), (1, false), (2, true)]);
-        assert_eq!(
-            gear_request(Some(4), 1),
-            [(0, false), (1, false), (2, true)],
-            "at the start's code, low lines first"
-        );
-        assert_eq!(gear_request(None, 1), [(1, false), (2, false), (0, true)]);
-        for from in [0u8, 1, 2, 4] {
-            for to in [0u8, 1, 2, 4] {
-                let mut now = from;
-                for (k, level) in gear_steps(Some(from), to) {
+        use ff::Gear::{Released, A, B, C};
+        let steps = |from, to: ff::Gear| to.steps(from).collect::<Vec<_>>();
+        assert_eq!(steps(Some(C), A), [(2, false), (0, true)]);
+        assert_eq!(steps(Some(A), C), [(0, false), (2, true)]);
+        assert_eq!(steps(Some(Released), C), [(2, true)]);
+        assert_eq!(steps(Some(C), C), []);
+        let request = |now: Option<ff::Gear>, to| steps(None, now.unwrap_or(to));
+        assert_eq!(request(Some(C), A), [(0, false), (1, false), (2, true)], "at the start's code, low lines first");
+        assert_eq!(request(None, A), [(1, false), (2, false), (0, true)]);
+        for from in [Released, A, B, C] {
+            for to in [Released, A, B, C] {
+                let mut now = from.code();
+                for (k, level) in to.steps(Some(from)) {
                     now = if level { now | 1 << k } else { now & !(1 << k) };
-                    assert!(now.count_ones() <= 1, "{} to {}: {}", from, to, now);
+                    assert!(now.count_ones() <= 1, "{from:?} to {to:?}: {now}");
                 }
-                assert_eq!(now, to);
+                assert_eq!(now, to.code());
             }
         }
     }
@@ -2027,11 +1992,12 @@ mod tests {
                 written: [[None; 0x80]; adc_start::UNITS],
             },
             afe,
-            gear: [None, None, None, Some(0)],
+            gear: [None, None, None, Some(ff::Gear::Released)],
             taken: None,
         };
         let o = Own::new(&state, book.clone(), None).unwrap();
-        assert_eq!((o.afe[6], o.afe[7], o.afe[0x20], o.afe[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
+        let words = o.afe.words();
+        assert_eq!((words[6], words[7], words[0x20], words[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
         let mut other = state.clone();
         other.dac.zero += 1;
         assert!(Own::new(&other, book.clone(), None).err().unwrap().contains("do not give the start's"));

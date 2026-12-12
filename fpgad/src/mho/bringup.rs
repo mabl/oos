@@ -1006,13 +1006,6 @@ pub(super) struct FirstIo {
     pub(super) gear: [Option<[Line; 3]>; 4],
 }
 
-/// Gear outputs must fall before any rises, including when the prior code is unknown.
-fn gear_order(code: u8) -> [usize; 3] {
-    let mut order = [0, 1, 2];
-    order.sort_by_key(|&k| code >> k & 1);
-    order
-}
-
 impl oos_hal::dho::bus::Bus for FirstIo {
     fn wr(&mut self, off: u32, v: u32) {
         self.adc.wr(off, v)
@@ -1041,21 +1034,17 @@ impl ff::Io for FirstIo {
         use acq::afe::{select_name, SELECT_A, SELECT_B, SELECT_C};
         let lines = [SELECT_A[chip], SELECT_B[chip], SELECT_C[chip]];
         let names: Vec<String> = lines.iter().map(|&g| select_name(g).unwrap_or_default()).collect();
-        let level = |k: usize| code >> k & 1 != 0;
-        if code > 7 || code.count_ones() > 1 {
-            return Err("not a stock gear code".into());
-        }
-        let order = gear_order(code);
+        let gear = ff::Gear::try_from(code)?;
         match &self.gear[chip] {
             Some(held) => {
-                for k in order {
-                    held[k].set(level(k)).map_err(|e| format!("{}: {}", names[k], e))?;
+                for (k, on) in gear.steps(None) {
+                    held[k].set(on).map_err(|e| format!("{}: {}", names[k], e))?;
                 }
             }
             None => {
                 let mut held = [None, None, None];
-                for k in order {
-                    held[k] = Some(Line::output(&names[k], level(k)).map_err(|e| format!("{}: {}", names[k], e))?);
+                for (k, on) in gear.steps(None) {
+                    held[k] = Some(Line::output(&names[k], on).map_err(|e| format!("{}: {}", names[k], e))?);
                 }
                 let [Some(a), Some(b), Some(c)] = held else { return Err("a gear line was not requested".into()) };
                 self.gear[chip] = Some([a, b, c]);
@@ -1432,11 +1421,11 @@ mod tests {
 
     #[test]
     fn startup_gear_requests_low_lines_before_high_lines() {
-        for from in [0, 1, 2, 4] {
-            for to in [0, 1, 2, 4] {
+        for from in [0u8, 1, 2, 4] {
+            for to in [0u8, 1, 2, 4] {
                 let mut current = from;
-                for k in gear_order(to) {
-                    current = (current & !(1 << k)) | (to & (1 << k));
+                for (k, on) in ff::Gear::try_from(to).unwrap().steps(None) {
+                    current = (current & !(1 << k)) | (u8::from(on) << k);
                     assert!(current.count_ones() <= 1);
                 }
                 assert_eq!(current, to);

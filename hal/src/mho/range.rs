@@ -8,7 +8,7 @@
 //! setting from them (and re-exports them). Read from the unit's files only; nothing here touches the board.
 
 use super::adc_start::{self as start, PairMode, SingleMode};
-use super::first_frame::{spu, AfeOp, AnalogChannel, OffsetDac, CHANNEL, SCALE_NV};
+use super::first_frame::{spu, AfeOp, AnalogChannel, Gear, OffsetDac, CHANNEL, SCALE_NV};
 use super::{afe_init, calfiles};
 use crate::dho::afe::Rec;
 
@@ -147,6 +147,23 @@ impl Cal {
     /// The offset limit of the setting (`setting_limit_nv` of the record's key and input gain).
     pub fn offset_limit_nv(&self) -> i64 {
         setting_limit_nv(self.selection.key_nv, self.input())
+    }
+}
+
+/// One physical input's front-end shadows. The input is fixed for the life of this copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AfeShadow {
+    pub(super) channel: AnalogChannel,
+    pub(super) words: [u16; 0x40],
+}
+
+impl AfeShadow {
+    pub fn new(channel: AnalogChannel, words: [u16; 0x40]) -> Self {
+        Self { channel, words }
+    }
+
+    pub fn words(&self) -> &[u16; 0x40] {
+        &self.words
     }
 }
 
@@ -440,7 +457,7 @@ pub fn cal(
 pub const HIGH_IMPEDANCE: bool = true;
 /// The gear codes of the high-impedance path by index (the input-gain selector plus 1): input
 /// gain 0, 1, 2, 3 give 0, 4, 0, 1.
-pub const GEAR_HIZ: [u8; 5] = [2, 0, 4, 0, 1];
+pub const GEAR_HIZ: [Gear; 5] = [Gear::B, Gear::Released, Gear::C, Gear::Released, Gear::A];
 /// The coupling bit of register 7 (1 DC, 0 AC), as the stock system writes it.
 pub const DC_COUPLING: u16 = 1 << 15;
 
@@ -529,7 +546,7 @@ pub fn afe_range(s: &mut [u16; 0x40], cal: &Cal, dac: u16, triplet: bool) -> Res
     upd(&mut ops, s, 0x2e, 0xc000, (muxr & 3) << 14);
     // buffer on: 0x2b bits 14, 11, 10
     upd(&mut ops, s, 0x2b, 0, 0x4c00);
-    ops.push(AfeOp::Gear(GEAR_HIZ[input as usize + 1]));
+    ops.push(AfeOp::Gear(GEAR_HIZ[input as usize + 1].code()));
     // the zero corrections: the first-stage code (sign bit 10, magnitude bits 9:0) in 0x23 (input 0) or 0x26 (inputs
     // 1 to 3); the VGA code (VGA 0: 0x35 bits 8:0; VGA 1: its bits 8:3 in 0x29 bits 15:10, bits 2:0 in 0x35 bits 11:9;
     // none for VGA 2); the SGA pair in 0x27 bits 14:8 and 6:0; the MUX pair in 0x06 bits 6:0 and 14:8

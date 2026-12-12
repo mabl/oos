@@ -155,7 +155,7 @@ pub fn start_pair(
     (source, channels): (AnalogChannel, [(&Cal, &Settings); 2]),
     h: &Horizontal,
     adc: (&mut Shadows, &mut Fpga),
-    afe: &mut [[u16; 0x40]; 2],
+    afe: &mut [AfeShadow; 2],
     mode: &PairMode,
 ) -> Result<(Scope, View), String> {
     let lane = PAIR_CHANNELS
@@ -171,12 +171,12 @@ pub fn start_pair(
     let mut next = *afe;
     let mut prepare = |i: usize| {
         let (cal, settings) = channels[i];
-        if cal.selection.channel != PAIR_CHANNELS[i].index() {
+        if next[i].channel != PAIR_CHANNELS[i] || cal.selection.channel != next[i].channel.index() {
             return Err("wrong calibration input for CH1+CH4".into());
         }
         check_start(cal, settings)?;
         let dac = OffsetDac::of(cal).code(settings.offset_nv);
-        let ops = afe_input(&mut next[i], cal, dac)?;
+        let ops = afe_input(&mut next[i].words, cal, dac)?;
         check_before(&seq.s.fpga, &ops)?;
         Ok::<_, String>((ops, (wpu(cal.record.gain), settings.vertical.band)))
     };

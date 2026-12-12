@@ -67,6 +67,8 @@ pub use capture_range::CaptureRange;
 mod edge;
 pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
 mod fir;
+mod gear;
+pub use gear::Gear;
 mod mode;
 mod pair;
 mod retained;
@@ -376,8 +378,11 @@ pub fn parse_overrides_for(text: &str, selected: SingleChannel) -> Result<Overri
         let t: Vec<&str> = line.split_whitespace().collect();
         match (t[0], t.len()) {
             ("gear", 2) => {
-                let g =
-                    t[1].parse::<u8>().ok().filter(|&g| GEAR_HIZ.contains(&g)).ok_or_else(|| e("not a gear code"))?;
+                let g = t[1]
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&g| Gear::try_from(g).is_ok())
+                    .ok_or_else(|| e("not a gear code"))?;
                 o.gear = Some(g);
             }
             ("pre" | "post", 4 | 5) => {
@@ -1684,6 +1689,17 @@ impl Scope {
     ) -> Result<(), String> {
         let filter = if channel == self.channel() { self.edge_filter } else { EdgeFilter::default() };
         self.change_channel_filtered(io, channel, afe, (from, from_cal), (to, to_cal, filter))
+    }
+
+    /// Apply a vertical change to the physical input that owns the AFE shadow.
+    pub fn change_input(
+        &mut self,
+        io: &mut impl Io,
+        afe: &mut AfeShadow,
+        from: (&Settings, &Cal),
+        to: (&Settings, &Cal, EdgeFilter),
+    ) -> Result<(), String> {
+        self.change_channel_filtered(io, afe.channel, &mut afe.words, from, to)
     }
 
     /// Apply a vertical change in the destination trigger's coordinates. The caller follows with the trigger update
@@ -3131,7 +3147,7 @@ mod tests {
         let mut b = test_cal();
         b.record.gain = 2.75;
         b.record.zero += 100;
-        let mut afe = [shadows(), shadows()];
+        let mut afe = PAIR_CHANNELS.map(|ch| AfeShadow::new(ch, shadows()));
         let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
         let mode = PairMode::fixture(PairInputs::Ch1Ch4, test_adc_fields());
         let (mut scope, v) = start_pair(

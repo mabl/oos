@@ -511,7 +511,8 @@ still separate reads, not an atomic sample or an acknowledgment that DMA has dra
 The selected input or CH1+CH4 pair determines the capture mask and frame layout. Pair words remain in CH1,
 CH4 order regardless of which input drives the comparator. The single-input ADC decoder binds its payload to
 that input's mux; the pair decoder instead checks the mode-6 banks. These decoders neither supply nor expose OTP
-access.
+access. Each front-end range update checks that its physical input and calibration agree. A gear request sets
+the low lines before the high line, including on the first GPIO claim.
 
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
