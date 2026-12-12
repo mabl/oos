@@ -4,7 +4,7 @@
 //! The SSH server of System > Network > Remote services (docs/network.md 7). `/bin/oos-ssh` runs Dropbear and makes
 //! the login password and the host keys at the first start; oos-ui reads what it made, keeps the trusted keys file
 //! (`authorized_keys`, imported from a USB stick) and asks the script to start or stop the server. All files live in
-//! the SSH folder: `/oos/ssh` on the data partition, `/tmp/oos-ssh` without one.
+//! the SSH folder: `/oos/ssh` on the data partition, `/run/oos-ssh` without one.
 
 use std::path::{Path, PathBuf};
 
@@ -34,12 +34,13 @@ const TYPES: [(&str, &str); 7] = [
     ("sk-ecdsa-sha2-nistp256@openssh.com", "ecdsa-sk"),
 ];
 
-/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`).
+/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`), else in RAM under /run, not
+/// /tmp: Dropbear takes no key below a folder that others may write to, and /tmp is such a folder (1777).
 pub fn dir() -> PathBuf {
     if crate::sysconf::data_partition() {
         "/oos/ssh".into()
     } else {
-        "/tmp/oos-ssh".into()
+        "/run/oos-ssh".into()
     }
 }
 

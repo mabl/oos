@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # oos-ssh: the SSH server of the image (Dropbear, docs/network.md 7). Root logs in with a key from the trusted keys or
 # with the password the scope made for itself at the first start. Both live in the SSH folder: /oos/ssh on the data
-# partition (kept over updates and power-offs), /tmp/oos-ssh without one (lost at power-off).
+# partition (kept over updates and power-offs), /run/oos-ssh without one (lost at power-off; not under /tmp, which
+# everyone may write to: Dropbear takes no key below such a folder).
 #
 #   oos-ssh start     rcS, in the background: make what is missing (password, host keys), then listen on port 22
 #   oos-ssh restart   oos-ui after a change of `remote.ssh` or `ssh.password`: a new listener, sessions stay
@@ -17,7 +18,7 @@ bin=$(dirname "$0")
 conf() { "$bin/oos-conf" "$@"; }
 if [ -n "${OOS_SSH_DIR:-}" ]; then dir=$OOS_SSH_DIR
 elif [ -d /oos/setups ]; then dir=/oos/ssh
-else dir=/tmp/oos-ssh; fi
+else dir=/run/oos-ssh; fi
 state_file=${OOS_SSH_STATE:-/tmp/oos-ssh.state}
 pidfile=/run/dropbear.pid
 log() { echo "oos-ssh: $*" >&2; }
