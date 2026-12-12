@@ -12,10 +12,10 @@
 #                                  the same without the bring-up (supplies, clock chip, FPGA image): the ADCs, the link
 #                                  and the FPGA's configuration are set again on the running board (mho-test.py
 #                                  --restarts)
-#   oos-mho-live --own [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
+#   oos-mho-live --own [--channel 1-4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
 #                                  OOS's own start, without any recording of the stock system: `oos-fpgad mho-start
-#                                  --own --yes` of the image, from the unit's calibration files in /rigol/data; CH4
-#                                  alone for now (docs/mho.md, "OOS's own start"). Then oos-ui on the board
+#                                  --own --yes` of the image, from the unit's calibration files in /rigol/data; one
+#                                  channel, CH4 by default (docs/mho.md, "OOS's own start"). Then oos-ui on the board
 #                                  (--hw --mho-own) when the start exited 0 and handed the board over at the setting
 #                                  asked for (its exact RESULT: acquiring ... line); a start that ended without a
 #                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`
@@ -43,9 +43,9 @@ board=${OOS_BOARD_BIN:-/bin/oos-board}
 REPORT=$data/mho-start.txt
 FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
 RUN=$tmp/oos-mho-start.run
-USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
-# the own start's RESULT line at the scale, time base and depth it was asked for (own_result MV NS N: whole mV/div,
-# ns/div and points, checked); the time base and depth as the start names them (200 us/div, 10k)
+USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--channel 1-4 --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
+# the own start's RESULT line at the setting it was asked for (own_result MV NS N CH: whole mV/div,
+# ns/div, points and channel number, checked); the time base and depth as the start names them (200 us/div, 10k)
 own_result() {
 	if [ $(($2 % 1000000000)) -eq 0 ]; then t="$(($2 / 1000000000)) s"
 	elif [ $(($2 % 1000000)) -eq 0 ]; then t="$(($2 / 1000000)) ms"
@@ -54,7 +54,7 @@ own_result() {
 	if [ $(($3 % 1000000)) -eq 0 ]; then d="$(($3 / 1000000))M"
 	elif [ $(($3 % 1000)) -eq 0 ]; then d="$(($3 / 1000))k"
 	else d=$3; fi
-	printf '^RESULT: acquiring CH4 at 1 MOhm, DC, %s mV/div, %s/div, %s points, edge trigger on CH4 \\(own start [0-9a-f]{16}\\)$' "$1" "$t" "$d"
+	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s points, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$4" "$1" "$t" "$d" "$4"
 }
 
 # oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
@@ -78,11 +78,13 @@ own_options() {
 	own=
 	while [ $# -gt 0 ]; do
 		case "$1" in
-		--scale-mv | --offset-mv | --level-mv | --timebase-ns | --depth) ;;
-		*) bad="a word that is not --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
+		--channel | --scale-mv | --offset-mv | --level-mv | --timebase-ns | --depth) ;;
+		*) bad="a word that is not --channel 1-4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
 		esac
 		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
 		case "$1 ${2:-}" in
+		"--channel "[1-4]) ;;
+		--channel\ *) bad="--channel takes 1 to 4"; return 1;;
 		"--scale-mv " | --scale-mv\ *[!0-9]* | "--scale-mv 0"*) bad="$1 takes whole millivolts per division"; return 1;;
 		"--timebase-ns " | --timebase-ns\ *[!0-9]* | "--timebase-ns 0"*) bad="$1 takes whole nanoseconds per division"; return 1;;
 		"--depth " | --depth\ *[!0-9]* | "--depth 0"*) bad="$1 takes whole points"; return 1;;
@@ -104,6 +106,7 @@ boot=
 mode=snapshot
 case "${1:-}" in
 off)
+	[ $# -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
 	ui_with "$("$board" ui-args)"
 	exit;;
 --boot)
@@ -158,13 +161,28 @@ off)
 esac
 
 if [ "$mode" = own ]; then
-	if [ -e "$tmp/oos-ui.setup" ]; then
-		if ! read -r channel source rest < "$tmp/oos-mho-selection" ||
-			[ "$channel:$source:$rest" != "4:4:" ]; then
-			result "RESULT: refused: the saved setup is not the fixed first-frame selection; nothing switched on"
+	channel=1 source=1
+	case " $own " in
+	*" --channel "*) channel=${own#*--channel }; channel=${channel%% *}; source=${channel%%,*};;
+	*)
+		if [ -e "$tmp/oos-mho-selection" ]; then
+			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! { case "$channel" in [1-4]) true;; *) false;; esac; } ||
+				[ -n "$rest" ] || ! { case "$source" in [1-4]) true;; *) false;; esac; }; then
+				result "RESULT: refused: the saved setup has no supported analog selection; use --channel LIST; nothing switched on"
+				exit 2
+			fi
+			case "$channel:$source" in
+			1:1 | 2:2 | 3:3 | 4:4) ;;
+			*)
+				result "RESULT: refused: the saved trigger input is not enabled; use --channel LIST; nothing switched on"
+				exit 2;;
+			esac
+			own="${own:+$own }--channel $channel"
+		elif [ -e "$tmp/oos-ui.setup" ]; then
+			result "RESULT: refused: the screen has not published its restored selection; use --channel LIST or retry after restoration; nothing switched on"
 			exit 2
-		fi
-	fi
+		fi;;
+	esac
 	if [ -n "$own" ]; then
 		# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the
 		# board and switches nothing
@@ -184,7 +202,7 @@ if [ "$mode" = own ]; then
 	case " $own " in *" --scale-mv "*) scale=${own#*--scale-mv }; scale=${scale%% *};; esac
 	case " $own " in *" --timebase-ns "*) timebase=${own#*--timebase-ns }; timebase=${timebase%% *};; esac
 	case " $own " in *" --depth "*) depth=${own#*--depth }; depth=${depth%% *};; esac
-	ok=$(own_result "$scale" "$timebase" "$depth")
+	ok=$(own_result "$scale" "$timebase" "$depth" "$source")
 	hw='--hw --mho-own'
 else
 	NOBRINGUP=
@@ -192,6 +210,9 @@ else
 		NOBRINGUP=--no-bringup
 		shift
 	fi
+	# at most FILE, and no option in its place or after it: refused before the board, the screen or oos-fpgad
+	if [ $# -gt 1 ]; then echo "$USAGE" >&2; exit 2; fi
+	case "${1:-}" in -*) echo "$USAGE" >&2; exit 2;; esac
 	SNAP=${1:-$data/mho-snapshot.txt}
 	[ -r "$SNAP" ] || {
 		echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2

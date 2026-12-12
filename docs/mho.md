@@ -423,7 +423,7 @@ The preview is reached when:
   ADR 0028 for this board) and the work comes to main by pull requests.
 
 Not in the preview: a generator with sine and arbitrary waves, 50 ohm at every scale. A start of the board without
-the unit's own recordings of the stock system is being tried ("OOS's own start" below), for CH4 alone so far.
+the unit's own recordings of the stock system is being tried ("OOS's own start" below), for one analog channel at a time.
 
 ## OOS's own start (without a recording, opt-in)
 
@@ -433,18 +433,20 @@ from their own efuse and the unit's calibration files in `/rigol/data` (read onl
 lines trained and the cores aligned at every start, then a first acquisition and a self-test
 ([protocols/mho-acquisition.md](protocols/mho-acquisition.md), sections 1.1 to 1.4; [protocols/mho-calibration.md](protocols/mho-calibration.md)). It is the work of the NixOOS project (github.com/mabl/NixOOS, MIT), taken into OOS.
 
-**What it covers so far:** hardware code 3 only (the start reads the straps and refuses another code; the MHO934, MHO954 and MHO98 seen so far report code 3), **CH4 alone**, 1 MOhm; on the screen CH4's scale (1 mV/div to 10 V/div), offset,
-coupling (DC, AC, GND) and the 20 MHz limit, the edge trigger's level on CH4, RUN, STOP, AUTO, NORMAL, SINGLE, and the
-time base, depth (1k to 1M points) and position up to 500 MSa/s. Every other setting is held at the start's (the status
-line says which). The other channels, peak, average, roll, the generators, the counter and the logic analyser need the
-start from the recordings for now. **Verified on the unit**: an MHO984 (by its developer, 60 minutes) and an MHO934
+**Results on the earlier CH4 start** (`mho-dev-99` and earlier): an MHO984 (by its developer, 60 minutes) and an MHO934
 (hernan2800, mho-dev-99, issue #248: every step to the hand-over, the probe compensation square on CH4 at 200 us/div
 and 10k points, the scales, the trigger level, AC and GND coupling and the 20 MHz limit; 5 ms/div clean at 2.5k, 10k
 and 100k points), and an MHO98 (skluehspies, mho-dev-99, issue #491: every step to the hand-over, the
 probe compensation edge at 2 us/div and the square at 200 us/div with the 20 MHz limit). **Seen on the unit** (the same MHO934): at 5 ms/div with 1k points
 and at 2 ms/div with 1.25k points (50 kSa/s and less at the smallest depth) the samples were not in time order; not
-yet known why. Take 10k points or more meanwhile. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
-the boot run.
+yet known why. Take 10k points or more meanwhile.
+
+**What it covers so far:** hardware code 3 only (the start reads the straps and refuses another code; the MHO934, MHO954 and MHO98 seen so far report code 3), one channel at 1 MOhm (`--channel 1` to `--channel 4`; without it the input of the saved setup the screen restored, or CH1 without a saved setup); on the screen that channel's scale (1 mV/div to 10 V/div), offset,
+coupling (DC, AC, GND) and the 20 MHz limit, the edge trigger's level on the selected channel, RUN, STOP, AUTO, NORMAL, SINGLE, and the
+time base, depth (1k to 1M points) and position up to 500 MSa/s. Every other setting is held at the start's (the status
+line says which). Changing the channel requires another own start; multiple channels, peak, average, roll, the generators, the counter and the logic analyser need the
+start from the recordings for now. The CH1-CH3 start and controls have synthetic tests only.
+Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and the boot run.
 
 To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
 picks the calibration records by the model, and this build cannot read the model from the unit yet: give it once in
@@ -452,10 +454,15 @@ picks the calibration records by the model, and this build cannot read the model
 
 ```sh
 echo "model = MHO934" >> /oos/limits.conf     # once: MHO934, MHO954, MHO984 or MHO98
-oos-mho-live --own                       # CH4 at 50 mV/div, 200 us/div, 10k points; the screen follows CH4 then
+oos-mho-live --own                       # the saved setup's input, or CH1 alone; 50 mV/div, 200 us/div, 10k points
+oos-mho-live --own --channel 1           # CH1 only; the screen follows CH1 then
 oos-mho-live --own --scale-mv 500 --timebase-ns 1000000 --depth 100000   # another first setting
 echo "" > /oos/mho-own-start             # the own start at every boot instead of the snapshot's (rm to go back)
 ```
+
+After an own start dies without a result, `oos-mho-live` calls `oos-fpgad mho-start --own --power-off --yes`.
+This command requires the board lock but not a saved input selection. It accepts no acquisition options
+and performs no release without `--yes`.
 
 The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
 FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). If the
@@ -463,7 +470,7 @@ device tree describes an FPGA zone, failure to register it or loss of that zone 
 to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with little margin) to
 System info. A start that fails switches the ADCs' and front ends' supplies off again and leaves the screen on the
 demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a
-screenshot of the probe compensation signal on CH4, and `oos-mho-report` as usual ("Reporting back").
+screenshot of the probe compensation signal on the selected input, and `oos-mho-report` as usual ("Reporting back").
 
 ## First acquisition (by hand, for owners who test it)
 

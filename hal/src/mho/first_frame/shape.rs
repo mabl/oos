@@ -3,7 +3,7 @@
 
 //! Physical inputs, the wire frame and the comparator source of an acquisition.
 
-use super::LANES;
+use super::{trig, LANES};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalogChannel {
@@ -25,6 +25,10 @@ impl AnalogChannel {
 
     pub fn mask(self) -> u32 {
         1 << self.index()
+    }
+
+    pub(super) fn comparator_a(self) -> u32 {
+        trig::LEVEL_A[self.index()]
     }
 }
 

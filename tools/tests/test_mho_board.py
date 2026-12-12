@@ -12,10 +12,10 @@ import unittest
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
 LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
-OWN_TB = "RESULT: acquiring CH4 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH4 (own start %016x)"
+OWN_TB = "RESULT: acquiring CH1 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH1 (own start %016x)"
 OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
 OWN = OWN_AT.replace("%d", "50", 1)
-NOT_AN_OPTION = "a word that is not --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
+NOT_AN_OPTION = "a word that is not --channel 1-4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
 
 
 class Base(unittest.TestCase):
@@ -82,9 +82,10 @@ class MhoLive(Base):
         check_rc=0,
         boot_allowed=True,
         fail_publish=None,
+        bare=False,
     ):
-        # These tests exercise the own start, unless a snapshot, boot or off is requested explicitly.
-        if not args or args[0] in ("--scale-mv", "--offset-mv", "--level-mv", "--timebase-ns", "--depth"):
+        # These tests exercise the own start, unless a snapshot, boot or off is requested explicitly (or ARGS as given).
+        if not bare and (not args or args[0] in ("--scale-mv", "--offset-mv", "--level-mv", "--timebase-ns", "--depth")):
             args = ("--own", *args)
         log = os.path.join(self.tmp.name, "fpgad.log")
         fpgad = self.write(
@@ -96,8 +97,12 @@ class MhoLive(Base):
             % (log, off.replace('"', '\\"'), off_rc, check.replace('"', '\\"'), check_rc, result.replace('"', '\\"'), rc),
             stat.S_IRWXU,
         )
+        board_log = os.path.join(self.tmp.name, "board.log")
         board = self.write(
-            self.bin, "oos-board", '#!/bin/sh\n[ "$1" = ui-args ] && exit 0\nexit %d\n' % (not boot_allowed), stat.S_IRWXU
+            self.bin,
+            "oos-board",
+            '#!/bin/sh\necho "$*" >> %s\n[ "$1" = ui-args ] && exit 0\nexit %d\n' % (board_log, not boot_allowed),
+            stat.S_IRWXU,
         )
         if fail_publish == "result":
             os.mkdir(os.path.join(self.run_dir, "oos-mho-start.result.new"))
@@ -127,7 +132,25 @@ class MhoLive(Base):
             with open(log) as f:
                 calls = f.read().splitlines()
             os.remove(log)
+        self.board_calls = []
+        if os.path.exists(board_log):
+            with open(board_log) as f:
+                self.board_calls = f.read().splitlines()
+            os.remove(board_log)
         return r, calls
+
+    def assert_refused_untouched(self, *args, ui_args="--hw"):
+        """ARGS refused with the usage, before the board script, the screen's arguments, System info or oos-fpgad."""
+        for d, name in ((self.run_dir, "oos-mho-start.result"), (self.data, "mho-start.txt")):
+            if os.path.exists(os.path.join(d, name)):
+                os.remove(os.path.join(d, name))
+        r, calls = self.live(*args, ui_args=ui_args)
+        self.assertEqual((r.returncode, calls, self.board_calls), (2, [], []), args)
+        self.assertIn("usage", r.stderr, args)
+        self.assertNotIn("oos-ui restarts", r.stdout, args)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), ui_args + "\n", args)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-start.result")), args)
+        self.assertFalse(os.path.exists(os.path.join(self.data, "mho-start.txt")), args)
 
     def test_the_own_start_and_the_screen_on_the_board_after_it(self):
         r, calls = self.live()
@@ -136,6 +159,83 @@ class MhoLive(Base):
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
         self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), OWN % 1 + "\n")
         self.assertIn("---- power", self.read(self.data, "mho-start.txt"))
+
+    def test_own_channel_must_match_the_result(self):
+        for ch in range(1, 5):
+            with self.subTest(ch=ch):
+                result = (OWN % 1).replace("CH1", "CH%d" % ch)
+                cmd = "mho-start --own --channel %d" % ch
+                r, calls = self.live("--own", "--channel", str(ch), result=result)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(calls, [cmd + " --check", cmd + " --yes"])
+        r, calls = self.live("--own", "--channel", "4")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(calls[-1], "mho-start --own --power-off --yes")
+        for value in ("0", "5", "1+4", "+1", "01", "04", " 1", "1 ", ""):
+            r, calls = self.live("--own", "--channel", value, ui_args="--hw --mho-own")
+            self.assertEqual((r.returncode, calls, self.board_calls), (2, [], []), repr(value))
+            self.assertIn("--channel takes 1 to 4", r.stderr, repr(value))
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "the screen stays on the board")
+
+    def test_a_channel_after_an_equals_sign_is_refused_not_defaulted(self):
+        for args in (["--channel=2"], ["--channel=4"], ["--scale-mv", "100", "--channel=1"], ["--channel"]):
+            r, calls = self.live("--own", *args, ui_args="--hw --mho-own")
+            self.assertEqual((r.returncode, calls, self.board_calls), (2, [], []), args)
+            self.assertIn("usage", r.stderr, args)
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", args)
+        path = os.path.join(self.data, "mho-own-start")
+        for text, why in [
+            ("--channel=2\n", NOT_AN_OPTION),
+            ("--channel 01\n", "--channel takes 1 to 4"),
+            ("--channel +1\n", "--channel takes 1 to 4"),
+        ]:
+            self.write(self.data, "mho-own-start", text)
+            r, calls = self.live("--boot")
+            self.assertEqual((r.returncode, calls), (2, []), text)
+            self.assertEqual(self.board_calls, ["live-at-boot"], "the gate only: no ui-args, no start")
+            self.assertEqual(
+                self.read(self.run_dir, "oos-mho-start.result"),
+                "RESULT: refused: %s: %s; nothing switched on\n" % (path, why),
+            )
+        self.write(self.data, "mho-own-start", "--channel 2\n")
+        r, calls = self.live("--boot", result=(OWN % 1).replace("CH1", "CH2"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, ["mho-start --own --channel 2 --check", "mho-start --own --channel 2 --yes"])
+
+    def test_the_snapshot_start_and_off_refuse_a_trailing_word_before_touching_anything(self):
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        for args in [
+            ("off", "--channel", "2"),
+            ("off", "now"),
+            ("off", ""),
+            (snap, "--channel", "2"),
+            (snap, "--yes"),
+            (snap, snap),
+            ("--no-bringup", snap, "--channel", "2"),
+            ("--no-bringup", snap, "--own"),
+            ("--no-bringup", "--channel", "2"),
+            ("--no-bringup", "--channel=2"),
+            ("--no-bringup", "--no-bringup"),
+            ("--channel", "2"),
+            ("--channel=2", snap),
+        ]:
+            self.assert_refused_untouched(*args)
+
+    def test_the_snapshot_start_and_off_keep_their_defaults(self):
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        measures = "RESULT: IT MEASURES: the probe compensation signal on CH1"
+        for args, call in [
+            ((), "mho-start --snapshot %s --yes" % snap),
+            (("--no-bringup",), "mho-start --snapshot %s --yes --no-bringup" % snap),
+            (("--no-bringup", snap), "mho-start --snapshot %s --yes --no-bringup" % snap),
+        ]:
+            r, calls = self.live(*args, result=measures, bare=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(calls, [call], args)
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw\n", args)
+        r, calls = self.live("off", ui_args="--hw --mho-own")
+        self.assertEqual((r.returncode, calls, self.board_calls), (0, [], ["ui-args"]))
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
 
     def test_only_the_exact_result_of_a_start_that_exited_0_hands_the_board_over(self):
         for kw in [
@@ -242,6 +342,13 @@ class MhoLive(Base):
         self.assertEqual((r.returncode, calls), (2, []))
         self.assertIn("another oos-mho-live runs", r.stderr)
 
+    def test_saved_single_is_checked_before_the_screen_is_released(self):
+        self.write(self.run_dir, "oos-mho-selection", "2 2\n")
+        expected = (OWN % 1).replace("CH1", "CH2")
+        r, calls = self.live("--own", result=expected)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, ["mho-start --own --channel 2 --check", "mho-start --own --channel 2 --yes"])
+
     def test_at_boot_only_after_rcs_wrote_the_screens_arguments(self):
         self.write(self.data, "mho-own-start", "")
         r, calls = self.live("--boot", ui_args_file=False)
@@ -253,18 +360,6 @@ class MhoLive(Base):
         self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
 
-    def test_a_saved_setup_starts_only_its_published_fixed_selection(self):
-        self.write(self.data, "mho-own-start", "")
-        self.write(self.run_dir, "oos-ui.setup", "")
-        for published in [None, "none\n", "1 1\n", "4 1\n", "4 4 4\n"]:
-            if published is not None:
-                self.write(self.run_dir, "oos-mho-selection", published)
-            r, calls = self.live("--own")
-            self.assertEqual((r.returncode, calls), (2, []), published)
-            self.assertIn("not the fixed first-frame selection", self.read(self.run_dir, "oos-mho-start.result"))
-        self.write(self.run_dir, "oos-mho-selection", "4 4\n")
-        r, calls = self.live("--boot")
-        self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
 
     def test_the_own_start_takes_the_offset_and_level_by_hand(self):
         r, calls = self.live("--offset-mv", "-150", "--level-mv", "150")

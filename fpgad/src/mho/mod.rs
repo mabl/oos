@@ -7,7 +7,7 @@
 //! files.
 //!
 //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
-//!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
+//!                     [--census-twice] [--repeat N] [--channel N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
 //!                     [--model NAME] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N]
 //!                     [--yes]
 //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
@@ -34,7 +34,7 @@
 //!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
 //!
 //!   oos-fpgad mho-start --own [--offset-mv MV] [--level-mv MV] [--check] [--hw-code N] [--model NAME]
-//!                             [--clock-table FILE] [--power-off] [--yes]
+//!                             [--clock-table FILE] [--yes]
 //!       OOS's own start of the board, without a recording (docs/mho.md, "OOS's own start"; `own`): run by
 //!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
 //!       with the sweep AUTO and one frame, CH4's offset and the trigger level `--offset-mv` and `--level-mv` (whole
@@ -42,8 +42,11 @@
 //!       does only that), a check of the FPGA's thermal zone after PCIe, no census 4; then the
 //!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
 //!       hardware code from the straps, 3 only. A failure after the supplies are on switches the ADCs' and front ends'
-//!       supplies off again; `--power-off` does only that (after a start that died). Its report holds no word read from
+//!       supplies off again. Its report holds no word read from
 //!       the ADCs, tap, code or efuse word. Not yet verified on hardware.
+//!
+//!   oos-fpgad mho-start --own --power-off [--yes]
+//!       Clean up after a start that died, without checking acquisition settings. The release requires `--yes`.
 //!
 //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
 //!                       [--no-bringup] [--dry] [--yes]
@@ -116,11 +119,12 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
 }
 
 /// The options of the commands here that take a value.
-const VALUED: [&str; 20] = [
+const VALUED: [&str; 21] = [
     "--hw-code",
     "--repeat",
     "--line-check-seconds",
     "--scale-mv",
+    "--channel",
     "--offset-mv",
     "--level-mv",
     "--timebase-ns",
@@ -148,6 +152,18 @@ fn missing_value(args: &[String]) -> Option<&str> {
     })
 }
 
+/// Why `--channel` in `args` is refused for `cmd`, or None: it chooses the channel of OOS's own start and its
+/// `--check` only (not `--power-off`, `bringup` or the snapshot's start), and `--channel=N` is no option here, refused
+/// rather than run at the default CH4.
+fn channel_refusal(cmd: &str, args: &[String]) -> Option<&'static str> {
+    let has = |k: &str| args.iter().any(|a| a == k);
+    if args.iter().any(|a| a.starts_with("--channel=")) {
+        return Some("--channel takes its value as the next word, not after =");
+    }
+    (has("--channel") && !(cmd == "mho-start" && has("--own") && !has("--snapshot") && !has("--power-off") || cmd == "bringup" && opt(args, "--until") == Some("first-frame")))
+        .then_some("--channel is only for mho-start --own and its --check")
+}
+
 /// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
 /// code 3.
 pub(crate) fn run(cmd: &str, args: &[String]) {
@@ -156,11 +172,15 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
         eprintln!("oos-fpgad {}: {} needs a value", cmd, o);
         std::process::exit(2);
     }
+    if let Some(why) = channel_refusal(cmd, args) {
+        eprintln!("oos-fpgad {}: {}", cmd, why);
+        std::process::exit(2);
+    }
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
-                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N] [--check] [--yes]` OOS's own start of the board for the screen \
+                 [--census-twice] [--repeat N] [--channel N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--channel 1-4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N] [--check] [--yes]` OOS's own start of the board for the screen \
                  (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
                  first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
@@ -182,7 +202,11 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
         "clock-table" => std::process::exit(clocktable::run(args)),
         "mho-start" => {
             #[cfg(target_os = "linux")]
-            std::process::exit(if args.iter().any(|a| a == "--own") { own::run(args) } else { start::run(args) });
+            std::process::exit(if args.iter().any(|a| a == "--own") || own::power_off_requested(args) {
+                own::run(args)
+            } else {
+                start::run(args)
+            });
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = args;
@@ -211,5 +235,30 @@ mod tests {
         assert_eq!(super::missing_value(&a(&["--own", "--scale-mv", "--offset-mv", "5"])), Some("--scale-mv"));
         assert_eq!(super::missing_value(&a(&["--own", "--timebase-ns"])), Some("--timebase-ns"));
         assert_eq!(super::missing_value(&a(&["--own", "--depth", "--yes"])), Some("--depth"));
+    }
+
+    // Break it catches: `--channel=2` taken as no option (the start run at CH4), `--channel` let through to the
+    // power-off, the bring-up or the snapshot's start, which take no channel; the own start and its check refused.
+    #[test]
+    fn the_channel_is_only_for_the_own_start() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = |cmd: &str, v: &[&str]| super::channel_refusal(cmd, &a(v));
+        assert_eq!(r("mho-start", &["--own", "--channel", "2", "--yes"]), None);
+        assert_eq!(r("mho-start", &["--own", "--channel", "1", "--check"]), None);
+        assert_eq!(r("mho-start", &["--own", "--yes"]), None, "no channel: the default");
+        assert_eq!(r("mho-start", &["--snapshot", "f", "--yes"]), None);
+        assert_eq!(r("bringup", &["--hw-code", "3"]), None);
+        let only = Some("--channel is only for mho-start --own and its --check");
+        assert_eq!(r("mho-start", &["--own", "--power-off", "--channel", "2", "--yes"]), only);
+        assert_eq!(r("mho-start", &["--own", "--snapshot", "f", "--channel", "2"]), only);
+        assert_eq!(r("mho-start", &["--snapshot", "f", "--channel", "2"]), only);
+        assert_eq!(r("mho-start", &["--channel", "2"]), only);
+        assert_eq!(r("bringup", &["--hw-code", "3", "--channel", "2"]), only);
+        assert_eq!(r("calfiles", &["--channel", "2"]), only);
+        let eq = Some("--channel takes its value as the next word, not after =");
+        for cmd in ["mho-start", "bringup", "calfiles", "clock-table"] {
+            assert_eq!(r(cmd, &["--own", "--channel=2", "--yes"]), eq, "{}", cmd);
+            assert_eq!(r(cmd, &["--own", "--channel="]), eq, "{}", cmd);
+        }
     }
 }

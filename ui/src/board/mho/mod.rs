@@ -200,7 +200,7 @@ impl Board for Mho {
     /// put back, for the screen to say (`own_target`).
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
-        let active = own::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        let active = own::ACTIVE.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(target_os = "linux"))]
         let active = false;
         if !active {
@@ -212,16 +212,20 @@ impl Board for Mho {
         }
         let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
         #[cfg(target_os = "linux")]
-        let back = own_target_from(m, crate::board::lock(&own::LIMITS).as_ref(), last);
+        let channel = own::CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(target_os = "linux"))]
-        let back = own_target_from(m, None, last);
+        let channel = 0;
+        #[cfg(target_os = "linux")]
+        let back = own_target_from(m, crate::board::lock(&own::LIMITS).as_ref(), last, channel);
+        #[cfg(not(target_os = "linux"))]
+        let back = own_target_from(m, None, last, channel);
         HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             format!(
-                "MHO900: OOS's own start acquires CH4 alone for now, with its scale (1 mV/div to 10 V/div at the input), \
+                "MHO900: OOS's own start acquires CH{} alone for now, with its scale (1 mV/div to 10 V/div at the input), \
                  offset, coupling and 20 MHz limit, the trigger level, the time base and depth (1k to 1M points, up to \
                  500 MSa/s, 20 ms/div at most) and the position (the trigger point on the screen); not applied: {}",
-                back.join(", ")
+                channel + 1, back.join(", ")
             )
         })
     }
@@ -469,7 +473,7 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); a depth of 1k,
 /// 10k, 100k or 1M points, a time base that `first_frame::view` covers at it, the position within its limit
 /// (`first_frame::delay_limit_fs`: the trigger point on the screen; the thread takes it in whole sample periods),
-/// Normal acquisition; an edge trigger on CH4, rising, DC, its level within 4.5 divisions of the screen's centre
+/// Normal acquisition; an edge trigger on CH4, DC, its level within 4.5 divisions of the screen's centre
 /// (`first_frame::level_limits`), noise rejection off, the shortest holdoff; the logic analyser off. Sets every setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; another depth, Auto among
@@ -479,13 +483,18 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// cursors) stay the screen's.
 #[cfg(test)]
 fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str> {
-    own_target_from(m, limits, None)
+    own_target_from(m, limits, None, 3)
 }
 
 /// `own_target` with the step `last` the screen's time base held before (`HELD_TSCALE`): a step not covered moves on
 /// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
 /// the nearest covered one.
-fn own_target_from(m: &mut Model, limits: Option<&OffsetLimits>, last: Option<usize>) -> Vec<&'static str> {
+fn own_target_from(
+    m: &mut Model,
+    limits: Option<&OffsetLimits>,
+    last: Option<usize>,
+    channel: usize,
+) -> Vec<&'static str> {
     use crate::model::{tscales, Slope, TrigCoup, TrigType, VSCALES};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
@@ -495,13 +504,13 @@ fn own_target_from(m: &mut Model, limits: Option<&OffsetLimits>, last: Option<us
         }
         differs
     };
-    for c in 0..3 {
-        if pin(m.ch[c].on, ["CH1", "CH2", "CH3"][c]) {
+    for c in 0..4 {
+        if c != channel && pin(m.ch[c].on, ["CH1", "CH2", "CH3", "CH4"][c]) {
             m.ch[c].on = false;
         }
     }
-    let k = &mut m.ch[3];
-    if pin(!k.on, "CH4 off") {
+    let k = &mut m.ch[channel];
+    if pin(!k.on, ["CH1 off", "CH2 off", "CH3 off", "CH4 off"][channel]) {
         k.on = true;
     }
     let v = VSCALES[k.vscale] as f64 * k.vfine as f64;
@@ -580,11 +589,11 @@ fn own_target_from(m: &mut Model, limits: Option<&OffsetLimits>, last: Option<us
     if pin(m.trig_type != TrigType::Edge, "the trigger type") {
         m.trig_type = TrigType::Edge;
     }
-    if pin(m.trig_src != 3 || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
-        (m.trig_src, m.trig_ref, m.trig_la) = (3, None, None);
-    }
     if pin(m.slope != Slope::Rise, "the slope") {
         m.slope = Slope::Rise;
+    }
+    if pin(m.trig_src != channel || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
+        (m.trig_src, m.trig_ref, m.trig_la) = (channel, None, None);
     }
     let (lo, hi) = ff::level_limits(offset, scale);
     let level = screen_nv(m.trig_level as f64 / probe);
@@ -716,6 +725,7 @@ mod tests {
         ] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
         }
+        assert_eq!(m.slope, Slope::Rise);
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }
@@ -757,7 +767,7 @@ mod tests {
             (20e-3, 50e-3, 10_000, 20e-3),
         ] {
             (m.tscale, m.mdepth) = (step(to), depth(d));
-            assert_eq!(own_target_from(&mut m, None, Some(step(from))).len(), 1);
+            assert_eq!(own_target_from(&mut m, None, Some(step(from)), 3).len(), 1);
             assert_eq!(ts[m.tscale], now, "{} to {} s/div at {}", from, to, d);
         }
         // the position: within 5 divisions less a sample of the centre

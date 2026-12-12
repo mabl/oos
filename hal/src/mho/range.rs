@@ -164,6 +164,7 @@ pub const MHF_LOW_TRIM: u16 = 0x73;
 pub struct Book {
     /// the model's full-bandwidth selector (`calfiles::model_selector`)
     pub model: u32,
+    channel: usize,
     records: [Vec<Rec>; 2],
     lsb: [Option<f64>; 4],
     zero: Vec<u32>,
@@ -191,15 +192,31 @@ pub fn book(
     adc: &[u8],
     model: u32,
 ) -> Result<Book, String> {
+    channel_book(vertical, lsb, zero, bandwidth, adc, model, CHANNEL)
+}
+
+/// The calibration of one physical input (zero-based CH1–CH4), including its single-channel ADC mode fields.
+pub fn channel_book(
+    vertical: &[u8],
+    lsb: &[u8],
+    zero: &[u8],
+    bandwidth: &[u8],
+    adc: &[u8],
+    model: u32,
+    channel: usize,
+) -> Result<Book, String> {
+    if channel >= 4 {
+        return Err("not an analog channel index".into());
+    }
     let bank = |band: Band| -> Result<Vec<Rec>, String> {
         let b = calfiles::bank(band_selector(model, band, SCALE_MIN_NV), false);
         (0..calfiles::SLOTS)
             .map(|slot| {
-                let s = calfiles::Selection { selector: 0, bank: b, channel: CHANNEL, slot, key_nv: 0 };
+                let s = calfiles::Selection { selector: 0, bank: b, channel, slot, key_nv: 0 };
                 calfiles::record(vertical, &s)
             })
             .collect::<Option<Vec<Rec>>>()
-            .ok_or_else(|| "cal_vertical.hex: CH4's records are outside the payload".to_string())
+            .ok_or_else(|| format!("cal_vertical.hex: CH{}'s records are outside the payload", channel + 1))
     };
     let records = [bank(Band::Full)?, bank(Band::Limit20)?];
     let words = |b: &[u8], at: usize, n: usize, file: &str| -> Result<Vec<u32>, String> {
@@ -208,11 +225,11 @@ pub fn book(
             .collect::<Option<Vec<u32>>>()
             .ok_or_else(|| format!("{}: the payload is too short", file))
     };
-    let zero = words(zero, CHANNEL * zero::BLOCK, zero::BLOCK / 4, "cal_afe_zero.hex")?;
-    let bandwidth = words(bandwidth, CHANNEL * BANDWIDTH_BLOCK, BANDWIDTH_BLOCK / 4, "cal_afe_bandwidth.hex")?;
-    let lsb = std::array::from_fn(|k| calfiles::lsb(lsb, false, CHANNEL, k));
-    let mode3 = start::mode_fields(adc, 3)?;
-    Ok(Book { model, records, lsb, zero, bandwidth, mode3 })
+    let zero = words(zero, channel * zero::BLOCK, zero::BLOCK / 4, "cal_afe_zero.hex")?;
+    let bandwidth = words(bandwidth, channel * BANDWIDTH_BLOCK, BANDWIDTH_BLOCK / 4, "cal_afe_bandwidth.hex")?;
+    let lsb = std::array::from_fn(|k| calfiles::lsb(lsb, false, channel, k));
+    let mode3 = start::mode_fields(adc, channel as u8)?;
+    Ok(Book { model, channel, records, lsb, zero, bandwidth, mode3 })
 }
 
 impl Book {
@@ -224,7 +241,7 @@ impl Book {
     /// whose effective gain overflows binary32; an offset-DAC coefficient that is 0 or not finite; offset-DAC inputs
     /// that fail `OffsetDac::check` (its codes at the setting's offset limits outside the DAC's range).
     pub fn cal(&self, v: &Vertical) -> Result<Cal, String> {
-        let at = format!("CH4 at {} mV/div", v.scale_nv as f64 / 1e6);
+        let at = format!("CH{} at {} mV/div", self.channel + 1, v.scale_nv as f64 / 1e6);
         if !on_grid(v.scale_nv) {
             return Err(format!("{}: not a scale of the 1 MOhm grid (1 mV/div to 10 V/div)", at));
         }
@@ -239,7 +256,7 @@ impl Book {
         let selection = calfiles::Selection {
             selector,
             bank: calfiles::bank(selector, false),
-            channel: CHANNEL,
+            channel: self.channel,
             slot,
             key_nv: crate::dho::afe::scale_ladder()[slot],
         };
@@ -327,7 +344,7 @@ fn hiz_mode(low: bool) -> u16 {
 }
 
 /// The start's application (`afe_range` with the filter triplet first).
-pub fn afe_ch4(s: &mut [u16; 0x40], cal: &Cal, dac: u16) -> Result<Vec<AfeOp>, String> {
+pub fn afe_input(s: &mut [u16; 0x40], cal: &Cal, dac: u16) -> Result<Vec<AfeOp>, String> {
     afe_range(s, cal, dac, true)
 }
 
