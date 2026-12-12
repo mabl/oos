@@ -7,8 +7,10 @@ pub mod construction;
 pub mod design;
 mod generated;
 pub mod selection;
+pub mod support;
 
 pub const TAPS: usize = 64;
+const TAP_ORIGIN: usize = TAPS / 2;
 pub const UNITY: i64 = 1 << 22;
 const ACC_LIMIT: i64 = 1 << 38;
 const ROUND_BIAS: i64 = UNITY / 2;

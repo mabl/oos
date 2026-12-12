@@ -1129,8 +1129,14 @@ formula and a test keeps the two equal.
 
 The FIR uses left-justified signed 12-bit input codes and 64 signed 23-bit taps in units of 2^-22.
 Each coefficient word has its bank in bits 31:30 and its index in bits 28:23; bit 29 is clear.
-Tap `j` multiplies the input at `k + 32 - j` for output index `k`. For a retained input slice
-with no external context, model only the interior: 31 prior and 32 later samples are needed.
+Tap `j` multiplies the input at `k + 32 - j` for output index `k`. Model only outputs
+whose nonzero inputs lie in the available slice. With nonzero taps at both ends,
+31 prior and 32 later samples are needed. For first and last nonzero taps
+`a,b`, a page `[s,e)` needs the logical input span `[s+32-b,e+32-a)`.
+The host `Support` check reports which page outputs that span permits using
+the whole record or only the page. It does not choose what to read or pad
+either physical end. Those fetch boundaries and filtered Average's
+32-count behavior are not established on the MHO900 own path.
 This is the read kernel's registration, not a change to the reported trigger or timestamps.
 
 The stopped RAW model takes the signed low 39 bits `z` of the sum and produces the even code
