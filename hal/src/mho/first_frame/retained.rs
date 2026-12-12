@@ -53,6 +53,9 @@ impl Scope {
         if matches!(view.processing, Processing::HighRes(_)) {
             return Err("the HighRes export delay setup is not covered".into());
         }
+        if view.processing.average_count().is_some() {
+            return Err("the Average export window setup is not covered".into());
+        }
         if self.fpga.s4004 & SCU_RUN != 0
             || slot >= view.cap.saturating_mul(2)
             || (self.s1004 & spu::PEAK != 0) != view.peak()

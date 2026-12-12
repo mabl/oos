@@ -881,7 +881,12 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     (g.stop_view, g.replay) = (None, None);
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
-    let fresh = g.pop_current(m.hw_stamp, crate::board::pipe::counters());
+    let fresh = loop {
+        match g.pop_current(m.hw_stamp, crate::board::pipe::counters()) {
+            Some(f) if !current_own_average(m, &f) => left_out(&mut g, &f),
+            f => break f,
+        }
+    };
     let Some(f) = fresh else {
         // a SINGLE scan is complete and SINGLE was pressed again: next sweep
         if g.halted {
@@ -893,6 +898,24 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     *seen = f.seq;
     drop(g);
     Some(hw_record(m, f))
+}
+
+/// A frame of the current stamp that the screen does not take after all, counted as left out under an obsolete view
+/// as `Shared::pop_current` counts the frames of other stamps (a re-read one not at all).
+fn left_out(g: &mut crate::board::Shared, f: &crate::board::Frame) {
+    if f.queue_counts() {
+        g.dropped += 1;
+        crate::board::pipe::counters().exclude(crate::board::pipe::Cause::ObsoleteView, 1);
+    }
+}
+
+pub(crate) fn current_own_average(m: &Model, f: &crate::board::Frame) -> bool {
+    let active = m.acq == AcqMode::Average && f.hw_peak.is_some();
+    if active {
+        f.own_average == Some((m.avg_count, m.hw_avg_clear))
+    } else {
+        f.own_average.is_none()
+    }
 }
 
 /// A demo acquisition at the wall time `t`, triggered in software; None when Normal/Single finds no trigger.
@@ -1100,6 +1123,7 @@ fn acquire_replay(
         fixed_ti: None,
         nominal_ti: None,
         hw_avg: false,
+        own_average: None,
         hw_peak: None,
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });

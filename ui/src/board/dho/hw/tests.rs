@@ -905,6 +905,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         fixed_ti: None,
         nominal_ti: None,
         hw_avg: false,
+        own_average: None,
         hw_peak: None,
         basic: Default::default(),
     };

@@ -157,6 +157,7 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
         captured: None,
         la: None,
         hw_avg: false,
+        own_average: None,
         hw_peak: None,
         fixed_ti: None,
         nominal_ti: None,

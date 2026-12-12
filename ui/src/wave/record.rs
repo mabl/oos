@@ -572,6 +572,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         };
@@ -657,6 +658,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         });
@@ -706,6 +708,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         };
@@ -745,6 +748,7 @@ mod peak_detect {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         });
@@ -955,6 +959,7 @@ mod bench {
                 fixed_ti: None,
                 nominal_ti: None,
                 hw_avg: false,
+                own_average: None,
                 hw_peak: None,
                 basic: Default::default(),
             });

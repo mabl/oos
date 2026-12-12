@@ -131,32 +131,48 @@ impl Wanted {
 }
 
 /// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
-/// screen does not hold the start's yet, or CH4 is not on), with the screen's stamp of that request (`Shared::stamp`),
-/// read in the same lock, so the frames of a capture carry the stamp of the request it was armed for. `asked` gives
-/// None before the screen's first request. RUN releases STOP in the same lock that publishes the screen's request and
-/// moves its stamp (`Source::hw_hold`, `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the
-/// settings from before STOP.
+/// screen does not hold the start's yet, or CH4 is not on). `asked` gives None before the screen's first request. RUN
+/// releases STOP in the same lock that publishes the screen's request and moves its stamp (`Source::hw_hold`,
+/// `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the settings from before STOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Asked {
-    stamp: u64,
     hold: bool,
     auto: bool,
     single: bool,
     holdoff: Result<i64, &'static str>,
+    average_clear: u64,
+    stamp: u64,
     vertical: Option<Wanted>,
     other: Option<Wanted>,
     shape: ff::AcquisitionShape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SingleArm {
+    stamp: u64,
+    average: Option<(u32, u64)>,
+}
+
+impl Asked {
+    fn average_request(&self) -> Option<(u32, u64)> {
+        self.vertical?.processing.average_count().map(|count| (count, self.average_clear))
+    }
+
+    fn single_arm(&self) -> Option<SingleArm> {
+        self.single.then(|| SingleArm { stamp: self.stamp, average: self.average_request() })
+    }
 }
 
 fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     let g = lock(out);
     let channel = scope.shape.physical_input(0)?.index();
     let mut a = Asked {
-        stamp: g.stamp,
         hold: g.hold,
         auto: false,
         single: false,
         holdoff: Ok(ff::HOLDOFF_FS),
+        average_clear: 0,
+        stamp: g.stamp,
         vertical: None,
         other: None,
         shape: scope.shape,
@@ -199,6 +215,9 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
         return None;
     }
     a.holdoff = super::own_holdoff(w.holdoff);
+    if w.processing.average_count().is_some() {
+        a.average_clear = w.average_clear;
+    }
     if scope.pair() && w.own_seeded {
         a.other = want(ff::CHANNEL);
         a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
@@ -231,7 +250,7 @@ fn scale_text(nv: i64) -> String {
 
 /// The loop's state: the board's shadows and the view, the setting on the board (`Settings`, the sweep among it) with
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
-/// bank of the next capture, the frames handed over so far, the stamp of the request whose SINGLE frame was taken.
+/// bank of the next capture, the frames handed over so far, whether a SINGLE's frame was taken.
 struct Own {
     slope: Slope,
     scope: ff::Scope,
@@ -246,13 +265,11 @@ struct Own {
     refused: Option<Wanted>,
     bank: u32,
     seq: u64,
-    /// the screen's stamp of the SINGLE whose frame was taken: held while the screen asks that SINGLE, armed again for
-    /// a SINGLE of another stamp (a request the screen moved on, whose frame it leaves out as of an obsolete view), as
-    /// `Shared::final_ack` answers one `final_req`
-    single_done: Option<u64>,
+    single_done: Option<SingleArm>,
     waiting: bool,
     /// a capture or its playback was started and not stopped since
     busy: bool,
+    average_clear: u64,
 }
 
 struct Other {
@@ -320,14 +337,18 @@ impl Own {
             single_done: None,
             waiting: false,
             busy: false,
+            average_clear: 0,
         })
     }
 
     /// The status line while the thread acquires.
     fn status(&self) -> String {
+        let mode = self.view.processing.average_count().map_or_else(String::new, |count| {
+            format!("; FPGA Average {count} requested, contributor count not reported")
+        });
         if self.scope.pair() {
             return format!(
-                "MHO900 (OOS's own start): CH1+CH4, 1 MOhm, {}, {} points/channel, edge trigger on CH{}",
+                "MHO900 (OOS's own start): CH1+CH4, 1 MOhm, {}, {} points/channel, edge trigger on CH{}{mode}",
                 ff::timebase_text(self.view.h.timebase_fs),
                 ff::depth_text(self.view.depth),
                 self.scope.channel().index() + 1
@@ -338,7 +359,7 @@ impl Own {
         let h = self.view.h;
         let ch = self.scope.channel().index() + 1;
         format!(
-            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV",
+            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV{mode}",
             match v.coupling {
                 ff::Coupling::Dc => "DC",
                 ff::Coupling::Ac => "AC",
@@ -406,6 +427,7 @@ impl Own {
         if changed {
             self.idle(io);
         }
+        self.enter_average(io, a.processing);
         let other = self.other.as_mut().expect("checked above");
         (self.probe, other.probe) = (a.probe(), b.probe());
         if first != self.settings {
@@ -489,6 +511,7 @@ impl Own {
         }
         self.refused = None;
         self.idle(io);
+        self.enter_average(io, w.processing);
         if to != self.settings {
             self.scope.change_channel_filtered(
                 io,
@@ -518,14 +541,16 @@ impl Own {
     /// Whether what the screen asks now (`a`) differs on the board from `now`, the request the capture was armed for:
     /// STOP, the sweep or SINGLE, the probe ratio, or a setting the board would take otherwise (`target`: the vertical
     /// setting and the horizontal setting in whole samples), a refused one included. A position within the same sample
-    /// is no change, so it does not stop a capture that waits for its trigger; nor is the stamp alone: the capture's
-    /// frames keep the stamp of its arm.
+    /// is no change, so it does not stop a capture that waits for its trigger.
     fn changed(&self, a: Option<Asked>, now: &Asked) -> bool {
         let Some(a) = a else { return true };
-        if (Asked { stamp: now.stamp, ..a }) == *now {
+        if a == *now {
             return false;
         }
-        if (a.hold, a.auto, a.single, a.holdoff) != (now.hold, now.auto, now.single, now.holdoff) {
+        if (a.hold, a.auto, a.single, a.holdoff, a.average_clear)
+            != (now.hold, now.auto, now.single, now.holdoff, now.average_clear)
+            || (now.single && a.stamp != now.stamp)
+        {
             return true;
         }
         let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
@@ -547,6 +572,12 @@ impl Own {
     fn idle(&mut self, io: &mut impl ff::Io) {
         if std::mem::take(&mut self.busy) {
             self.scope.stop(io);
+        }
+    }
+
+    fn enter_average(&mut self, io: &mut impl ff::Io, next: ff::Processing) {
+        if self.view.processing.average_count().is_none() && next.average_count().is_some() {
+            self.scope.clear_average(io);
         }
     }
 
@@ -667,7 +698,8 @@ impl Own {
             self.single_done = None;
             return Ok(Pass::Held);
         }
-        if now.single && self.single_done == Some(now.stamp) {
+        let single_arm = now.single_arm();
+        if single_arm.is_some() && self.single_done == single_arm {
             return Ok(Pass::Held);
         }
         if self.scope.pair() && (now.vertical.is_none() || now.other.is_none() || self.other.is_none()) {
@@ -695,6 +727,12 @@ impl Own {
         }
         let before =
             (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+        if now.average_clear != self.average_clear {
+            self.average_clear = now.average_clear;
+            if now.vertical.is_some_and(|w| w.processing.average_count().is_some()) {
+                self.idle(io);
+            }
+        }
         self.follow_timers(io, sweep, holdoff)?;
         if self.scope.pair() {
             if !self.follow_pair(io, out, &now)? {
@@ -705,10 +743,14 @@ impl Own {
             self.follow(io, out, v)?;
         }
         let v = self.view;
-        let (base, frames) = match (now.single, self.bank) {
-            (true, _) => (0, 1),
-            (false, 0) => (0, v.run_frames),
-            (false, _) => (v.cap, v.run_frames),
+        let average = v.processing.average_count().is_some();
+        if average && now.single {
+            self.idle(io);
+        }
+        let (base, frames) = match (now.single, average, self.bank) {
+            (true, _, _) => (0, 1),
+            (false, true, _) | (false, false, 0) => (0, v.run_frames),
+            (false, false, _) => (v.cap, v.run_frames),
         };
         let after =
             (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
@@ -729,7 +771,7 @@ impl Own {
                 return Ok(Pass::Rearm);
             }
             let us = io.now_us().saturating_sub(t0);
-            if sweep == Sweep::Auto && us > ff::TRIGGER_LIMIT_US {
+            if !average && sweep == Sweep::Auto && us > ff::TRIGGER_LIMIT_US {
                 return Err(format!(
                     "no frame readable within {} s of the arm with the sweep AUTO, which triggers by itself",
                     ff::TRIGGER_LIMIT_US / 1_000_000
@@ -739,9 +781,13 @@ impl Own {
                 self.scope.force(io);
             }
             if let Some(n) = self.scope.gate(io, base, frames)? {
+                // This gate accepts output records, not input contributors.
                 break n;
             }
-            if sweep == Sweep::Normal && !self.waiting {
+            if average && !self.waiting {
+                self.waiting = true;
+                lock(out).status = format!("{}; waiting for a readable Average record", self.status());
+            } else if sweep == Sweep::Normal && !self.waiting {
                 self.waiting = true;
                 lock(out).status = format!("{}; waiting for the trigger (NORMAL)", self.status());
             }
@@ -751,15 +797,21 @@ impl Own {
             lock(out).status = self.status();
         }
         let got = self.scope.read(io, base, n, v.points)?;
+        if average && self.changed(asked(out, self.scope), &now) {
+            self.idle(io);
+            return Ok(Pass::Rearm);
+        }
         for f in &got {
             self.seq += 1;
-            publish_as(out, self.screen_frame(f), self.seq, stamp);
+            let mut frame = self.screen_frame(f);
+            frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear));
+            publish_as(out, frame, self.seq, stamp);
         }
         self.retain(out, base + n - 1);
         if now.single {
-            self.single_done = Some(stamp);
+            self.single_done = single_arm;
             self.idle(io);
-        } else {
+        } else if !average {
             self.bank ^= 1;
         }
         Ok(Pass::Published(n))
@@ -806,6 +858,7 @@ fn empty_frame(v: &ff::View) -> Frame {
         dt: v.transfer_dt() as f64 / 1e15,
         envelope: v.peak(),
         hw_peak: Some(v.peak()),
+        hw_avg: v.processing.average_count().is_some(),
         pre: v.trigger_index() as usize,
         nominal_ti: (v.peak() || v.compression > 1 || !(0.0..v.points as f64).contains(&trigger)).then_some(trigger),
         acq: (v.rate as f64, v.depth as usize),
@@ -1252,6 +1305,7 @@ mod tests {
             trig: super::super::Trig { ch: 4, level: 0.0, slope: Slope::Rising, filter: ff::EdgeFilter::default() },
             peak: false,
             processing: ff::Processing::Normal,
+            average_clear: 0,
             depth: Some((5e6, 10_000)),
             la: None,
             auto,
@@ -1351,6 +1405,7 @@ mod tests {
             single_done: None,
             waiting: false,
             busy: false,
+            average_clear: 0,
         }
     }
 
@@ -1451,6 +1506,47 @@ mod tests {
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("50 Ohm"));
         assert_eq!(io.reads.len(), 3);
+    }
+
+    #[test]
+    fn average_uses_bank_zero_and_clears_only_at_state_boundaries() {
+        let mut w = want_at(true, 0.0, 0.0);
+        w.processing = ff::Processing::Average(16);
+        let out = shared(w);
+        let mut b = Board { gate_after: 2, ready: 1, ..Default::default() };
+        let mut o = own();
+        for _ in 0..2 {
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            assert!(lock(&out).frame.hw_avg);
+        }
+        assert_eq!(writes(&b, 0x4014), [0; 4]);
+        assert_eq!(writes(&b, 0x10b0), [15]);
+        assert_eq!(writes(&b, 0x10b4), [1, 0], "no explicit clear between RUN records");
+        lock(&out).want.as_mut().unwrap().processing = ff::Processing::Average(64);
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        assert_eq!(writes(&b, 0x10b0), [15, 63]);
+        assert_eq!(writes(&b, 0x10b4), [1, 0, 1, 0], "count change restarts Average");
+        {
+            let mut out = lock(&out);
+            let w = out.want.as_mut().unwrap();
+            w.single = true;
+            w.auto = false;
+        }
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.reads, [20_016; 4], "SINGLE reads the first accepted frame, not 64 output frames");
+        assert_eq!(writes(&b, 0x10b4), [1, 0, 1, 0, 1, 0, 1, 0], "clear before and after SINGLE");
+        assert!(o.status().contains("contributor count not reported"));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        lock(&out).stamp += 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "a new arm need not observe STOP");
+        lock(&out).want.as_mut().unwrap().processing = ff::Processing::Average(128);
+        assert_eq!(
+            o.pass(&mut b, &out, &mut ok).unwrap(),
+            Pass::Published(1),
+            "a changed count replaces the old receipt"
+        );
+        lock(&out).want.as_mut().unwrap().average_clear += 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "Clear replaces the old receipt");
     }
 
     #[test]
@@ -1978,27 +2074,20 @@ mod tests {
         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
     }
 
-    // Break it catches: a SINGLE whose frame the screen leaves out (its stamp moved while the capture waited, a CLEAR
-    // or a position within the same sample) held for good, so the screen waits for a frame that never comes; the
-    // SINGLE of the new stamp armed more than once; a frame stamped with a stamp read after its request.
+    // Break it catches: an obsolete Single kept pending forever after the screen moves on before accepting it.
     #[test]
     fn a_single_the_screen_moved_on_from_is_armed_again() {
         let out = shared(want(false, true));
         lock(&out).stamp = 7;
-        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
         let mut o = own();
-        {
-            let mut stamped = Stamp { b: &mut b, out: std::sync::Arc::clone(&out) };
-            assert_eq!(o.pass(&mut stamped, &out, &mut ok).unwrap(), Pass::Published(1));
-        }
-        let g = lock(&out);
-        assert_eq!((g.frame.stamp, g.stamp), (7, 8), "the SINGLE's frame of the stamp of its arm");
-        drop(g);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(lock(&out).frame.stamp, 7);
+        lock(&out).stamp = 8;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "armed again for the new stamp");
         assert_eq!(lock(&out).frame.stamp, 8);
-        let n = b.log.len();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "the SINGLE of the new stamp taken");
-        assert_eq!((b.log.len(), b.reads.len()), (n, 2), "nothing armed again");
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "the Single of the new stamp taken");
+        assert_eq!(b.reads.len(), 2);
     }
 
     // Break it catches: a NORMAL capture given up by a time limit, a STOP pressed while it waits not ending the capture

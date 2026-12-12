@@ -263,6 +263,26 @@ pub enum Processing {
     Normal,
     Peak,
     HighRes(HighRes),
+    Average(u32),
+}
+
+impl Processing {
+    pub fn average_count(self) -> Option<u32> {
+        match self {
+            Self::Average(count) => Some(count),
+            _ => None,
+        }
+    }
+}
+
+/// Stock's explicit depth setter has a different limit from mode entry.
+pub fn average_depth_limit(pair: bool, entering: bool) -> u32 {
+    match (pair, entering) {
+        (false, true) => 10_000_000,
+        (true, true) => 1_000_000,
+        (false, false) => 50_000_000,
+        (true, false) => 25_000_000,
+    }
 }
 
 /// The view of a horizontal setting `h`, as the stock preparation computes it: the rate and sample period; the screen
@@ -349,6 +369,14 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
     } else {
         (requested, prepared_rate(requested, s, lane_max))
     };
+    if let Some(count) = processing.average_count() {
+        if !(2..=65_536).contains(&count) || !count.is_power_of_two() {
+            return Err("Average requires a power-of-two count from 2 through 65536".into());
+        }
+        if d > average_depth_limit(pair, false) {
+            return Err("the requested depth exceeds the Average limit for this lane count".into());
+        }
+    }
     let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
     if rate > RATE_MAX {
         return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
@@ -390,7 +418,11 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
     let post = (v + dt - 1) / dt;
     let pre = (d as i64 - post).max(0);
     let memory_start = (d as i64 - memory_length) / 2;
-    let q = allocation(d, lanes);
+    let q = if processing.average_count().is_some() {
+        (((d * lanes + 255) / 1024 + 2) * 64).next_power_of_two()
+    } else {
+        allocation(d, lanes)
+    };
     let cap = frame_cap(q);
     let frames = run_frames(dt, s, d, lanes, cap);
     let compression = compression(pixel / dt);

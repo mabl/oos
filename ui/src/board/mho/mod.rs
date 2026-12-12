@@ -45,6 +45,7 @@ pub struct Want {
     pub trig: Trig,
     pub peak: bool,
     pub processing: oos_hal::mho::first_frame::Processing,
+    pub average_clear: u64,
     pub depth: Option<(f64, u32)>,
     /// the logic analyser on, with its pods' thresholds in V (`hw::read_la`)
     pub la: Option<[f64; 2]>,
@@ -157,6 +158,9 @@ impl Board for Mho {
             },
             peak: m.acq == AcqMode::Peak,
             processing: own_processing(m),
+            // Only Average consumes the reset. In other modes CLEAR already moved the stamp, and a second
+            // change of request would discard the first frame after it.
+            average_clear: if m.acq == AcqMode::Average { m.hw_avg_clear } else { 0 },
             la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
             auto: m.trig_mode == TrigMode::Auto,
             single: m.trig_mode == TrigMode::Single,
@@ -235,7 +239,7 @@ impl Board for Mho {
         #[cfg(not(target_os = "linux"))]
         let pair = false;
         if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed) {
-            own_mode_entry(m);
+            own_mode_entry(m, pair);
         }
         #[cfg(target_os = "linux")]
         let mut back = own_target_from(
@@ -282,8 +286,8 @@ impl Board for Mho {
         None
     }
 
-    fn avg_hw(&self, _: &Model) -> bool {
-        false
+    fn avg_hw(&self, m: &Model) -> bool {
+        own_seeded() && m.acq == AcqMode::Average
     }
 
     /// The MHO900's Auto record is the recorded setting's (`hw::plan_for`), and the own start holds the depth fixed
@@ -451,6 +455,9 @@ pub(crate) fn own_seeded() -> bool {
     false
 }
 
+pub(crate) const OWN_AVERAGES: [u32; 16] =
+    [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+
 /// The screen's volts (binary32 values) in nanovolts, rounded to whole microvolts: below the offset DAC's step and the
 /// trigger comparator's (50 mV/div over 7500 codes), and above binary32's resolution up to a few volts, so that a value
 /// the screen took from nanovolts comes back as it was.
@@ -574,6 +581,12 @@ fn own_target_from(
     }
     let depths = crate::model::mdepths();
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
+    if m.acq == AcqMode::Average {
+        let max = ff::average_depth_limit(pair, false) as u64;
+        if pin(points(m.mdepth) > max, "the Average depth") {
+            m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
+        }
+    }
     if pin(
         m.mdepth != 0 && !ff::supported_depth(points(m.mdepth) as u32, pair),
         "the memory depth for the active channels",
@@ -618,15 +631,32 @@ fn own_target_from(
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
     }
-    if pin(m.segments != 0 && m.acq == AcqMode::HiRes, "segmented acquisition") {
+    if pin(m.segments != 0 && matches!(m.acq, AcqMode::Average | AcqMode::HiRes), "segmented acquisition") {
         m.segments = 0;
+    }
+    if m.acq == AcqMode::Average && pin(!m.avg_hw, "disabling FPGA Average") {
+        m.avg_hw = true;
     }
     back
 }
 
-fn own_mode_entry(m: &mut Model) {
-    if m.acq == AcqMode::HiRes && m.mdepth == 0 {
-        m.mdepth = crate::model::mdepths().iter().position(|d| d.1 == 1000).unwrap_or(0);
+fn own_mode_entry(m: &mut Model, pair: bool) {
+    let depths = crate::model::mdepths();
+    let requested = depths.get(m.mdepth).map_or(0, |d| d.1);
+    let depth = match m.acq {
+        AcqMode::HiRes if requested == 0 => 1000,
+        AcqMode::Average => {
+            m.avg_hw = true;
+            if requested == 0 {
+                10_000
+            } else {
+                requested.min(u64::from(oos_hal::mho::first_frame::average_depth_limit(pair, true)))
+            }
+        }
+        _ => requested,
+    };
+    if depth != requested {
+        m.mdepth = depths.iter().position(|d| d.1 == depth).unwrap_or(m.mdepth);
     }
 }
 
@@ -635,6 +665,7 @@ fn own_processing(m: &Model) -> oos_hal::mho::first_frame::Processing {
     match m.acq {
         AcqMode::Peak => Processing::Peak,
         AcqMode::HiRes => Processing::HighRes(if m.mho_hires_eight { HighRes::Eight } else { HighRes::Six }),
+        AcqMode::Average => Processing::Average(m.avg_count),
         _ => Processing::Normal,
     }
 }
@@ -848,7 +879,7 @@ mod tests {
         own_target(&mut m, None);
         m.mdepth = 0;
         m.acq = AcqMode::HiRes;
-        own_mode_entry(&mut m);
+        own_mode_entry(&mut m, false);
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 1000);
         for (eight, profile) in [(false, HighRes::Six), (true, HighRes::Eight)] {
             m.mho_hires_eight = eight;

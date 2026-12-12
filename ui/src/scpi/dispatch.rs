@@ -960,8 +960,14 @@ impl Scpi {
     ) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
         #[cfg(oos_board = "mho")]
-        if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "HRESolution") && kw(nodes[2], "PROFile") {
-            if !src.is_hw() || !crate::board::mho::own_seeded() || m.acq != crate::model::AcqMode::HiRes {
+        if kw(n0, "ACQuire")
+            && nodes.len() == 3
+            && kw(nodes[1], "HRESolution")
+            && kw(nodes[2], "PROFile")
+            && src.is_hw()
+            && crate::board::mho::own_seeded()
+        {
+            if m.acq != crate::model::AcqMode::HiRes {
                 return self.refused("Select High res on the MHO900 own path first");
             }
             if query {
@@ -973,6 +979,23 @@ impl Scpi {
                 _ => return self.refused(arg),
             }
             return Some(None);
+        }
+        #[cfg(oos_board = "mho")]
+        if kw(n0, "ACQuire") && !query && src.is_hw() && crate::board::mho::own_seeded() {
+            if nodes.len() == 2 && kw(nodes[1], "AVERages") {
+                match arg.trim().parse::<u32>() {
+                    Ok(n) if crate::board::mho::OWN_AVERAGES.contains(&n) => m.avg_count = n,
+                    _ => return self.refused(arg),
+                }
+                return Some(None);
+            }
+            if nodes.len() == 3 && kw(nodes[1], "AVERages") && kw(nodes[2], "HARDware") {
+                if parse_bool(arg) != Some(true) {
+                    return self.refused("FPGA Average cannot be disabled on the MHO900 own path");
+                }
+                m.avg_hw = true;
+                return Some(None);
+            }
         }
         if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "ULTRa") && kw(nodes[2], "MAXFrame") {
             if query {
