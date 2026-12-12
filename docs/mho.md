@@ -87,9 +87,10 @@ From the probe (reported by one unit, not checked on hardware by us):
   restart. `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
   hardware command but the two run by hand (`bringup`, `mho-start`) and oos-ui drops `--hw`, whatever the vendor
   file says; it keeps `--fpga-live` only for the first acquisition (`oos-mho-live`).
-- **Updates**: packages of this build are for `mho900-recovery`; a DHO package is refused on an MHO and the other way
-  round. The first install takes no MHO900 model by itself (no variant has run OOS): it needs `--any-model`
-  (`oos-any-model.txt` on the stick).
+- **Updates**: packages of this build are for `mho900-recovery` (the stock card's `recovery`) or, for a card of our
+  own with U-Boot, `mho900-uboot`; a DHO package is refused on an MHO and the other way round, and a package for one
+  way of starting on the other (docs/update.md). The first install takes no MHO900 model by itself (no variant has
+  run OOS): it needs `--any-model` (`oos-any-model.txt` on the stick).
 
 - **WLAN**: the RTL8821CU stick of the MHO900 gets `rtw88` (`rtw88_8821cu` of Linux 6.12, firmware `rtw8821c_fw.bin`
   and its Bluetooth firmware from linux-firmware); `oos-wlan` picks it by the stick's USB id (docs/wlan.md). Not yet

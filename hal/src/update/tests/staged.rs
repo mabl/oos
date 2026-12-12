@@ -144,7 +144,8 @@ fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
     assert!(run(&bad, KX_BUILD, &[pk()]).contains("not an OOS"));
     // Valid signatures cannot authorize a foreign target or an oversized region.
     let h = pkg::verify_header(&package, &[pk()]).unwrap();
-    for (target, size) in [("foreign", h.manifest.size), (pkg::TARGET, IMAGE_MAX as u64 + 1)] {
+    let stock = pkg::target(Backend::StockRecovery);
+    for (target, size) in [("foreign", h.manifest.size), (stock.as_str(), IMAGE_MAX as u64 + 1)] {
         let mut m = h.manifest.clone();
         m.target = target.into();
         m.size = size;
@@ -500,4 +501,23 @@ fn a_pending_install_with_the_previous_image_in_recovery_writes_nothing() {
     assert!(!r.written, "{:?}", r.lines);
     assert!(r.lines.iter().any(|l| l.contains("already holds")), "{:?}", r.lines);
     assert!(f.st().kexec.is_none() && f.st().trial.is_none());
+}
+
+/// On a card of our own the candidate is staged in `oos-rollback` and installed from there as on the stock card; the
+/// receiver takes only a header that names the card's own way of starting.
+#[test]
+fn a_card_of_our_own_stages_and_receives_a_uboot_candidate() {
+    let f = uboot_card("slot-uboot");
+    let img = uboot_img(2);
+    let extra = [kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))];
+    let package = pkg::build_for(&SEED, Backend::Uboot, KX_BUILD, "k", &img, &extra).unwrap();
+    let booted = kexec::parts(&uboot_img(1)).unwrap().2.to_vec();
+    let (_, start) =
+        kexec_stage(&mut uboot(&f), &f.state(), &package, &[pk()], &RUN, Some(&booted), None, None).unwrap();
+    assert!(start.expect("a kexec start").from_slot);
+    assert_eq!(f.region(Region::Slot), img);
+    assert!(receive(&f, &package).unwrap_err().contains("target"), "a stock receiver refuses it");
+    assert!(slot::install(&mut uboot(&f), &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap().written);
+    assert_eq!(f.region(Region::Recovery), img);
+    assert_eq!(f.region(Region::Slot), uboot_img(1));
 }

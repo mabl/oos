@@ -151,6 +151,7 @@ pub fn admit(m: &Manifest, keys: &[[u8; 32]], releases_only: bool) -> Result<Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::card::Backend;
     use crate::update::pkg::{build_release, build_with, verify, Release};
 
     const SEED: [u8; 32] = [42; 32];
@@ -163,7 +164,7 @@ mod tests {
     }
 
     fn manifest(p: &[u8]) -> Manifest {
-        verify(p, &[ed25519::public_key(&SEED)]).unwrap().0.manifest
+        verify(p, &[ed25519::public_key(&SEED)], Backend::StockRecovery).unwrap().0.manifest
     }
 
     /// The package's own signature again (the community key is public: anyone can do this after a change).
@@ -178,15 +179,33 @@ mod tests {
         let key = key_id(&rk[0]);
         assert_eq!(provenance(&m, &rk), Ok(Provenance::Release { tag: "v0.3.0".into(), attestation: ATT, key }));
         assert!(provenance(&m, &rk).unwrap().line().contains("release v0.3.0 of dekajoule/oos"));
-        assert!(text(&m).starts_with(&format!("OOS-RELEASE 1\ntarget {}\n", crate::update::pkg::TARGET)));
+        let target = crate::update::pkg::target(Backend::StockRecovery);
+        assert!(text(&m).starts_with(&format!("OOS-RELEASE 1\ntarget {target}\n")));
         #[cfg(oos_board = "dho")]
-        assert_eq!(crate::update::pkg::TARGET, "dho900-recovery");
+        assert_eq!(target, "dho900-recovery");
+        #[cfg(oos_board = "mho")]
+        assert_eq!(target, "mho900-recovery");
         assert!(text(&m).ends_with(&format!("trial kexec\nrelease v0.3.0\nattestation {}\n", hex(&ATT))));
         let plain = manifest(&build_with(&SEED, "20261207-120000", "6.12.115+", b"image", &[]).unwrap());
         assert_eq!(provenance(&plain, &rk), Ok(Provenance::None));
         assert_eq!(admit(&plain, &rk, false), Ok(Provenance::None));
         assert!(admit(&plain, &rk, true).unwrap_err().contains("installs only releases"));
         assert!(admit(&m, &rk, true).is_ok());
+    }
+
+    /// A release for a card of our own: its statement signs its own target, and the stock loader's image refuses it.
+    #[test]
+    fn a_release_for_uboot_states_its_target() {
+        let rk = [ed25519::public_key(&REL)];
+        let r = Release { seed: REL, tag: "v0.3.0", attestation: ATT };
+        let p = crate::update::pkg::build_release_for(&SEED, Backend::Uboot, &r, "20261207-120000", "k", b"image", &[])
+            .unwrap();
+        let m = verify(&p, &[ed25519::public_key(&SEED)], Backend::Uboot).unwrap().0.manifest;
+        assert!(
+            text(&m).starts_with(&format!("OOS-RELEASE 1\ntarget {}\n", crate::update::pkg::target(Backend::Uboot)))
+        );
+        assert!(matches!(provenance(&m, &rk), Ok(Provenance::Release { .. })));
+        assert!(verify(&p, &[ed25519::public_key(&SEED)], Backend::StockRecovery).is_err());
     }
 
     #[test]
@@ -276,7 +295,7 @@ mod tests {
     fn a_build_without_this_check_still_takes_a_release() {
         // the statement is three further lines: the package signature, the image check and the line order hold
         let p = release_pkg("v0.3.0");
-        let (h, img) = verify(&p, &[ed25519::public_key(&SEED)]).unwrap();
+        let (h, img) = verify(&p, &[ed25519::public_key(&SEED)], Backend::StockRecovery).unwrap();
         assert_eq!(img, b"image");
         let keys: Vec<&str> = h.manifest.extra.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["trial", "release", "attestation", "rsig"]);

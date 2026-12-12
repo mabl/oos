@@ -3,7 +3,8 @@
 
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
-use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked};
+use crate::update::card::{check_image_for, Region};
+use crate::update::{check_image, hash, install_locked, io, lock, pkg, rollback_locked};
 use crate::update::{Card, Entry, InstallOpt, Report, State};
 use std::path::Path;
 
@@ -56,7 +57,7 @@ pub(in crate::update) fn check_recovery(card: &mut Card, st: &State, candidate: 
         .map_err(io("reading recovery"))?
         .ok_or("staging needs a valid image in recovery to keep for rollback")?;
     let (image, sha) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
-    check_image(&image)?;
+    check_image_for(&image, card.backend)?;
     if sha == *candidate {
         return Err("staging needs a different image in recovery to keep for rollback".into());
     }
@@ -95,7 +96,7 @@ fn package(card: &mut Card, header: &[u8], running: &str, keys: &[[u8; 32]]) -> 
     let h = pkg::verify_header(header, keys)?;
     let m = &h.manifest;
     if h.data_offset != header.len()
-        || m.target != pkg::TARGET
+        || m.target != pkg::target(card.backend)
         || m.build != running.trim()
         || running.trim().is_empty()
     {
@@ -132,7 +133,7 @@ pub fn install(
 ) -> Result<Report, String> {
     let _lock = if opt.execute { Some(lock(path)?) } else { None };
     let package = package(card, header, running, keys)?;
-    let (h, _) = pkg::verify(&package, keys)?;
+    let (h, _) = pkg::verify(&package, keys, card.backend)?;
     let st = State::load(path).map_err(io("reading the update state"))?;
     check_recovery(card, &st, &h.manifest.sha256)?;
     install_locked(card, path, &package, keys, opt)

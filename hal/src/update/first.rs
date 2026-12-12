@@ -18,9 +18,11 @@
 //! `recovery` holds when that is an image the loader takes and not older than the stick's build (the builds are read
 //! from the images' initramfs, `inflate::image_build`): a newer build installed over the network since stays, an older
 //! one is updated. `reinstall` (`oos-reinstall.txt` on the stick) writes the stick's build in any case. A damaged OOS image in `recovery` (an update
-//! cut by a power loss) is replaced by the rollback image when that one is whole, else by the stick's build.
+//! cut by a power loss) is replaced by the rollback image when that one is whole, else by the stick's build. An image
+//! the stock loader does not start (one for a card of our own, `card::Backend::check_startable`) counts as damaged, in
+//! `recovery` and in the slot alike.
 
-use super::card::{check_image, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
+use super::card::{check_image, check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
 use super::hash::{hex, Sha256};
 use super::pkg;
 use std::borrow::Cow;
@@ -198,6 +200,36 @@ fn save_set(card: &mut Card, dir: &Path, serial: Option<&str>, log: &mut dyn FnM
     Ok(())
 }
 
+const BAD_RECOVERY_SLOT: &str =
+    "recovery holds a damaged OOS image or one the stock loader does not start: the rollback image goes back there";
+const BAD_RECOVERY_STICK: &str =
+    "recovery holds a damaged OOS image or one the stock loader does not start: the stick's build goes here";
+
+/// The package and its image for the stock card, before anything is written: the stock system starts from the stock
+/// card, so a card opened for U-Boot and a package for a card of our own are refused, and the image must be one the
+/// stock loader starts.
+fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Result<(pkg::Header, &'a [u8]), String> {
+    if card.backend != Backend::StockRecovery {
+        return Err(format!(
+            "the first install is for the stock card, started by {}: nothing written",
+            Backend::StockRecovery.describe()
+        ));
+    }
+    let (h, img) = pkg::verify(package, keys, Backend::StockRecovery).map_err(|e| {
+        let target = pkg::verify_header(package, keys).map(|h| h.manifest.target).unwrap_or_default();
+        match pkg::backend_of(&target) {
+            Some(Backend::Uboot) => format!(
+                "{}. A card of our own is written whole from a computer, not from the stock system: nothing written",
+                e
+            ),
+            _ => e,
+        }
+    })?;
+    check_image(img)?;
+    Backend::StockRecovery.check_startable(img)?;
+    Ok((h, img))
+}
+
 /// See the module text. `save` is the rescue directory on the stick; `opt.execute` false stops before the card is written.
 pub fn first_install(
     card: &mut Card,
@@ -209,8 +241,7 @@ pub fn first_install(
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     log(&format!("model {}", check_model(vendor, opt.any_model)?));
-    let (h, img) = pkg::verify(package, keys)?;
-    check_image(img)?;
+    let (h, img) = verify_for_stock(card, package, keys)?;
     log(&format!("package ok: build {}", h.manifest.build));
     // a false release statement is refused here too (ADR 0106); the stock system has no switch for releases only
     log(&super::release::provenance(&h.manifest, &super::release_keys())?.line());
@@ -267,7 +298,10 @@ pub fn first_install(
         if let (Some(c), false) = (&older, opt.reinstall) {
             log(&format!("recovery holds build {}, the stick has the newer {}", c, stamp(&stick_build)));
         }
-        match valid.as_ref().map(|(b, _)| check_image(b)) {
+        // an image is kept or written back only when the stock loader starts it: one for a card of our own (a raw
+        // device tree, written there by an install before packages named their way of starting) counts as damaged
+        let stock = Backend::StockRecovery;
+        match valid.as_ref().map(|(b, _)| check_image_for(b, stock)) {
             Some(Ok(_)) if older.is_some() && !opt.reinstall => {
                 Some((Cow::Borrowed(img), "recovery: the stick's newer build goes here"))
             }
@@ -281,22 +315,26 @@ pub fn first_install(
                 None
             }
             Some(Ok(_)) => Some((Cow::Borrowed(img), "recovery: the stick's build goes here (oos-reinstall.txt)")),
-            _ => match card.header(Region::Slot).map_err(io)? {
-                Some(h) => {
-                    let (b, _) = card.read_image(Region::Slot, h.len).map_err(io)?;
-                    match check_image(&b) {
-                        Ok(_) if !opt.reinstall => Some((
-                            Cow::Owned(b),
-                            "recovery holds a damaged OOS image: the rollback image goes back there",
-                        )),
-                        _ => Some((
-                            Cow::Borrowed(img),
-                            "recovery holds a damaged OOS image: the stick's build goes here",
-                        )),
-                    }
+            bad => {
+                if let Some(Err(e)) = &bad {
+                    log(&format!("recovery: {}", e));
                 }
-                None => Some((Cow::Borrowed(img), "recovery holds a damaged OOS image: the stick's build goes here")),
-            },
+                match card.header(Region::Slot).map_err(io)? {
+                    Some(h) => {
+                        let (b, _) = card.read_image(Region::Slot, h.len).map_err(io)?;
+                        match check_image_for(&b, stock) {
+                            Ok(_) if !opt.reinstall => Some((Cow::Owned(b), BAD_RECOVERY_SLOT)),
+                            checked => {
+                                if let Err(e) = checked {
+                                    log(&format!("rollback slot: {}: not written back", e));
+                                }
+                                Some((Cow::Borrowed(img), BAD_RECOVERY_STICK))
+                            }
+                        }
+                    }
+                    None => Some((Cow::Borrowed(img), BAD_RECOVERY_STICK)),
+                }
+            }
         }
     } else {
         Some((Cow::Borrowed(img), "recovery: the image goes here"))

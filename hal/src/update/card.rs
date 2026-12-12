@@ -118,6 +118,55 @@ impl Backend {
     pub fn has_stock(self) -> bool {
         self == Backend::StockRecovery
     }
+
+    pub const ALL: [Backend; 2] = [Backend::StockRecovery, Backend::Uboot];
+
+    /// As the board file names it (`OOS_BOOT_BACKEND`), also `oos-update pack --backend`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::StockRecovery => "stock-recovery",
+            Backend::Uboot => "uboot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Backend> {
+        Backend::ALL.into_iter().find(|b| b.name() == name)
+    }
+
+    /// For messages.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Backend::StockRecovery => "the stock loader (recovery of the stock card)",
+            Backend::Uboot => "U-Boot (a card of our own)",
+        }
+    }
+
+    /// What an update package for an image of the family `t` started this way names as its target. The stock loader
+    /// keeps the family's target (`Target::update_target`, `<family>-recovery`), the one every package had before;
+    /// U-Boot has `<family>-uboot`. An image of one does not start from the other (`check_startable`), so a package
+    /// for one is refused on the other before anything is written.
+    pub fn update_target(self, t: &crate::target::Target) -> String {
+        match self {
+            Backend::StockRecovery => t.update_target.to_string(),
+            Backend::Uboot => {
+                format!("{}-uboot", t.update_target.strip_suffix("-recovery").unwrap_or(t.update_target))
+            }
+        }
+    }
+
+    /// The image is one this way of starting takes, by its device tree section (`second`, `fdt::tree_of`): U-Boot takes
+    /// a raw device tree only, the stock loader reads an RSCE container and would not find a raw tree. A check of the
+    /// image beside the package's target, which says the same: a package that names the wrong target is refused too.
+    /// A `second` that is neither is left to the stock loader, as before.
+    pub fn check_startable(self, img: &[u8]) -> Result<(), String> {
+        let (_, _, second) = super::kexec::parts(img)?;
+        let raw = second.get(..4) == Some(&[0xd0, 0x0d, 0xfe, 0xed]);
+        match self {
+            Backend::StockRecovery if raw => Err("the image carries its device tree raw, as an image for U-Boot (a card of our own) does: the stock loader would not start it".into()),
+            Backend::Uboot if !raw => Err("the image's device tree is not raw in its `second` section (an image for the stock loader?): U-Boot would not start it".into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The GPT partitions of a card of our own, and the regions they must cover.
@@ -245,6 +294,14 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
     if rs + ss >= 0x0300_0000 {
         return Err(format!("ramdisk and second of {} bytes reach past 0x3000000", rs + ss));
     }
+    Ok(info)
+}
+
+/// `check_image`, and the image is one `backend` starts (`Backend::check_startable`): what an image on the card must
+/// pass before it is kept as the rollback image, written back or selected.
+pub fn check_image_for(b: &[u8], backend: Backend) -> Result<ImageInfo, String> {
+    let info = check_image(b)?;
+    backend.check_startable(b)?;
     Ok(info)
 }
 

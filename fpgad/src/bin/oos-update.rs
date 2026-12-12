@@ -49,11 +49,15 @@
 //!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice;
 //!                                          a card trial start also by its card timing (SDR104 = good)
 //! Anywhere:
-//!   oos-update verify FILE.oosupd [--keys FILE]   signature, release statement and image check, no card access
+//!   oos-update verify FILE.oosupd [--keys FILE] [--backend stock-recovery|uboot]
+//!                                          signature, release statement and image check, no card access; says how
+//!                                          the image is started (--backend: refuses a package for the other way)
 //!   oos-update keygen [--out FILE]         new signing key (default ~/.config/oos/update-signing.key, mode 0600),
 //!                                          prints the public key line for oos/keys/update.pub
-//!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] --out FILE.oosupd
+//!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] [--backend stock-recovery|uboot] --out FILE
 //!                   [--release vX.Y.Z --attestation SHA256 --release-key FILE]   the release statement (ADR 0106)
+//!                                          --backend: how the image is started, which its target names (default
+//!                                          stock-recovery); a card of our own with U-Boot takes only uboot packages
 //!
 //! Common options: --card /dev/mmcblk0, --state /oos/update/state, --keys FILE (extra trusted keys: verify, and
 //! install on a card file for tests; refused for the unit's card).
@@ -217,6 +221,16 @@ fn provenance(p: &[u8], m: &pkg::Manifest, only: bool) {
     out!("package sha256 {}", hex(&update::hash::sha256(p)));
 }
 
+/// `--backend stock-recovery|uboot`, the stock loader without it.
+fn backend_arg(a: &Args) -> card::Backend {
+    match a.val("--backend") {
+        None => card::Backend::StockRecovery,
+        Some(n) => {
+            card::Backend::from_name(n).unwrap_or_else(|| die(&format!("--backend {}: stock-recovery or uboot", n)))
+        }
+    }
+}
+
 /// What a card of our own does instead of a boot selection.
 const NO_STOCK: &str = "a card of our own holds no stock system: U-Boot starts OOS at every power-on";
 
@@ -232,16 +246,26 @@ fn main() {
         "verify" => {
             let f = a.rest.get(1).unwrap_or_else(|| die("verify FILE"));
             let p = read_file(f);
-            match pkg::verify(&p, &keys(&a, true)) {
+            let keys = keys(&a, true);
+            // without --backend: the way of starting the package names, of this family
+            let backend = match a.val("--backend") {
+                Some(_) => backend_arg(&a),
+                None => pkg::verify_header(&p, &keys)
+                    .ok()
+                    .and_then(|h| pkg::backend_of(&h.manifest.target))
+                    .unwrap_or(card::Backend::StockRecovery),
+            };
+            match pkg::verify(&p, &keys, backend) {
                 Ok((h, img)) => {
                     let m = &h.manifest;
                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
                     // what the package is, not whether this scope would install it (`install` says that)
                     provenance(&p, m, false);
-                    match card::check_image(img) {
+                    match card::check_image_for(img, backend) {
                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
                     }
+                    out!("target {}: for an image started by {}", m.target, backend.describe());
                 }
                 Err(e) => die(&e),
             }
@@ -836,7 +860,9 @@ fn kexec_check(a: &Args) {
     let f = a.rest.get(1).unwrap_or_else(|| die("kexec-check FILE.oosupd"));
     let p = read_file(f);
     let keys = update::trusted_keys();
-    let (h, img) = pkg::verify(&p, &keys).unwrap_or_else(|e| die(&e));
+    // the image kind too, before anything is loaded: a package from before packages named their way of starting can
+    // carry the stock target with an image for U-Boot
+    let (h, img) = update::check_package(&p, &keys, card::Backend::of_board_file()).unwrap_or_else(|e| die(&e));
     let (k, rd, dt) = kexec::parts(img).unwrap_or_else(|e| die(&e));
     let key = keys.iter().find(|k| pkg::key_id(k) == h.manifest.key).unwrap_or_else(|| die("no key"));
     let _lock = update::lock(&state_path(a)).unwrap_or_else(|e| die(&e));
@@ -1200,6 +1226,8 @@ fn status(a: &Args) {
     if let Ok(b) = std::fs::read_to_string("/etc/oos-build") {
         out!("running      {}", b.trim());
     }
+    let b = card::Backend::of_board_file();
+    out!("takes        packages for '{}' (started by {})", pkg::target(b), b.describe());
     out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
     out!("release keys {}", update::release_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
 }
@@ -1619,6 +1647,8 @@ fn pack(a: &Args) {
     if info.len != img.len() {
         die(&format!("image is {} bytes, its sections end at {}", img.len(), info.len));
     }
+    let backend = backend_arg(a);
+    backend.check_startable(&img).unwrap_or_else(|e| die(&format!("image: {} (--backend {})", e, backend.name())));
     let seed = load_seed(&a.val("--key").map(PathBuf::from).unwrap_or_else(default_key));
     let pk = oos_hal::update::ed25519::public_key(&seed);
     if !update::trusted_keys().contains(&pk) {
@@ -1634,7 +1664,7 @@ fn pack(a: &Args) {
         extra.extend([kexec::staged::LINE, (kexec::staged::KEY, key_text.as_str())]);
     }
     let p = match (a.val("--release"), a.val("--attestation"), a.val("--release-key")) {
-        (None, None, None) => pkg::build_with(&seed, build, &kernel, &img, &extra),
+        (None, None, None) => pkg::build_for(&seed, backend, build, &kernel, &img, &extra),
         (Some(tag), Some(att), Some(key)) => {
             let attestation = update::hash::unhex(att)
                 .and_then(|b| b.try_into().ok())
@@ -1644,14 +1674,21 @@ fn pack(a: &Args) {
             if !update::release_keys().contains(&rk) {
                 err!("oos-update: WARNING: release key {} is not in oos/keys/release.pub", hex(&pkg::key_id(&rk)));
             }
-            pkg::build_release(&seed, &rel, build, &kernel, &img, &extra)
+            pkg::build_release_for(&seed, backend, &rel, build, &kernel, &img, &extra)
         }
         _ => die("pack: --release, --attestation and --release-key go together"),
     }
     .unwrap_or_else(|e| die(&e));
-    pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
+    pkg::verify(&p, &[pk], backend).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
-    out!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
+    out!(
+        "{}: build {}, {} bytes, key {}, target {}",
+        out,
+        build,
+        p.len(),
+        hex(&pkg::key_id(&pk)),
+        pkg::target(backend)
+    );
 }
 
 #[cfg(test)]

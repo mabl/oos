@@ -20,8 +20,12 @@ fn hostile_update_packages() {
     let with_line =
         pkg::build_with(&SEED, "20261105-170000 two", "6.12.115+", &bootimg(2), &[("trial", "kexec")]).unwrap();
     let files = [package(1, "20261105-165012"), with_line];
-    let signed: Vec<(pkg::Manifest, Vec<u8>)> =
-        files.iter().map(|f| pkg::verify(f, &[pk()]).map(|(h, img)| (h.manifest, img.to_vec())).unwrap()).collect();
+    let signed: Vec<(pkg::Manifest, Vec<u8>)> = files
+        .iter()
+        .map(|f| {
+            pkg::verify(f, &[pk()], card::Backend::StockRecovery).map(|(h, img)| (h.manifest, img.to_vec())).unwrap()
+        })
+        .collect();
     let seeds: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
     run("update::pkg::verify", &seeds, 8, |b| {
         if let Ok(h) = pkg::verify_header(b, &[pk()]) {
@@ -29,7 +33,7 @@ fn hostile_update_packages() {
                 return Err(format!("took a header that was never signed: {:?}", h.manifest));
             }
         }
-        match pkg::verify(b, &[pk()]) {
+        match pkg::verify(b, &[pk()], card::Backend::StockRecovery) {
             Ok((h, img)) if !signed.iter().any(|s| s.0 == h.manifest && s.1 == img) => {
                 Err(format!("took a package of build {:?} that was never signed", h.manifest.build))
             }
@@ -291,7 +295,7 @@ fn hostile_release_statements() {
     let rel = pkg::Release { seed: [7; 32], tag: "v0.3.0", attestation: [0xab; 32] };
     let good =
         pkg::build_release(&SEED, &rel, "20261207-120000", "6.12.115+", b"image", &[("trial", "kexec")]).unwrap();
-    let base = pkg::verify(&good, &[pk()]).unwrap().0.manifest;
+    let base = pkg::verify(&good, &[pk()], card::Backend::StockRecovery).unwrap().0.manifest;
     let lines = |m: &pkg::Manifest| m.extra.iter().map(|(k, v)| format!("{} {}\n", k, v)).collect::<String>();
     let statement = lines(&base);
     let (head, rsig) = statement.split_at(statement.find("rsig ").unwrap());

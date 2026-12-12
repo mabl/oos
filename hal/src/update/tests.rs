@@ -712,6 +712,42 @@ fn the_stick_again_repairs_a_damaged_recovery_from_the_slot() {
     fk.card().disarm_oos().unwrap();
     run(&fk, &package(2, "20260102-000000 kernel x"), &opt(true)).unwrap();
     assert_eq!(fk.card().read(RECOVERY_LBA, bootimg(2).len()).unwrap(), bootimg(2));
+    // a whole image in the slot that the stock loader does not start (a raw device tree, for a card of our own) is not
+    // written back: the stick's build goes there
+    let fk = stock_card("first-repair-raw-slot");
+    run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
+    fk.poke(SLOT_LBA, &uboot_img(3));
+    fk.poke(RECOVERY_LBA, &half);
+    fk.card().disarm_oos().unwrap();
+    let l = run(&fk, &package(2, "20260102-000000 kernel x"), &opt(true)).unwrap();
+    assert!(l.iter().any(|x| x.contains("rollback slot") && x.contains("stock loader would not start it")), "{:?}", l);
+    assert!(l.iter().any(|x| x.contains("the stick's build goes here")), "{:?}", l);
+    assert_eq!(fk.card().read(RECOVERY_LBA, bootimg(2).len()).unwrap(), bootimg(2));
+    assert_eq!(fk.card().read(SLOT_LBA, uboot_img(3).len()).unwrap(), uboot_img(3), "the slot is left alone");
+    assert_eq!(&fk.card().boot_magic().unwrap(), b"OOSK");
+}
+
+/// An image in `recovery` the stock loader does not start (a raw device tree: a full-card image an install put there
+/// before packages named their way of starting) is neither kept nor selected by the stick: the rollback image goes back
+/// when the stock loader starts it, else the stick's build.
+#[test]
+fn the_stick_does_not_keep_an_image_the_stock_loader_does_not_start() {
+    for (name, slot) in [("first-raw-primary", None), ("first-raw-primary-slot", Some(bootimg(3)))] {
+        let fk = stock_card(name);
+        run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
+        // whole and with the loader's id, with no build to compare: before, it was kept and selected
+        fk.poke(RECOVERY_LBA, &uboot_img(4));
+        if let Some(s) = &slot {
+            fk.poke(SLOT_LBA, s);
+        }
+        fk.card().disarm_oos().unwrap();
+        let l = run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
+        assert!(!l.iter().any(|x| x.contains("kept, only selected")), "{:?}", l);
+        assert!(l.iter().any(|x| x.contains("recovery: ") && x.contains("stock loader would not start it")), "{:?}", l);
+        let want = slot.unwrap_or_else(|| bootimg(1));
+        assert_eq!(fk.card().read(RECOVERY_LBA, want.len()).unwrap(), want, "{}", name);
+        assert_eq!(&fk.card().boot_magic().unwrap(), b"OOSK");
+    }
 }
 
 #[test]
@@ -1486,6 +1522,224 @@ fn the_stock_card_is_not_a_card_of_our_own() {
     let fk = gpt_card("gpt-only", &[(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)]);
     fk.poke(PARM_LBA, &[0u8; 1024]);
     assert!(fk.card().check_layout().is_err());
+}
+
+// ---- the way of starting a package is for (`Backend`, `pkg::target`)
+
+/// An image for U-Boot: its device tree raw in `second`.
+fn uboot_img(tag: u8) -> Vec<u8> {
+    let mut t = dtb(&[("model", b"oos\0")], vec![]);
+    t.resize(t.len().div_ceil(4) * 4, 0);
+    bootimg_second(tag, t)
+}
+
+fn uboot_package(build: &str, img: &[u8]) -> Vec<u8> {
+    pkg::build_for(&SEED, Backend::Uboot, build, "6.12.115+", img, &[kexec::LINE]).unwrap()
+}
+
+/// A card of our own holding image `tag` in `oos-image`.
+fn uboot_card(name: &str) -> Fake {
+    let fk = gpt_card(name, &[(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)]);
+    fk.poke(RECOVERY_LBA, &uboot_img(1));
+    fk
+}
+
+fn uboot(fk: &Fake) -> Card {
+    let mut c = fk.card();
+    c.backend = Backend::Uboot;
+    c
+}
+
+/// A stock package keeps the family's target, as every package before it: old packages still install on the stock card.
+#[test]
+fn a_stock_package_keeps_the_target_of_old_packages() {
+    let p = package(2, "20261105-170000");
+    let line = format!("OOS-UPDATE 1\ntarget {}\n", crate::target::ACTIVE.update_target);
+    assert!(p.starts_with(line.as_bytes()));
+    let f = Fake::new("backend-old", Some(1));
+    assert!(install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap().written);
+    assert_eq!(f.region(Region::Recovery), bootimg(2));
+}
+
+/// A package for U-Boot on the stock card is refused before anything is written: by install, by the kexec start
+/// and by the first install from the stock system.
+#[test]
+fn a_uboot_package_is_refused_on_the_stock_card() {
+    let f = Fake::new("backend-stock", None);
+    f.poke(RECOVERY_LBA, &bootimg_dt(1, 7));
+    let before = card_bytes(&f);
+    let p = uboot_package(KX_BUILD, &uboot_img(2));
+    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains(&pkg::target(Backend::Uboot)) && e.contains("U-Boot"), "{}", e);
+    let e = stage(&f, &p, Some(&tree(7)), None).unwrap_err();
+    assert!(e.contains("U-Boot"), "{}", e);
+    assert!(card_bytes(&f) == before, "nothing written");
+    assert_eq!(f.st(), State::default(), "no state either");
+
+    let fk = stock_card("backend-gel");
+    let before = card_bytes(&fk);
+    let e = run(&fk, &p, &opt(true)).unwrap_err();
+    assert!(e.contains("U-Boot") && e.contains("not from the stock system"), "{}", e);
+    assert!(card_bytes(&fk) == before, "nothing written");
+    assert!(!fk.dir.join("save").exists(), "not even the rescue set");
+    // nor from a stock system whose card claims U-Boot, with a stock package
+    let mut c = Card::open(&fk.dir.join("card"), true).unwrap();
+    c.backend = Backend::Uboot;
+    let e = first::first_install(
+        &mut c,
+        &package(2, KX_BUILD),
+        &[pk()],
+        &fk.dir.join("save"),
+        None,
+        &opt(true),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.contains("stock card"), "{}", e);
+    assert!(card_bytes(&fk) == before);
+}
+
+/// A stock package on a card of our own is refused before anything is written, also one of an older build that had
+/// only the stock target.
+#[test]
+fn a_stock_package_is_refused_on_a_card_of_our_own() {
+    let f = uboot_card("backend-uboot");
+    let before = card_bytes(&f);
+    for p in [package(2, "20261105-170000"), kexec_package(2, 7)] {
+        let e = install(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN).unwrap_err();
+        assert!(e.contains(&pkg::target(Backend::StockRecovery)) && e.contains("stock loader"), "{}", e);
+        let e = kexec_stage(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN, Some(&tree(7)), None, None).unwrap_err();
+        assert!(e.contains("stock loader"), "{}", e);
+    }
+    assert!(card_bytes(&f) == before, "oos-image and oos-rollback as they were");
+    assert_eq!(f.st(), State::default());
+}
+
+/// The image is checked beside the target: a package that names the right target but carries an image of the other
+/// kind is refused too.
+#[test]
+fn the_image_must_suit_the_backend_its_target_names() {
+    let f = uboot_card("backend-img-uboot");
+    let before = card_bytes(&f);
+    let p = uboot_package(KX_BUILD, &bootimg(2));
+    let e = install(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains("U-Boot would not start it"), "{}", e);
+    assert!(card_bytes(&f) == before);
+
+    let f = Fake::new("backend-img-stock", Some(1));
+    let before = card_bytes(&f);
+    let p = pkg::build(&SEED, "20261105-170000", "k", &uboot_img(2)).unwrap();
+    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains("stock loader would not start it"), "{}", e);
+    let fk = stock_card("backend-img-gel");
+    let e = run(&fk, &p, &opt(true)).unwrap_err();
+    assert!(e.contains("stock loader would not start it"), "{}", e);
+    assert!(card_bytes(&f) == before);
+    assert!(Backend::StockRecovery.check_startable(&bootimg_second(3, rsce(&dtb(&[], vec![])))).is_ok());
+    // a package from before packages named their way of starting: the stock target, an image for U-Boot
+    let e = check_package(&p, &[pk()], Backend::StockRecovery).unwrap_err();
+    assert!(e.contains("stock loader would not start it"), "{}", e);
+    assert!(check_package(&package(2, "20261105-170000"), &[pk()], Backend::StockRecovery).is_ok());
+}
+
+/// An image in `recovery` this card cannot start is not kept as the rollback image: the slot keeps what it holds.
+#[test]
+fn install_does_not_keep_an_image_this_card_cannot_start() {
+    let f = Fake::new("backend-keep", None);
+    f.poke(RECOVERY_LBA, &uboot_img(1));
+    let r = install(&mut f.card(), &f.state(), &package(2, "20261105-170000"), &[pk()], &RUN).unwrap();
+    assert!(r.written);
+    assert!(r.lines.iter().any(|l| l.contains("cannot start") && l.contains("not kept")), "{:?}", r.lines);
+    assert!(f.card().region_empty(Region::Slot).unwrap(), "nothing written to the slot");
+    assert_eq!(f.st().previous, None);
+    assert_eq!(f.region(Region::Recovery), bootimg(2));
+
+    let f = uboot_card("backend-keep-uboot");
+    f.poke(RECOVERY_LBA, &bootimg(1));
+    let r = install(&mut uboot(&f), &f.state(), &uboot_package(KX_BUILD, &uboot_img(2)), &[pk()], &RUN).unwrap();
+    assert!(r.written && r.lines.iter().any(|l| l.contains("not kept")), "{:?}", r.lines);
+    // no stock system to fall back to or to arm OOS against
+    assert!(r.lines.iter().any(|l| l.contains("U-Boot starts it at the next power-on")), "{:?}", r.lines);
+    assert!(r.lines.iter().any(|l| l.contains("U-Boot has no image to fall back to")), "{:?}", r.lines);
+    assert!(!r.lines.iter().any(|l| l.contains("stock Android") || l.contains("arm OOS")), "{:?}", r.lines);
+    assert!(f.card().region_empty(Region::Slot).unwrap());
+    assert_eq!(f.region(Region::Recovery), uboot_img(2));
+}
+
+fn entry(build: &str, img: &[u8]) -> Entry {
+    Entry { build: build.into(), sha256: hash::sha256(img), len: img.len() as u64, release: None }
+}
+
+/// A rollback slot that holds, with the right SHA-256, an image of the other kind is not written back, by hand or by
+/// the start that rolls back; nor is an image of the other kind in `recovery` selected. Primary, state and the boot
+/// selection stay as they were.
+#[test]
+fn rollback_and_arming_refuse_an_image_of_the_other_kind() {
+    let f = Fake::new("backend-rollback", None);
+    f.poke(RECOVERY_LBA, &bootimg(2));
+    f.poke(SLOT_LBA, &uboot_img(1));
+    let st = State {
+        current: Some(entry("20261105-170000", &bootimg(2))),
+        previous: Some(entry("20261101-000000", &uboot_img(1))),
+        trial: Some(1),
+        ..State::default()
+    };
+    st.save(&f.state()).unwrap();
+    let before = card_bytes(&f);
+    let e = rollback(&mut f.card(), &f.state(), "by hand", true, None).unwrap_err();
+    assert!(
+        e.contains("rollback slot holds build 20261101-000000") && e.contains("stock loader would not start it"),
+        "{}",
+        e
+    );
+    // the second start of the image on trial
+    assert_eq!(boot_started(&f.state(), Some("20261105-170000")).unwrap(), Boot::Rollback);
+    let st = f.st();
+    assert!(rollback(&mut f.card(), &f.state(), "second start", true, None).is_err());
+    assert!(card_bytes(&f) == before, "recovery and the boot selection as they were");
+    assert_eq!(f.st(), st, "the state as it was");
+    assert_eq!(&f.magic(), b"KRNL");
+
+    // an image of the other kind in recovery is not selected
+    let f = Fake::new("backend-arm", None);
+    f.poke(RECOVERY_LBA, &uboot_img(1));
+    let before = card_bytes(&f);
+    for e in [arm_by_hand(&mut f.card(), &f.state()).unwrap_err(), arm_checked(&mut f.card(), &f.state()).unwrap_err()]
+    {
+        assert!(e.contains("stock loader would not start it") && e.contains("not armed"), "{}", e);
+    }
+    assert!(card_bytes(&f) == before);
+    assert_eq!(&f.magic(), b"KRNL");
+
+    // on a card of our own: a stock image in oos-rollback does not go over oos-image, nor is one in oos-image selected
+    let f = uboot_card("backend-rollback-uboot");
+    f.poke(SLOT_LBA, &bootimg(3));
+    let st = State {
+        current: Some(entry(KX_BUILD, &uboot_img(1))),
+        previous: Some(entry("20261101-000000", &bootimg(3))),
+        ..State::default()
+    };
+    st.save(&f.state()).unwrap();
+    let before = card_bytes(&f);
+    let e = rollback(&mut uboot(&f), &f.state(), "by hand", true, None).unwrap_err();
+    assert!(e.contains("U-Boot would not start it"), "{}", e);
+    f.poke(RECOVERY_LBA, &bootimg(3));
+    assert!(arm_checked(&mut uboot(&f), &f.state()).unwrap_err().contains("U-Boot would not start it"));
+    f.poke(RECOVERY_LBA, &uboot_img(1));
+    assert!(card_bytes(&f) == before);
+    assert_eq!(f.st(), st);
+}
+
+/// A package for U-Boot installs on a card of our own: `oos-image` written, the previous image kept in `oos-rollback`.
+#[test]
+fn a_uboot_package_installs_on_a_card_of_our_own() {
+    let f = uboot_card("backend-uboot-ok");
+    let img = uboot_img(2);
+    let r = install(&mut uboot(&f), &f.state(), &uboot_package(KX_BUILD, &img), &[pk()], &RUN).unwrap();
+    assert!(r.written);
+    assert_eq!(f.region(Region::Recovery), img);
+    assert_eq!(f.region(Region::Slot), uboot_img(1));
+    assert_eq!(&f.magic(), b"KRNL", "no boot magic on a card of our own");
 }
 
 mod reconcile;

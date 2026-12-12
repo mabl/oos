@@ -226,6 +226,20 @@ starts with the UTC build time; an older build than the installed one is refused
 `name value` lines stand between `sha256` and `key` (`trial kexec`, the kexec lines, a
 [release statement](#release-statement)); a build keeps the ones it does not know and ignores them.
 
+The `target` names the board family and how its image is started: `<family>-recovery` (`dho900-recovery`) for `recovery`
+of the stock card, started by the stock loader (the target of every package so far), `<family>-uboot` for a card of our
+own with U-Boot (`OOS_BOOT_BACKEND=uboot` in the image's board file). `oos-update pack --backend stock-recovery|uboot`
+chooses it (stock-recovery without it; with `--release` too, whose statement signs the target) and refuses an image of
+the other kind: U-Boot takes the device tree only raw in `second`, the stock loader only from an RSCE container. A
+running image takes only packages for its own way of starting, and checks the image's `second` as well; the web page,
+`install` (before the kexec start and before a direct write) and the first install from the stock system (stock packages
+only) refuse the other kind before anything is written. `oos-update verify` says which kind a package is. The images
+already on the card are held to the same rule: an image in `recovery` the card cannot start is not kept as the rollback
+image, a rollback image of the other kind is not written back (by hand or by the start that rolls back), neither is
+selected by `arm` or persist mode, and the first install from the stock system counts one in `recovery` or the slot as
+damaged. `kexec-check` checks the image's kind before it loads the kernel, as does every install: a full-card package
+packed before targets named the way of starting carries the stock target with a raw device tree.
+
 ## Keys
 
 - Community key: `keys/community-signing.key` is in the repository **on purpose**, and every build trusts it, so that

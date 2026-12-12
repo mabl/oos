@@ -243,9 +243,13 @@ impl Ui {
         if self.closing() {
             return Err("the scope is shutting down, nothing written".into());
         }
-        let (h, _) = pkg::verify(body, &update::trusted_keys())?;
+        // a package for the other way of starting (stock loader or U-Boot) is refused here already, by its target
+        let backend = update::card::Backend::of_board_file();
+        let (h, img) = pkg::verify(body, &update::trusted_keys(), backend)?;
         // the release statement (ADR 0106): a false one never, with the switch on only a release (checked again later)
         let pv = update::release::admit(&h.manifest, &update::release_keys(), releases_only)?.line();
+        // and by its image (`update::check_package`, without hashing the image again)
+        update::card::check_image_for(img, backend)?;
         std::fs::write(UPLOAD, body).map_err(|e| format!("{}: {}", UPLOAD, e))?;
         let b = update::short(&h.manifest.build).to_string();
         if !self.update_spawn(&["install", UPLOAD, "--execute"], "Install") {
@@ -526,6 +530,20 @@ mod tests {
         // refused before the package is even read, so before it could be written
         let e = u.update_upload(b"OOS-UPDATE 1\ntarget dho900-recovery\n\nxx").unwrap_err();
         assert!(e.contains("shutting down"), "{}", e);
+        assert!(u.upd.job.is_none());
+    }
+
+    /// A package signed with a trusted key but for an image started by U-Boot is refused by an image started by the
+    /// stock loader (the build machine has no board file: the stock loader), before it is stored or a job starts.
+    #[test]
+    fn upload_refuses_a_package_for_the_other_backend() {
+        let seed = pkg::parse_keys(include_str!("../../../keys/community-signing.key"))[0];
+        let p = pkg::build_for(&seed, update::card::Backend::Uboot, "20261128-000000", "k", b"image", &[]).unwrap();
+        let mut u = crate::ui::testkit::demo_ui();
+        for only in [false, true] {
+            let e = u.update_upload_with(&p, only).unwrap_err();
+            assert!(e.contains("U-Boot") && e.contains(&pkg::target(update::card::Backend::Uboot)), "{}", e);
+        }
         assert!(u.upd.job.is_none());
     }
 }
