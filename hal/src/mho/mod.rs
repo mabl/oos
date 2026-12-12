@@ -46,6 +46,7 @@ pub mod bringup;
 pub mod calfiles;
 pub mod counter;
 pub mod datalines;
+pub mod fir;
 pub mod first_frame;
 pub mod handover;
 pub mod horizontal;
