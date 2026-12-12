@@ -168,6 +168,10 @@ pub(super) fn start_pair(
         r: Report::default(),
         s: Scope { fpga: *adc.1, shape: AcquisitionShape::from_mask(9, source)?, ..Scope::default() },
     };
+    // The front ends and timing here are CH1+CH4's alone; another pair's ADC mode would not match them.
+    if seq.s.shape.pair_inputs() != Some(mode.inputs()) {
+        return Err("the ADC mode is not of the CH1+CH4 pair".into());
+    }
     let mut next = *afe;
     let mut prepare = |i: usize| {
         let (cal, settings) = channels[i];

@@ -3,7 +3,7 @@
 
 //! The ADC calibration fields used at startup and when applying the acquisition channel mode.
 
-use super::Mode0;
+use super::{apply_channel_mode, Fpga, Io, Mode0, Mode3, Shadows, UNITS};
 use crate::mho::{
     calfiles,
     first_frame::{AnalogChannel, PairInputs},
@@ -63,23 +63,89 @@ impl PairMode {
     }
 }
 
+/// Checked offsets and coefficients for the four-lane input mode.
+///
+/// ```
+/// use oos_hal::mho::adc_start::{apply_quad_mode, Fpga, Io, QuadMode, Shadows};
+/// fn apply(io: &mut impl Io, s: &mut Shadows, f: &mut Fpga, m: &QuadMode) {
+///     apply_quad_mode(io, s, f, m).unwrap();
+/// }
+/// ```
+///
+/// A checked pair payload cannot configure the four-lane mode:
+///
+/// ```compile_fail
+/// use oos_hal::mho::adc_start::{apply_quad_mode, Fpga, Io, PairMode, Shadows};
+/// fn apply(io: &mut impl Io, s: &mut Shadows, f: &mut Fpga, m: &PairMode) {
+///     apply_quad_mode(io, s, f, m).unwrap();
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuadMode(pub(super) Mode0);
+
 /// Fields of a checked `cal_adc.hex` payload (`calfiles::check`). Each field must fit
 /// its range. Errors name the field and index, never a value.
 pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {
-    read_mode(payload, 0, [0; 2], 0)
+    read_mode(payload, 0, [0; 4], [0; 4], 0)
 }
 
 /// Single-channel calibration banks follow the channel; references are shared.
 pub fn mode_fields(payload: &[u8], channel: AnalogChannel) -> Result<SingleMode, String> {
     let c = channel.index();
-    read_mode(payload, c, [c; 2], c).map(|fields| SingleMode { channel, fields })
+    read_mode(payload, c, [c; 4], [c; 4], c).map(|fields| SingleMode { channel, fields })
 }
 
-/// Checked two-input coefficients, separate from the single-input banks.
 pub fn pair_fields(payload: &[u8], inputs: PairInputs) -> Result<PairMode, String> {
     let [a, b] = inputs.channels().map(AnalogChannel::index);
-    read_mode(payload, inputs.selector(), [a, b], 0).map(|fields| PairMode { inputs, fields })
+    // Stock takes CH3+CH4's last quarter from bank 4, but its calibrator
+    // writes gains only in banks 0–3. Use CH4's calibrated bank for both
+    // odd quarters, just as when it is the second input in other pairs.
+    read_mode(payload, inputs.selector(), [a, b, a, b], [a, a, b, b], 0).map(|fields| PairMode { inputs, fields })
 }
+
+pub fn quad_fields(payload: &[u8]) -> Result<QuadMode, String> {
+    let inputs = [0, 1, 2, 3];
+    read_mode(payload, 10, inputs, inputs, 0).map(QuadMode)
+}
+
+/// Logical words for `0x54` and `0x55`. These mux selectors do not identify
+/// the physical ADC pin map.
+const SINGLE_MUX: [[u16; 2]; 4] = [[0x8421, 0x0000], [0x0842, 0x0001], [0x2108, 0x0004], [0x1084, 0x0002]];
+const QUAD_MUX: [[u16; 2]; UNITS] = [[0x0821, 0x0001], [0x1108, 0x0002]];
+
+/// Apply a single channel's checked mode at a prepared rate of at most 500 MSa/s.
+pub fn apply_single_mode(
+    io: &mut impl Io,
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    m: &SingleMode,
+) -> Result<Mode3, String> {
+    let mode = m.channel().index();
+    apply_channel_mode(io, shadows, fpga, [SINGLE_MUX[mode]; UNITS], mode, &m.fields)
+}
+
+/// Apply a checked two-input mode at a prepared rate of at most 500 MSa/s.
+pub fn apply_pair(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &PairMode) -> Result<Mode3, String> {
+    apply_channel_mode(
+        io,
+        shadows,
+        fpga,
+        m.inputs().channels().map(|ch| SINGLE_MUX[ch.index()]),
+        m.inputs().selector(),
+        &m.fields,
+    )
+}
+
+/// Apply the checked four-lane mode at a prepared rate of at most 500 MSa/s.
+pub fn apply_quad_mode(
+    io: &mut impl Io,
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    m: &QuadMode,
+) -> Result<Mode3, String> {
+    apply_channel_mode(io, shadows, fpga, QUAD_MUX, 10, &m.0)
+}
+
 /// A signed logical core-offset field, before register-specific inversion on the wire.
 pub(super) struct CoreOffset(pub(super) i16);
 
@@ -94,7 +160,13 @@ impl CoreOffset {
     }
 }
 
-fn read_mode(payload: &[u8], offset: usize, channels: [usize; 2], clock: usize) -> Result<Mode0, String> {
+fn read_mode(
+    payload: &[u8],
+    offset: usize,
+    quarter_bank: [usize; 4],
+    fine_bank: [usize; 4],
+    clock: usize,
+) -> Result<Mode0, String> {
     let file = calfiles::FILES.iter().find(|x| x.name == "cal_adc.hex").map_or(0, |x| x.payload);
     if payload.len() != file {
         return Err(format!("cal_adc.hex: a payload of {} bytes, not {}", payload.len(), file));
@@ -106,11 +178,11 @@ fn read_mode(payload: &[u8], offset: usize, channels: [usize; 2], clock: usize) 
     };
     let m = Mode0 {
         offsets: std::array::from_fn(|i| s16(0x70 * offset, i)),
-        gains: std::array::from_fn(|i| s16(0x20 + 0x70 * channels[i % 2], i)),
+        gains: std::array::from_fn(|i| s16(0x20 + 0x70 * quarter_bank[i % 4], i)),
         clocks: std::array::from_fn(|i| s16(c + 0x40, i)),
         refs: std::array::from_fn(|i| s16(0x50, i)),
         delay: std::array::from_fn(|i| s16(c + 0x200, i)),
-        fine_gain: std::array::from_fn(|i| u32_at(0x4d0 + 0x40 * channels[i / 8], i)),
+        fine_gain: std::array::from_fn(|i| u32_at(0x4d0 + 0x40 * fine_bank[i / 4], i)),
     };
     let check = |name: &str, v: &[i64], lo: i64, hi: i64| -> Result<(), String> {
         match v.iter().position(|x| !(lo..=hi).contains(x)) {

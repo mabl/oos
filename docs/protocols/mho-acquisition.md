@@ -363,19 +363,29 @@ hardware step (a restart, the first acquisition). The comparison with the stock 
 3, warm): a start and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid;
 ADC 1's narrowest run 9 taps. `--line-check-seconds` has not run.
 
-The CH1+CH4 acquisition mode is 6. The two ADCs take CH1's and CH4's mux
-selectors respectively (`0x54`, then `0x55` on each ADC, unit 0 first).
-The reference codes are shared. The core offsets come from bank 6, the clock
-codes and the clock delays from bank 0. Core gain quarter calls run in order
-0, 2, 1, 3, using banks 0, 0, 3, 3 respectively. Fine-gain positions 0 to 7
-come from bank 0; positions 8 to 15 come from bank 3.
+The six pairs CH1+2, CH1+3, CH1+4, CH2+3, CH2+4 and CH3+4 take ADC selectors
+4 through 9, respectively. Three or four active inputs take selector 10.
+Each ADC gets logical `0x54` then `0x55`, unit 0 first. Pairs use the
+first input's mux on unit 0 and the second's on unit 1. Selector 10 uses
+the composite mux words `0821/0001` and `1108/0002`.
 
-At or below 500 MSa/s the preliminary correction call in mode application
-and the final call after the rate write both clear `0x1574` bit 0 for the
-pair, without a reset, slot write or wait. For one input both calls set that
+The reference codes are shared, offsets follow the ADC selector, and all
+grouped modes use clock codes and delays from bank 0. Pairs write core-gain
+quarters 0, 2, 1, 3 in that order. The first input supplies the banks for
+quarters 0 and 2, and the second supplies quarters 1 and 3. Stock uses
+bank 4 for CH3+4's last quarter, but its gain calibration only fills banks
+0 through 3. OOS uses CH4's calibrated bank 3 for both odd quarters.
+Selector 10 writes quarters 0 through 3 in order, from banks 0 through 3.
+Each pair input supplies eight successive fine-gain positions at `0x1058`;
+selector 10 takes four successive positions from each bank.
+
+At or below 500 MSa/s the preliminary correction call in grouped mode
+application clears `0x1574` bit 0 without a reset, slot write or wait. The
+final call after the rate write does the same for CH1+CH4. For one input both calls set that
 bit and wait 20 ms. The correction-slot reset and retention on the FPGA are
 not established (G-ACQ-25). A failed mode application does not publish an
-applied state. These are stock CPU sequences, not pair measurements.
+applied state. These are software sequences; the new grouped modes have not
+run on hardware.
 
 ### 1.4 The first acquisition without a recording (hardware code 3)
 

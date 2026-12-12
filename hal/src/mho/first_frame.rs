@@ -3148,6 +3148,13 @@ mod tests {
         b.record.zero += 100;
         let mut afe = PAIR_CHANNELS.map(|ch| AfeShadow::new(ch, shadows()));
         let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
+        assert_eq!(PairRoute::new(PairInputs::Ch2Ch3, AnalogChannel::Ch2), Err("unsupported pair"));
+        let other = PairMode::fixture(PairInputs::Ch2Ch3, test_adc_fields());
+        let pair = (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]);
+        let (adc0, fpga0, afe0) = (adc.clone(), fpga, afe);
+        assert!(start_pair(&mut io, pair, &h, (&mut adc, &mut fpga), &mut afe, &other).is_err());
+        assert!(io.log.is_empty() && io.afe.is_empty(), "another pair's ADC mode writes nothing");
+        assert_eq!((adc.clone(), fpga, afe), (adc0, fpga0, afe0));
         let mode = PairMode::fixture(PairInputs::Ch1Ch4, test_adc_fields());
         let (mut scope, v) = start_pair(
             &mut io,
