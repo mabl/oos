@@ -170,6 +170,7 @@ fn scope_of(f: Fpga, w: [u32; 21]) -> Result<Scope, String> {
     Ok(Scope {
         shape: AcquisitionShape::Single(SingleChannel::from_index(channel as usize)?),
         edge_filter: Default::default(),
+        holdoff: None,
         fpga: f,
         s1004,
         s1080,

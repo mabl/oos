@@ -14,7 +14,7 @@
 //! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, as the stock system takes it, the board stopped after it),
 //! CH4's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div at the input, its offset, DC, AC or GND
 //! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the edge trigger's
-//! level, slope, coupling and noise rejection, and the
+//! level, slope, coupling, noise rejection and holdoff, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
 //! 20 ms/div, the depths 1k to 1M, up to 500 MSa/s, the trigger point on the screen; the screen's position in whole
 //! sample periods), each applied with no capture armed, before the next one: the sweep as the stock configuration
@@ -98,6 +98,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     m.slope = crate::model::Slope::Rise;
     m.trig_coup = crate::model::TrigCoup::Dc;
     m.trig_nrej = false;
+    m.holdoff = 0.0;
     super::set_horizontal(m, &s.horizontal);
     true
 }
@@ -139,6 +140,7 @@ struct Asked {
     hold: bool,
     auto: bool,
     single: bool,
+    holdoff: Result<i64, &'static str>,
     vertical: Option<Wanted>,
     other: Option<Wanted>,
     shape: ff::AcquisitionShape,
@@ -152,6 +154,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
         hold: g.hold,
         auto: false,
         single: false,
+        holdoff: Ok(ff::HOLDOFF_FS),
         vertical: None,
         other: None,
         shape: scope.shape,
@@ -192,6 +195,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     if w.own_seeded && a.vertical.is_none() {
         return None;
     }
+    a.holdoff = super::own_holdoff(w.holdoff);
     if scope.pair() && w.own_seeded {
         a.other = want(ff::CHANNEL);
         a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
@@ -510,7 +514,7 @@ impl Own {
         if (Asked { stamp: now.stamp, ..a }) == *now {
             return false;
         }
-        if (a.hold, a.auto, a.single) != (now.hold, now.auto, now.single) {
+        if (a.hold, a.auto, a.single, a.holdoff) != (now.hold, now.auto, now.single, now.holdoff) {
             return true;
         }
         let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
@@ -531,6 +535,20 @@ impl Own {
         if std::mem::take(&mut self.busy) {
             self.scope.stop(io);
         }
+    }
+
+    fn follow_timers(&mut self, io: &mut impl ff::Io, sweep: Sweep, holdoff: i64) -> Result<(), &'static str> {
+        let changed = holdoff != self.scope.holdoff.unwrap_or(ff::HOLDOFF_FS);
+        if changed || sweep != self.settings.sweep {
+            self.idle(io);
+            if changed {
+                self.scope.set_holdoff(io, holdoff, sweep, &self.view)?;
+            } else {
+                self.scope.sweep(io, sweep, &self.view);
+            }
+            self.settings.sweep = sweep;
+        }
+        Ok(())
     }
 
     /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep and CH4's setting the
@@ -565,12 +583,16 @@ impl Own {
             return Ok(Pass::Held);
         }
         self.single_done = None;
+        let holdoff = match now.holdoff {
+            Ok(holdoff) => holdoff,
+            Err(why) => {
+                self.idle(io);
+                lock(out).status = format!("{}; not applied: {}", self.status(), why);
+                return Ok(Pass::Held);
+            }
+        };
         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
-        if sweep != self.settings.sweep {
-            self.idle(io);
-            self.scope.sweep(io, sweep, &self.view);
-            self.settings.sweep = sweep;
-        }
+        self.follow_timers(io, sweep, holdoff)?;
         if self.scope.pair() {
             if !self.follow_pair(io, out, &now)? {
                 self.idle(io);
@@ -1872,6 +1894,26 @@ mod tests {
         let arm = events.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
         assert!(iir < a && a < arm);
         assert_eq!(o.settings.offset_nv, 300_000_000);
+    }
+
+    #[test]
+    fn holdoff_changes_before_arm_and_refuses_an_over_budget_wait() {
+        let mut w = want_at(false, 0.0, 0.0);
+        w.holdoff = 0.0015;
+        let out = shared(w);
+        let mut b = Board { ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let low = b.log.iter().position(|&e| e == ('w', 0x2084, 375_000)).unwrap();
+        let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        assert!(low < arm);
+        assert_eq!(writes(&b, 0x2274), [1_250_000], "the 5 ms floor exceeds the requested holdoff");
+        let old = asked(&out, o.scope).unwrap();
+        lock(&out).want.as_mut().unwrap().holdoff = 1.0;
+        assert!(o.changed(asked(&out, o.scope), &old));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(lock(&out).status.contains("990 ms maximum"));
+        assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");
     }
 
     /// The board, and the screen pressing STOP at a given look at the gate.

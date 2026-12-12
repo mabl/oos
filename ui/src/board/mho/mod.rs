@@ -93,6 +93,8 @@ pub const OWN_ARG: &str = "--mho-own";
 /// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
 /// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
 static HELD_TSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Last accepted holdoff in the screen's units (f32 seconds).
+static HELD_HOLDOFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
 const ROLL_TDIV: f64 = 0.2;
@@ -214,6 +216,7 @@ impl Board for Mho {
         }
         #[cfg(target_os = "linux")]
         if own::seed(&own::START, m) {
+            HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
@@ -226,7 +229,7 @@ impl Board for Mho {
         #[cfg(not(target_os = "linux"))]
         let pair = false;
         #[cfg(target_os = "linux")]
-        let back = own_target_from(
+        let mut back = own_target_from(
             m,
             [crate::board::lock(&own::LIMITS).as_ref(), crate::board::lock(&own::SECOND_LIMITS).as_ref()],
             last,
@@ -234,7 +237,14 @@ impl Board for Mho {
             pair,
         );
         #[cfg(not(target_os = "linux"))]
-        let back = own_target_from(m, [None; 2], last, channel, pair);
+        let mut back = own_target_from(m, [None; 2], last, channel, pair);
+        match own_holdoff(m.holdoff as f64) {
+            Ok(_) => HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed),
+            Err(why) => {
+                m.holdoff = f32::from_bits(HELD_HOLDOFF.load(std::sync::atomic::Ordering::Relaxed));
+                back.push(why);
+            }
+        }
         HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             format!(
@@ -489,7 +499,7 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// 10k, 100k or 1M points, a time base that `first_frame::view` covers at it, the position within its limit
 /// (`first_frame::delay_limit_fs`: the trigger point on the screen; the thread takes it in whole sample periods),
 /// Normal acquisition; an edge trigger on an acquired channel, its level within 4.5 divisions of the screen's centre
-/// (`first_frame::level_limits`), the shortest holdoff; the logic analyser off. Sets every unsupported setting
+/// (`first_frame::level_limits`); the logic analyser off. Sets every unsupported setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; another depth, Auto among
 /// them, to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
@@ -589,9 +599,6 @@ fn own_target_from(
     if pin(m.trig_type != TrigType::Edge, "the trigger type") {
         m.trig_type = TrigType::Edge;
     }
-    if pin(m.holdoff > 8e-9, "the holdoff") {
-        m.holdoff = 0.0;
-    }
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
     }
@@ -607,6 +614,22 @@ fn edge_coupling(coupling: crate::model::TrigCoup) -> oos_hal::mho::first_frame:
         TrigCoup::LfReject => EdgeCoupling::LfReject,
         TrigCoup::HfReject => EdgeCoupling::HfReject,
     }
+}
+
+/// Model 0 means the stock minimum; like stock, values below 8 ns are programmed at 8 ns. Accept the screen's
+/// binary32 representation of the upper bound without letting that representation round the hardware time up.
+fn own_holdoff(seconds: f64) -> Result<i64, &'static str> {
+    use oos_hal::mho::first_frame as ff;
+    let max = ff::HOLDOFF_LIVE_MAX_FS as f64 / 1e15;
+    if seconds == f64::from(max as f32) {
+        return Ok(ff::HOLDOFF_LIVE_MAX_FS);
+    }
+    if !seconds.is_finite() || !(0.0..=ff::HOLDOFF_STOCK_MAX_FS as f64 / 1e15).contains(&seconds) {
+        return Err("holdoff outside the stock range (8 ns to 10 s)");
+    }
+    let fs = ((seconds * 1e15).round() as i64).max(ff::HOLDOFF_FS);
+    ff::check_holdoff(fs)?;
+    Ok(fs / ff::CLOCK_CYCLE_FS * ff::CLOCK_CYCLE_FS)
 }
 
 fn hold_vertical(
@@ -710,6 +733,19 @@ mod tests {
 
     fn at(v: f32) -> usize {
         crate::model::VSCALES.iter().position(|&x| x == v).unwrap()
+    }
+
+    #[test]
+    fn holdoff_keeps_the_stock_minimum_and_the_binary32_screen_limit() {
+        use oos_hal::mho::first_frame as ff;
+        for seconds in [0.0, 1e-9, f64::from(8e-9f32)] {
+            assert_eq!(own_holdoff(seconds), Ok(ff::HOLDOFF_FS));
+        }
+        assert_eq!(own_holdoff(f64::from(0.99f32)), Ok(ff::HOLDOFF_LIVE_MAX_FS));
+        assert_eq!(own_holdoff(0.001_500_001), own_holdoff(0.0015), "both requests encode the same tick");
+        for seconds in [0.991, 10.1, -0.01, f64::NAN] {
+            assert!(own_holdoff(seconds).is_err());
+        }
     }
 
     // Break it catches: a setting the own start does not cover left at the screen's value, one put back but not named,

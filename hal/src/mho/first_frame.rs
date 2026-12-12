@@ -65,10 +65,12 @@ mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
 mod pair;
 mod shape;
-use pair::{pair_filter_mask, pair_filters};
-pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
+mod timing;
+use pair::{pair_filter_mask, pair_filters};
+pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
+pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
 
 /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
 /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
@@ -977,6 +979,8 @@ pub struct Scope {
     pub shape: AcquisitionShape,
     /// The edge settings that produced the active source's comparator words.
     pub edge_filter: EdgeFilter,
+    /// The programmed holdoff in fs; a default shadow uses the stock minimum.
+    pub holdoff: Option<i64>,
     pub fpga: Fpga,
     pub s1004: u32,
     pub s1080: u32,
@@ -1113,12 +1117,7 @@ impl<I: Io> Seq<'_, I> {
         self.edge(crate::mho::tpu::Slope::Rising);
         self.w(trig::MODE, self.s.s205c);
         self.edge_iir();
-        self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_TYPE_FIELD) | HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
-        self.w(trig::HOLDOFF, self.s.s2088);
-        let q = HOLDOFF_FS / CLOCK_CYCLE_FS;
-        self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_HIGH) | ((q >> 32) as u32 & trig::HOLDOFF_HIGH);
-        self.w(trig::HOLDOFF_LOW, q as u32);
-        self.w(trig::HOLDOFF, self.s.s2088);
+        self.holdoff(HOLDOFF_FS);
         self.s.s2264 &= !trig::EXTERNAL_HYSTERESIS;
         self.w(trig::EXTERNAL, self.s.s2264);
         self.auto(sweep, timebase_fs);
@@ -1174,17 +1173,6 @@ impl<I: Io> Seq<'_, I> {
         let bank_a = channel.comparator_a();
         self.w(bank_a, a);
         self.w(bank_a + 4, b);
-    }
-
-    /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout at the time base
-    /// `timebase_fs` (`auto_ticks`).
-    fn auto(&mut self, sweep: Sweep, timebase_fs: i64) {
-        let enable = if sweep == Sweep::Auto { trig::AUTO_ENABLE } else { 0 };
-        self.s.s226c = (self.s.s226c & !(trig::AUTO_ENABLE | trig::AUTO_AUXILIARY)) | enable;
-        self.w(trig::AUTO, self.s.s226c);
-        let (interval, timeout) = auto_ticks(timebase_fs, HOLDOFF_FS);
-        self.w(trig::AUTO_INTERVAL, interval);
-        self.w(trig::AUTO_TIMEOUT, timeout);
     }
 
     /// Apply the selected single-channel ADC mode at the prepared rate (bypass branch), then census 4 when asked.
@@ -2697,6 +2685,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn holdoff_splits_the_tick_count_and_keeps_unassigned_bits() {
+        let mut io = Board::default();
+        let mut scope = Scope { s2088: 0xabad_1357, ..Scope::default() };
+        // A synthetic payload exercising the high half, outside the UI's supported time domain.
+        let ticks = 0x0123_89ab_cdefi64;
+        scope.with(&mut io, |q| q.holdoff(ticks * CLOCK_CYCLE_FS + CLOCK_CYCLE_FS - 1));
+        assert_eq!(io.log, [('w', 0x2088, 0xabac_1357), ('w', 0x2084, 0x89ab_cdef), ('w', 0x2088, 0xabac_0123)]);
+    }
+
+    #[test]
+    fn holdoff_recomputes_auto_and_survives_sweep_and_timebase_changes() {
+        let mut io = Board::default();
+        let mut scope = Scope { shape: AcquisitionShape::Single(AnalogChannel::Ch4), ..Scope::default() };
+        let v = view(&FIRST_HORIZONTAL).unwrap();
+        for invalid in [0, HOLDOFF_FS - 1, HOLDOFF_LIVE_MAX_FS + 1, HOLDOFF_STOCK_MAX_FS + 1] {
+            assert!(scope.set_holdoff(&mut io, invalid, Sweep::Auto, &v).is_err());
+        }
+        assert!(io.log.is_empty() && scope.holdoff.is_none());
+        assert!(check_holdoff(HOLDOFF_LIVE_MAX_FS).is_ok());
+        assert_eq!(
+            check_holdoff(HOLDOFF_STOCK_MAX_FS),
+            Err("holdoff exceeds the own capture wait budget (990 ms maximum)")
+        );
+        scope.set_holdoff(&mut io, 10_000_000_000_000, Sweep::Normal, &v).unwrap();
+        assert_eq!(
+            io.log,
+            [
+                ('w', 0x2088, 0x40000),
+                ('w', 0x2084, 2_500_000),
+                ('w', 0x2088, 0x40000),
+                ('w', 0x226c, 0),
+                ('w', 0x2274, 2_500_000),
+                ('w', 0x2270, 50_000_000),
+            ]
+        );
+        io.log.clear();
+        scope.set_holdoff(&mut io, 10_000_000_000_001, Sweep::Normal, &v).unwrap();
+        assert!(io.log.is_empty(), "the same tick does not rewrite the timers");
+        scope.sweep(&mut io, Sweep::Auto, &v);
+        assert_eq!(io.log, [('w', 0x226c, 1), ('w', 0x2274, 2_500_000), ('w', 0x2270, 50_000_000)]);
+        let h = Horizontal { timebase_fs: 20_000_000_000_000, ..v.h };
+        scope.horizontal(&mut io, &h, &wpu(1.0), Band::Full, Sweep::Auto).unwrap();
+        assert_eq!(
+            &io.log[io.log.len() - 4..io.log.len() - 2],
+            &[('w', 0x2274, 50_000_000), ('w', 0x2270, 100_000_000)]
+        );
+        io.log.clear();
+        scope.set_holdoff(&mut io, HOLDOFF_FS, Sweep::Auto, &v).unwrap();
+        assert_eq!(writes_to(&io, 0x2084), [2]);
+        assert_eq!(writes_to(&io, 0x2274), [1_250_000]);
     }
 
     fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
