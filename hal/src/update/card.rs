@@ -68,22 +68,45 @@ pub enum Backend {
     Uboot,
 }
 
+/// The board file of the running image ($OOS_BOARD_FILE or /etc/oos-board), empty when there is none.
+fn board_file() -> String {
+    let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The last value of `key` in a board file (`KEY=value`, quotes taken off).
+fn board_value<'a>(board_file: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{}=", key);
+    board_file
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(prefix.as_str()))
+        .next_back()
+        .map(|v| v.trim().trim_matches('"'))
+}
+
+/// Part of the sysfs path of the boot card's controller: the running image's board file (`OOS_CARD_CONTROLLER`, as
+/// `oos-oneshot` reads it), else the family's (`Target::card_controller`). An image for another machine of the family
+/// (a test machine) names its own controller there.
+pub fn card_controller() -> String {
+    card_controller_of(&board_file())
+}
+
+pub fn card_controller_of(board_file: &str) -> String {
+    board_value(board_file, "OOS_CARD_CONTROLLER")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(ACTIVE.card_controller)
+        .to_string()
+}
+
 impl Backend {
     /// From the board file of the running image (`OOS_BOOT_BACKEND`; $OOS_BOARD_FILE or /etc/oos-board); the stock
     /// loader when the file or the key is missing.
     pub fn of_board_file() -> Backend {
-        let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        Backend::parse(&text)
+        Backend::parse(&board_file())
     }
 
     pub fn parse(board_file: &str) -> Backend {
-        let v = board_file
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("OOS_BOOT_BACKEND="))
-            .next_back()
-            .map(|v| v.trim().trim_matches('"'));
-        if v == Some("uboot") {
+        if board_value(board_file, "OOS_BOOT_BACKEND") == Some("uboot") {
             Backend::Uboot
         } else {
             Backend::StockRecovery
