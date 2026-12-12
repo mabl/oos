@@ -1514,7 +1514,7 @@ fn card(a: &Args) {
 fn card_load(a: &Args, st: &State, running: &str, cmd: &str) -> Result<([u8; 32], oos_hal::bootcard::Timing), String> {
     let (img, sha) = cardmode::running_image(&mut try_open_card(a, false)?, st, running)?;
     let (kernel, ramdisk, dt) = kexec::parts(&img)?;
-    let old = update::fdt::rsce_file(dt, update::fdt::TREE)?;
+    let old = update::fdt::tree_of(dt)?;
     let run = std::fs::read(kexec::RUNNING_TREE).map_err(|e| format!("{}: {}", kexec::RUNNING_TREE, e))?;
     let (tree, _) = update::fdt::with_loader_changes(old, old, &run)?;
     let (tree, max) = cardmode::trial_tree(&tree, oos_hal::target::ACTIVE.card_controller)?;

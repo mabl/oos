@@ -204,6 +204,15 @@ impl Fdt {
     }
 }
 
+/// The device tree in the `second` section of an image: an RSCE container with `TREE` for the stock loader, or the
+/// device tree itself (magic 0xd00dfeed) for U-Boot, which takes a raw tree from there.
+pub fn tree_of(second: &[u8]) -> Result<&[u8], String> {
+    if second.get(..4) == Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
+        return Ok(second);
+    }
+    rsce_file(second, TREE)
+}
+
 /// A file of a Rockchip resource container (RSCE, the `second` section of an image).
 pub fn rsce_file<'a>(blob: &'a [u8], name: &str) -> Result<&'a [u8], String> {
     if blob.get(..4) != Some(b"RSCE") || blob.len() < 16 {
@@ -549,6 +558,10 @@ mod tests {
         b[512 + 264..512 + 268].copy_from_slice(&(dtb.len() as u32).to_le_bytes());
         b.extend_from_slice(&dtb);
         assert_eq!(rsce_file(&b, TREE).unwrap(), &dtb[..]);
+        assert_eq!(tree_of(&b).unwrap(), &dtb[..], "the stock loader's container");
+        if dtb.starts_with(&[0xd0, 0x0d, 0xfe, 0xed]) {
+            assert_eq!(tree_of(&dtb).unwrap(), &dtb[..], "U-Boot's raw tree");
+        }
         assert!(rsce_file(&b, "other").is_err());
         assert!(rsce_file(&dtb, TREE).is_err());
     }

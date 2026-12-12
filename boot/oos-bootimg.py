@@ -166,7 +166,7 @@ def dtb_bootargs(dtb):
             return ""
 
 
-def build(kernel, dtb, ramdisk, name=None, cmdline=None):
+def build(kernel, dtb, ramdisk, name=None, cmdline=None, raw_dtb=False):
     name = name or DEFAULT_NAME
     check_kernel(kernel)
     # The loader hashes with the RK3399 crypto engine, which works on 32-bit words: a ramdisk whose length is not a
@@ -176,7 +176,8 @@ def build(kernel, dtb, ramdisk, name=None, cmdline=None):
     bootargs = dtb_bootargs(dtb)
     if not bootargs:
         print("warning: the DTB has no /chosen/bootargs; the loader builds the kernel command line from it", file=sys.stderr)
-    second = rsce([("rk-kernel.dtb", dtb)])
+    # U-Boot takes a raw device tree from `second`; the stock loader wants its RSCE container
+    second = dtb + bytes(-len(dtb) % 4) if raw_dtb else rsce([("rk-kernel.dtb", dtb)])
     if len(ramdisk) + len(second) > RAMDISK_SECOND_LIMIT:
         raise SystemExit("ramdisk + DTB container too large for the loader")
     cl = (cmdline if cmdline is not None else bootargs).encode()[:511]
@@ -214,9 +215,12 @@ def info(path):
     print(f"  page {f[7]}, header_version {f[8]}, name {name!r}")
     print(f"  cmdline field: {cmdline!r}")
     print(f"  id {blob[ID_OFFSET:ID_OFFSET + 20].hex()}  {'OK' if idok else 'WRONG (the loader would refuse this image)'}")
-    for name, data in rsce_entries(s):
-        extra = f", bootargs {dtb_bootargs(data)!r}" if name.endswith(".dtb") else ""
-        print(f"  RSCE {name}: {len(data)} bytes{extra}")
+    if s[:4] == b"\xd0\x0d\xfe\xed":
+        print(f"  raw DTB: {len(s)} bytes, bootargs {dtb_bootargs(s)!r}")
+    else:
+        for name, data in rsce_entries(s):
+            extra = f", bootargs {dtb_bootargs(data)!r}" if name.endswith(".dtb") else ""
+            print(f"  RSCE {name}: {len(data)} bytes{extra}")
     return idok
 
 
@@ -229,6 +233,7 @@ def main():
     b.add_argument("--ramdisk")
     b.add_argument("--name", default=None)
     b.add_argument("--cmdline")
+    b.add_argument("--raw-dtb", action="store_true", help="the DTB itself as `second` (U-Boot), not an RSCE container")
     b.add_argument("--out", required=True)
     sp.add_parser("info").add_argument("image")
     u = sp.add_parser("unpack")
@@ -238,7 +243,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "build":
         rd = open(a.ramdisk, "rb").read() if a.ramdisk else mini_ramdisk()
-        blob = build(open(a.kernel, "rb").read(), open(a.dtb, "rb").read(), rd, a.name, a.cmdline)
+        blob = build(open(a.kernel, "rb").read(), open(a.dtb, "rb").read(), rd, a.name, a.cmdline, a.raw_dtb)
         open(a.out, "wb").write(blob)
         info(a.out)
     elif a.cmd == "info":
@@ -249,7 +254,7 @@ def main():
         os.makedirs(a.dir, exist_ok=True)
         open(os.path.join(a.dir, "kernel"), "wb").write(k)
         open(os.path.join(a.dir, "ramdisk"), "wb").write(r)
-        for name, data in rsce_entries(s):
+        for name, data in ([("board.dtb", s)] if s[:4] == b"\xd0\x0d\xfe\xed" else rsce_entries(s)):
             open(os.path.join(a.dir, name), "wb").write(data)
         open(os.path.join(a.dir, "cmdline.txt"), "wb").write(blob[64:576].split(b"\0")[0] + b"\n")
     elif a.cmd == "mini-ramdisk":
