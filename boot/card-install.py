@@ -135,8 +135,18 @@ def install_or_restore(f, a, data):
 
     bdir = a.backup_dir
     os.makedirs(bdir, exist_ok=True)
-    bfile = os.path.join(bdir, f"recovery-{datetime.datetime.now():%Y%m%d-%H%M%S}.bin")
-    with open(bfile, "wb") as o:
+    # a new file, never one saved before (two runs in the same second): that one may be the only stock recovery
+    stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
+    for i in range(1, 100):
+        bfile = os.path.join(bdir, f"recovery-{stamp}{'' if i == 1 else f'-{i}'}.bin")
+        try:
+            o = open(bfile, "xb")
+            break
+        except FileExistsError:
+            continue
+    else:
+        sys.exit(f"no free name for the backup of recovery in {bdir}; nothing written")
+    with o:
         o.write(cur)
     with open(bfile, "rb") as saved:
         if hashlib.sha256(saved.read()).digest() != hashlib.sha256(cur).digest():

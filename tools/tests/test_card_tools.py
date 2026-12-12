@@ -4,6 +4,7 @@
 before the stock layout does, and switch.py oos refuses a `backup` that is not a copy of the stock `boot`. Offline, on
 sparse card images in a temporary folder; no card, no scope."""
 import contextlib
+import datetime
 import io
 import os
 import struct
@@ -133,6 +134,20 @@ class Tools(unittest.TestCase):
                 self.assertEqual(f.read(), before, end)
             arm.select_boot.assert_not_called()
             self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "backups")))
+
+    def test_card_install_never_overwrites_a_saved_recovery(self):
+        # the stock recovery saved first, then the OOS image an install in the same second saves: two files
+        stock_recovery = b"KRNL stock recovery"
+        self.poke(RECOVERY_LBA, stock_recovery)
+        when = mock.Mock(wraps=datetime.datetime)
+        when.now.return_value = datetime.datetime(2026, 11, 28, 12, 0, 0)
+        for _ in range(2):
+            code, out, m = self.install(patches=[("datetime", mock.Mock(datetime=when))])
+            self.assertEqual(code, 0, out)
+        bdir = os.path.join(self.tmp.name, "backups")
+        self.assertEqual(sorted(os.listdir(bdir)), ["recovery-20261128-120000-2.bin", "recovery-20261128-120000.bin"])
+        with open(os.path.join(bdir, "recovery-20261128-120000.bin"), "rb") as f:
+            self.assertEqual(f.read(len(stock_recovery)), stock_recovery)
 
     def test_card_install_with_fallback_and_arm(self):
         code, out, _ = self.install("--fallback-stock", "--arm")
