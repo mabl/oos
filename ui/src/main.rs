@@ -734,15 +734,30 @@ fn device_main(mut ui: Ui, args: &[String]) -> i32 {
     code
 }
 
-/// The panel, /dev/dri/card0; the layout follows its size. Without it oos-ui ends.
+/// The panel: the first DRM card node that drives a display (the GPU's card node has no display and is skipped,
+/// and which of the two the kernel numbers first depends on the order the drivers probe in); the layout follows its
+/// size. Without one oos-ui ends.
 #[cfg(target_os = "linux")]
 fn open_display(ui: &mut Ui) -> drm::Display {
-    let disp = match drm::Display::open("/dev/dri/card0") {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("oos-ui: display: {}", e);
-            std::process::exit(1);
+    let mut errors = Vec::new();
+    let mut found = None;
+    for n in 0..8 {
+        let path = format!("/dev/dri/card{}", n);
+        if !std::path::Path::new(&path).exists() {
+            continue;
         }
+        match drm::Display::open(&path) {
+            Ok(d) => {
+                eprintln!("oos-ui: display on {}", path);
+                found = Some(d);
+                break;
+            }
+            Err(e) => errors.push(format!("{}: {}", path, e)),
+        }
+    }
+    let Some(disp) = found else {
+        eprintln!("oos-ui: display: no DRM card drives a display ({})", errors.join("; "));
+        std::process::exit(1);
     };
     eprintln!("oos-ui: display {}x{}", disp.width, disp.height);
     // the layout follows the panel of the unit (the DHO800/DHO900: 1024 x 600); a smaller one keeps the panel layout
