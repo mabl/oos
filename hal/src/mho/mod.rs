@@ -56,6 +56,7 @@ pub mod range;
 pub mod recipe;
 pub mod settings;
 pub mod snapshot;
+pub mod start_inputs;
 pub mod sweep;
 pub mod target;
 pub mod vertical;

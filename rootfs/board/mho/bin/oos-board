@@ -15,7 +15,7 @@
 #                                module, else (the driver built in, as in the MHO900 builds' kernel) with ip link;
 #                                exit 0 when eth0 is there with that address
 #   oos-board drivers            kernel modules of the board: the touch panel
-#   oos-board ui-args STATUS     prints nothing (demo signal)
+#   oos-board ui-args [STATUS]   prints nothing (demo signal); with STATUS, prepares the restored analog selection
 #   oos-board bring-up STATUS    exit 1: no acquisition hardware comes up
 #   oos-board mac                prints the unit's own LAN MAC (vendor.bin, read only), nothing if it cannot be read
 case "$1" in
@@ -43,7 +43,11 @@ ethernet)
 drivers)
 	modprobe edt-ft5x06 2>/dev/null
 	exit 0;;
-ui-args) exit 0;;
+ui-args)
+	if [ -n "${2:-}" ]; then
+		/bin/oos-ui --publish-mho-start-inputs >> /tmp/oos-cold.log 2>&1
+	fi
+	exit 0;;
 bring-up) exit 1;;
 mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
 *) echo "usage: oos-board has-hardware | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;

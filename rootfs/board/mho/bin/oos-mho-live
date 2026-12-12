@@ -110,12 +110,13 @@ off)
 	boot=1
 	shift
 	[ $# -eq 0 ] || { echo "$USAGE" >&2; exit 2; }
-	# rcS writes oos-ui's arguments once at boot: wait for it, so that it cannot write the demo's after this start
+	# rcS writes oos-ui's arguments once at boot: wait for it, so that it cannot write the demo's after this start, and
+	# with a saved setup for the selection the screen restores from it (oos-board ui-args, run as rcS writes them)
 	n=0
-	while [ ! -e "$tmp/oos-ui.args" ]; do
+	while [ ! -e "$tmp/oos-ui.args" ] || { [ -e "$tmp/oos-ui.setup" ] && [ ! -e "$tmp/oos-mho-selection" ]; }; do
 		n=$((n + 1))
 		[ $n -le 60 ] || {
-			result "RESULT: refused: rcS did not write oos-ui's arguments within 60 s; nothing switched on"
+			result "RESULT: refused: rcS did not write oos-ui's arguments and the restored selection within 60 s; nothing switched on"
 			exit 1
 		}
 		sleep 1
@@ -160,6 +161,13 @@ off)
 esac
 
 if [ "$mode" = own ]; then
+	if [ -e "$tmp/oos-ui.setup" ]; then
+		if ! read -r channel source rest < "$tmp/oos-mho-selection" ||
+			[ "$channel:$source:$rest" != "4:4:" ]; then
+			result "RESULT: refused: the saved setup is not the fixed first-frame selection; nothing switched on"
+			exit 2
+		fi
+	fi
 	if [ -n "$own" ]; then
 		# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the
 		# board and switches nothing

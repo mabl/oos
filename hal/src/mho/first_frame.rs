@@ -60,6 +60,8 @@ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
+mod shape;
+pub use shape::{AcquisitionShape, AnalogChannel};
 
 /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
 /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
