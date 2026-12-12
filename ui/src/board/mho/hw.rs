@@ -1629,7 +1629,7 @@ mod tests {
     // 1 GSa/s on an MHO98, issue #491), or a frame without any edge at the trigger point (the auto trigger's) dropped.
     #[test]
     fn a_frame_with_the_other_slopes_edge_at_the_trigger_point_is_dropped() {
-        let t = super::super::Trig { ch: 1, level: 0.0, slope: tpu::Slope::Rising };
+        let t = super::super::Trig { ch: 1, level: 0.0, slope: tpu::Slope::Rising, filter: Default::default() };
         let at = |v: Vec<f32>| Frame {
             dt: 1e-8,
             pre: 500,

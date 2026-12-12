@@ -13,7 +13,8 @@
 //! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), the sweep,
 //! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, as the stock system takes it, the board stopped after it),
 //! CH4's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div at the input, its offset, DC, AC or GND
-//! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the trigger level and the
+//! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the edge trigger's
+//! level, slope, coupling and noise rejection, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
 //! 20 ms/div, the depths 1k to 1M, up to 500 MSa/s, the trigger point on the screen; the screen's position in whole
 //! sample periods), each applied with no capture armed, before the next one: the sweep as the stock configuration
@@ -25,8 +26,8 @@
 //! the next capture from bank 0 with the new view's frames), within the setting's limits, which `Mho::hold_to` keeps
 //! the screen in (a setting outside them or not covered reaching the thread is not applied, the last one stays and the
 //! status line says so). The screen starts from the start's scale, offset, level, time base and depth (`seed`), and the
-//! thread takes the screen's only once the screen holds them (`Want::own_seeded`). Every other setting stays the first
-//! target's (CH4 alone, an edge trigger on CH4 with DC coupling): `Mho::hold_to` puts the screen's back and says so. The FPGA's
+//! thread takes the screen's only once the screen holds them (`Want::own_seeded`). Only an acquired input can trigger.
+//! `Mho::hold_to` restores unsupported settings and says so. The FPGA's
 //! thermal zone is looked at once a second (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot
 //! trip). Where the stock system goes on, this thread stops: a read of another size, a gate outside the armed range,
 //! no frame within 2 s with the sweep AUTO (which triggers by itself), the FPGA's zone failing its check, a front-end
@@ -95,6 +96,8 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     let k = &mut m.ch[channel];
     m.trig_level = (s.level_nv as f64 / 1e9 * k.probe as f64) as f32;
     m.slope = crate::model::Slope::Rise;
+    m.trig_coup = crate::model::TrigCoup::Dc;
+    m.trig_nrej = false;
     super::set_horizontal(m, &s.horizontal);
     true
 }
@@ -106,6 +109,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
     slope: Slope,
+    filter: ff::EdgeFilter,
     scale_nv: Option<i64>,
     offset_nv: i64,
     level_nv: i64,
@@ -159,6 +163,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     let want = |channel: usize| {
         w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| Wanted {
             slope: w.trig.slope,
+            filter: if !scope.pair() || c.ch == w.trig.ch { w.trig.filter } else { ff::EdgeFilter::default() },
             scale_nv: ff::grid_key(c.scale),
             offset_nv: super::screen_nv(c.vertical.offset),
             level_nv: super::screen_nv(if !scope.pair() || c.ch == w.trig.ch {
@@ -326,9 +331,7 @@ impl Own {
         let h = self.view.h;
         let ch = self.scope.channel().index() + 1;
         format!(
-            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} \
-             mV; CH{ch}'s scale, offset, coupling and 20 MHz limit, the trigger level, the time base, depth and position, \
-             the slope, sweep, RUN and STOP follow the screen, other settings not yet",
+            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV",
             match v.coupling {
                 ff::Coupling::Dc => "DC",
                 ff::Coupling::Ac => "AC",
@@ -378,43 +381,59 @@ impl Own {
                 return Ok(false);
             }
         };
+        let source_is_ch1 = source == ff::AnalogChannel::Ch1;
+        let filter = if source_is_ch1 { a.filter } else { b.filter };
         let source_changed = self.scope.shape != request.shape;
         let slope_changed = self.slope != a.slope;
-        let changed =
-            first != self.settings || second != other.settings || h != self.view.h || source_changed || slope_changed;
+        let changed = first != self.settings
+            || second != other.settings
+            || h != self.view.h
+            || source_changed
+            || slope_changed
+            || self.scope.edge_filter != filter;
         if changed {
             self.idle(io);
         }
         let other = self.other.as_mut().expect("checked above");
         (self.probe, other.probe) = (a.probe(), b.probe());
         if first != self.settings {
-            self.scope.change_channel(
+            self.scope.change_channel_filtered(
                 io,
                 ff::SingleChannel::Ch1,
                 &mut self.afe,
                 (&self.settings, &self.cal),
-                (&first, &cal),
+                (&first, &cal, a.filter),
             )?;
             (self.settings, self.cal) = (first, cal);
         }
         if second != other.settings {
-            self.scope.change_channel(
+            self.scope.change_channel_filtered(
                 io,
                 ff::SingleChannel::Ch4,
                 &mut other.afe,
                 (&other.settings, &other.cal),
-                (&second, &cal4),
+                (&second, &cal4, b.filter),
             )?;
             (other.settings, other.cal) = (second, cal4);
         }
         let first = wave(&self.settings, &self.cal);
         let second = wave(&other.settings, &other.cal);
+        let (s, gain) =
+            if source_is_ch1 { (&self.settings, first.0.effective) } else { (&other.settings, second.0.effective) };
         if source_changed {
-            let s = if source == ff::AnalogChannel::Ch1 { &self.settings } else { &other.settings };
-            self.view = self.scope.pair_trigger(io, (source, a.slope, s), &h, [first, second], self.settings.sweep)?;
+            self.view = self.scope.pair_trigger(
+                io,
+                (source, a.slope, filter, [&self.settings, &other.settings]),
+                &h,
+                [first, second],
+                self.settings.sweep,
+            )?;
             self.bank = 0;
-        } else if slope_changed {
-            self.scope.slope(io, a.slope);
+        } else {
+            self.scope.set_edge_filter(io, filter, s, gain);
+            if slope_changed {
+                self.scope.slope(io, a.slope);
+            }
         }
         self.slope = a.slope;
         if h != self.view.h {
@@ -447,7 +466,7 @@ impl Own {
                 return Ok(());
             }
         };
-        if to == self.settings && h == self.view.h && w.slope == self.slope {
+        if to == self.settings && h == self.view.h && w.slope == self.slope && w.filter == self.scope.edge_filter {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -456,18 +475,24 @@ impl Own {
         }
         self.refused = None;
         self.idle(io);
+        if to != self.settings {
+            self.scope.change_channel_filtered(
+                io,
+                self.scope.channel(),
+                &mut self.afe,
+                (&self.settings, &self.cal),
+                (&to, &cal, w.filter),
+            )?;
+            (self.settings, self.cal) = (to, cal);
+        }
+        let (wpu, band) = wave(&self.settings, &self.cal);
+        self.scope.set_edge_filter(io, w.filter, &self.settings, wpu.effective);
         if w.slope != self.slope {
             self.scope.slope(io, w.slope);
             self.slope = w.slope;
         }
-        if to != self.settings {
-            self.scope.change(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal))?;
-            (self.settings, self.cal) = (to, cal);
-        }
         if h != self.view.h {
-            let v = &self.settings.vertical;
-            let w = ff::wpu_of(self.cal.record.gain, v.coupling, self.settings.offset_nv, v.scale_nv);
-            self.view = self.scope.horizontal(io, &h, &w, v.band, self.settings.sweep)?;
+            self.view = self.scope.horizontal(io, &h, &wpu, band, self.settings.sweep)?;
             self.bank = 0;
         }
         self.waiting = false;
@@ -494,7 +519,7 @@ impl Own {
         }
         match (a.vertical, now.vertical) {
             (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => (p.0, p.2, x.slope) != (q.0, q.2, y.slope),
+                (Ok(p), Ok(q)) => (p.0, p.2, x.slope, x.filter) != (q.0, q.2, y.slope, y.filter),
                 _ => true,
             },
             _ => true,
@@ -630,7 +655,7 @@ fn vertical(
     let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, ..from };
     let key = |v: ff::Vertical| (v.scale_nv, v.band);
     let cal = if key(vertical) == key(from.vertical) { current.clone() } else { book.cal(&vertical)? };
-    ff::check_settings(&to, cal.offset_limit_nv())?;
+    w.filter.coupling.check(&to, cal.offset_limit_nv())?;
     Ok((to, cal))
 }
 
@@ -1065,7 +1090,7 @@ mod tests {
         super::super::Want {
             chans: Vec::new(),
             tdiv: 200e-6,
-            trig: super::super::Trig { ch: 4, level: 0.0, slope: oos_hal::mho::tpu::Slope::Rising },
+            trig: super::super::Trig { ch: 4, level: 0.0, slope: Slope::Rising, filter: ff::EdgeFilter::default() },
             peak: false,
             depth: Some((5e6, 10_000)),
             la: None,
@@ -1173,6 +1198,7 @@ mod tests {
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
             slope: Slope::Rising,
+            filter: ff::EdgeFilter::default(),
             scale_nv: Some(ff::SCALE_NV),
             offset_nv,
             level_nv,
@@ -1244,6 +1270,7 @@ mod tests {
             w.chans[0].vertical.offset = -0.02;
             w.chans[0].vertical.bw_mhz = 20;
             w.chans[0].vertical.ac = true;
+            w.trig.filter = ff::EdgeFilter { coupling: ff::EdgeCoupling::Ac, noise_reject: true };
         }
         let at = io.log.len();
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
@@ -1251,6 +1278,7 @@ mod tests {
             io.log[at..].iter().position(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN == 0).unwrap();
         let change = io.log[at..].iter().position(|x| x.0 == 'a').unwrap();
         assert!(stop < change);
+        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x8003));
         assert!(!io.afe.is_empty() && io.afe.iter().all(|a| a.0 == 0));
         assert_eq!(o.scope.s1004 & ff::spu::FILTER_FLAGS, 0x0030_0000);
         let second = lock(&out).frame.clone();
@@ -1275,7 +1303,9 @@ mod tests {
             "apply fine delays once, at the new rate"
         );
         assert_eq!(writes(&io, ff::spu::RATE).last(), Some(&0x8004));
-        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800c));
+        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800f), "same coupling, a different source");
+        assert_eq!(writes(&io, ff::trig::LEVEL_A[3]).last().unwrap() & 0xffff, 0x8000);
+        assert_eq!(writes(&io, 0x2004).last().unwrap() & 0xffff, 0x8000, "CH1's dormant comparator is centred");
         assert_eq!(o.scope.mask(), ff::PAIR_MASK);
         assert_eq!(lock(&out).frame.ch, second.ch);
         lock(&out).want.as_mut().unwrap().chans[1].fifty = true;
@@ -1813,6 +1843,35 @@ mod tests {
         let arm = writes.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
         assert!(mode < arm);
         assert_eq!(o.slope, Slope::Falling);
+    }
+
+    #[test]
+    fn filter_change_stops_an_armed_capture_before_writing_levels() {
+        let w = want_at(false, 0.02, 0.0);
+        let out = shared(w.clone());
+        let mut next = w;
+        next.trig.filter = ff::EdgeFilter { coupling: ff::EdgeCoupling::Ac, noise_reject: true };
+        // The AC comparator still accepts a zero crossing with the waveform offset beyond 4.5 divisions.
+        next.chans[0].vertical.offset = 0.3;
+        let mut b = Board { never: true, ..Default::default() };
+        let mut o = own();
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
+        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(!o.busy && writes(&b, ff::trig::IIR).is_empty());
+        b.never = false;
+        b.ready = 1;
+        let at = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let events = &b.log[at..];
+        let iir = events.iter().position(|&e| e == ('w', ff::trig::IIR, 0x800f)).unwrap();
+        let a = events
+            .iter()
+            .position(|&(op, r, w)| op == 'w' && r == ff::trig::LEVEL_A[3] && w & 0xffff == 0x8000)
+            .unwrap();
+        let arm = events.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        assert!(iir < a && a < arm);
+        assert_eq!(o.settings.offset_nv, 300_000_000);
     }
 
     /// The board, and the screen pressing STOP at a given look at the gate.

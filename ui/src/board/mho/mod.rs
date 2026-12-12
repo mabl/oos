@@ -79,6 +79,8 @@ pub struct Trig {
     pub ch: usize,
     pub level: f64,
     pub slope: oos_hal::mho::tpu::Slope,
+    /// Only the own acquisition path programs these settings.
+    pub filter: oos_hal::mho::first_frame::EdgeFilter,
 }
 
 /// Generator 1 as the acquisition thread sets it (`units`): on, Hz, Vpp, offset in V, wave shape (`AFG_WAVES`), duty
@@ -142,6 +144,10 @@ impl Board for Mho {
                     crate::model::Slope::Rise => oos_hal::mho::tpu::Slope::Rising,
                     crate::model::Slope::Fall => oos_hal::mho::tpu::Slope::Falling,
                     crate::model::Slope::Either => oos_hal::mho::tpu::Slope::Either,
+                },
+                filter: oos_hal::mho::first_frame::EdgeFilter {
+                    coupling: edge_coupling(m.trig_coupling()),
+                    noise_reject: m.trig_nrej,
                 },
             },
             peak: m.acq == AcqMode::Peak,
@@ -482,8 +488,8 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); a depth of 1k,
 /// 10k, 100k or 1M points, a time base that `first_frame::view` covers at it, the position within its limit
 /// (`first_frame::delay_limit_fs`: the trigger point on the screen; the thread takes it in whole sample periods),
-/// Normal acquisition; an edge trigger on CH4, DC, its level within 4.5 divisions of the screen's centre
-/// (`first_frame::level_limits`), noise rejection off, the shortest holdoff; the logic analyser off. Sets every setting
+/// Normal acquisition; an edge trigger on an acquired channel, its level within 4.5 divisions of the screen's centre
+/// (`first_frame::level_limits`), the shortest holdoff; the logic analyser off. Sets every unsupported setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; another depth, Auto among
 /// them, to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
@@ -505,7 +511,7 @@ fn own_target_from(
     channel: usize,
     pair: bool,
 ) -> Vec<&'static str> {
-    use crate::model::{tscales, TrigCoup, TrigType};
+    use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
     let mut pin = |differs: bool, what: &'static str| {
@@ -533,9 +539,14 @@ fn own_target_from(
         if selected {
             let (offset, scale, probe) = hold_vertical(k, limits[usize::from(pair && c == ff::CHANNEL)], &mut pin);
             if c == m.trig_src {
-                let (lo, hi) = ff::level_limits(offset, scale);
+                let (lo, hi) = edge_coupling(m.trig_coup).level_limits(offset, scale);
                 let level = screen_nv(m.trig_level as f64 / probe);
-                if pin(!(lo..=hi).contains(&level), "the trigger level beyond 4.5 divisions of the screen's centre") {
+                let why = if m.trig_coup == crate::model::TrigCoup::Ac {
+                    "the AC trigger level beyond 4.5 divisions of zero"
+                } else {
+                    "the trigger level beyond 4.5 divisions of the screen's centre"
+                };
+                if pin(!(lo..=hi).contains(&level), why) {
                     m.trig_level = (level.clamp(lo, hi) as f64 / 1e9 * probe) as f32;
                 }
             }
@@ -578,12 +589,6 @@ fn own_target_from(
     if pin(m.trig_type != TrigType::Edge, "the trigger type") {
         m.trig_type = TrigType::Edge;
     }
-    if pin(m.trig_coup != TrigCoup::Dc, "the trigger coupling") {
-        m.trig_coup = TrigCoup::Dc;
-    }
-    if pin(m.trig_nrej, "noise rejection") {
-        m.trig_nrej = false;
-    }
     if pin(m.holdoff > 8e-9, "the holdoff") {
         m.holdoff = 0.0;
     }
@@ -591,6 +596,17 @@ fn own_target_from(
         m.la.on = false;
     }
     back
+}
+
+fn edge_coupling(coupling: crate::model::TrigCoup) -> oos_hal::mho::first_frame::EdgeCoupling {
+    use crate::model::TrigCoup;
+    use oos_hal::mho::first_frame::EdgeCoupling;
+    match coupling {
+        TrigCoup::Dc => EdgeCoupling::Dc,
+        TrigCoup::Ac => EdgeCoupling::Ac,
+        TrigCoup::LfReject => EdgeCoupling::LfReject,
+        TrigCoup::HfReject => EdgeCoupling::HfReject,
+    }
 }
 
 fn hold_vertical(
@@ -734,6 +750,7 @@ mod tests {
         m.trig_type = TrigType::Pulse;
         m.slope = Slope::Fall;
         m.trig_coup = TrigCoup::HfReject;
+        m.trig_nrej = true;
         m.acq = AcqMode::Peak;
         m.la.on = true;
         let back = own_target(&mut m, None);
@@ -741,13 +758,14 @@ mod tests {
             "CH2",
             "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)",
             "the trigger type",
-            "the trigger coupling",
             "the acquisition mode",
             "the logic analyser",
         ] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
         }
         assert_eq!(m.slope, Slope::Fall);
+        assert_eq!(m.trig_coupling(), TrigCoup::HfReject);
+        assert!(m.trig_nrej);
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }

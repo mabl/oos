@@ -216,7 +216,7 @@ impl Scope {
     pub fn pair_trigger(
         &mut self,
         io: &mut impl Io,
-        (source, slope, settings): (AnalogChannel, Slope, &Settings),
+        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
         h: &Horizontal,
         waves: [Wave; 2],
         sweep: Sweep,
@@ -228,15 +228,20 @@ impl Scope {
         let lane = route.wire_lane(source).expect("active trigger");
         let v = view_for(h, true)?;
         check_before(&self.fpga, &[])?;
-        let (a, b) = levels(settings, waves[lane].0.effective);
+        let (a, b) = filter.levels(settings[lane], waves[lane].0.effective);
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
+            // The previous bank is dormant, not cleared: restore its default edge words at its own vertical setting.
+            if q.s.channel() != source && q.s.edge_filter != EdgeFilter::default() {
+                let prev = 1 - lane;
+                let (old_a, old_b) = EdgeFilter::default().levels(settings[prev], waves[prev].0.effective);
+                q.levels(old_a, old_b);
+            }
             q.s.shape = route;
+            q.s.edge_filter = filter;
             q.levels(a, b);
             q.edge(slope);
-            q.s.s208c =
-                (q.s.s208c & trig::IIR_KEEP) | trig::iir(trig::IIR_DC, source.index() as u32, trig::IIR_COEFFICIENT);
-            q.w(trig::IIR, q.s.s208c);
+            q.edge_iir();
             q.configuration(&v, waves[0], Some(waves[1]), inversion);
             q.scu(sweep, v.h.timebase_fs);
         });

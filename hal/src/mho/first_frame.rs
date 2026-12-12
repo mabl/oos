@@ -61,6 +61,8 @@ pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
 
+mod edge;
+pub use edge::{EdgeCoupling, EdgeFilter};
 mod pair;
 mod shape;
 use pair::{pair_filter_mask, pair_filters};
@@ -265,11 +267,9 @@ pub fn noise_delta(scale: i64, width: f32) -> i64 {
 }
 
 /// The level words of the setting's edge with the waveform gain's effective gain `gain`: centred on the level plus the
-/// offset (the comparator compares codes, whose ground the offset moves), noise rejection off, at the setting's scale.
+/// offset (the comparator compares codes, whose ground the offset moves), with the default DC filter and noise off.
 pub fn levels(s: &Settings, gain: f64) -> (u32, u32) {
-    let centre = s.level_nv.wrapping_add(s.offset_nv);
-    let scale = s.vertical.scale_nv;
-    level_words(centre, noise_delta(scale, NOISE_OFF_DIV), scale, gain)
+    EdgeFilter::default().levels(s, gain)
 }
 
 /// The trigger level's range at the offset `offset_nv` and the scale `scale_nv`, nV at the input: `LEVEL_LIMIT_TENTHS`
@@ -283,27 +283,7 @@ pub fn level_limits(offset_nv: i64, scale_nv: i64) -> (i64, i64) {
 /// `Cal::offset_limit_nv`, or before the records are read `nominal_offset_limit_nv`), the level within `level_limits`
 /// of that offset and scale. Err names the limit (the setting's values, no unit data).
 pub fn check_settings(s: &Settings, limit_nv: i64) -> Result<(), String> {
-    let scale = s.vertical.scale_nv;
-    if !on_grid(scale) {
-        return Err(format!(
-            "the scale {} mV/div is not on the 1 MOhm grid (1 mV/div to 10 V/div)",
-            scale as f64 / 1e6
-        ));
-    }
-    if s.offset_nv.unsigned_abs() > limit_nv as u64 {
-        return Err(format!("the offset is beyond ±{} mV at {} mV/div", limit_nv / 1_000_000, scale as f64 / 1e6));
-    }
-    let (lo, hi) = level_limits(s.offset_nv, scale);
-    if !(lo..=hi).contains(&s.level_nv) {
-        return Err(format!(
-            "the trigger level is outside {} to {} mV at the offset {} mV (4.5 divisions either side of the screen's \
-             centre)",
-            lo as f64 / 1e6,
-            hi as f64 / 1e6,
-            s.offset_nv as f64 / 1e6
-        ));
-    }
-    Ok(())
+    EdgeCoupling::Dc.check(s, limit_nv)
 }
 
 /// The front-end register of the offset DAC, written whole.
@@ -995,6 +975,8 @@ pub struct Report {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub shape: AcquisitionShape,
+    /// The edge settings that produced the active source's comparator words.
+    pub edge_filter: EdgeFilter,
     pub fpga: Fpga,
     pub s1004: u32,
     pub s1080: u32,
@@ -1130,9 +1112,7 @@ impl<I: Io> Seq<'_, I> {
         self.levels(a, b);
         self.edge(crate::mho::tpu::Slope::Rising);
         self.w(trig::MODE, self.s.s205c);
-        self.s.s208c = (self.s.s208c & trig::IIR_KEEP)
-            | trig::iir(trig::IIR_DC, self.s.channel().index() as u32, trig::IIR_COEFFICIENT);
-        self.w(trig::IIR, self.s.s208c);
+        self.edge_iir();
         self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_TYPE_FIELD) | HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
         self.w(trig::HOLDOFF, self.s.s2088);
         let q = HOLDOFF_FS / CLOCK_CYCLE_FS;
@@ -1144,7 +1124,7 @@ impl<I: Io> Seq<'_, I> {
         self.auto(sweep, timebase_fs);
     }
 
-    /// CH4 analog edge configuration with DC trigger coupling, as the stock system sets it.
+    /// Analog edge routing with the current trigger coupling, as the stock system sets it.
     fn edge(&mut self, slope: crate::mho::tpu::Slope) {
         use crate::mho::tpu::Slope;
         let rising = slope == Slope::Rising;
@@ -1160,8 +1140,7 @@ impl<I: Io> Seq<'_, I> {
         for o in trig::ENGINE_B_TIMES {
             self.w(o, 0);
         }
-        self.s.s205c &= !trig::PROCESSING_BYPASS;
-        self.w(trig::MODE, self.s.s205c);
+        self.edge_bypass();
         let ca = 2 * self.s.channel().index() as u32;
         let cb = ca + 1;
         let rise = trig::source(ca, trig::BANK_A_QUALIFIER, cb, trig::BANK_B_QUALIFIER);
@@ -1541,7 +1520,7 @@ impl Scope {
         self.shape.is_pair()
     }
 
-    /// Change the CH4 edge slope with no capture armed. Trigger coupling remains DC.
+    /// Change the edge slope with no capture armed, retaining the current trigger coupling and levels.
     pub fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
         self.with(io, |s| s.edge(slope));
     }
@@ -1676,9 +1655,9 @@ impl Scope {
         if dac.key != s.vertical.scale_nv {
             return Err("the offset DAC's record is not of the setting's scale".into());
         }
-        check_settings(s, dac.limit_nv())?;
+        self.edge_filter.coupling.check(s, dac.limit_nv())?;
         let code = dac.code(s.offset_nv);
-        let (a, b) = levels(s, gain);
+        let (a, b) = self.edge_filter.levels(s, gain);
         self.with(io, |q| {
             q.bracketed(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])?;
             q.levels(a, b);
@@ -1695,8 +1674,8 @@ impl Scope {
         limit_nv: i64,
         s: &Settings,
     ) -> Result<(u32, u32), String> {
-        check_settings(s, limit_nv)?;
-        let (a, b) = levels(s, gain);
+        self.edge_filter.coupling.check(s, limit_nv)?;
+        let (a, b) = self.edge_filter.levels(s, gain);
         self.with(io, |q| q.levels(a, b));
         Ok((a, b))
     }
@@ -1734,6 +1713,20 @@ impl Scope {
         (from, from_cal): (&Settings, &Cal),
         (to, to_cal): (&Settings, &Cal),
     ) -> Result<(), String> {
+        let filter = if channel == self.channel() { self.edge_filter } else { EdgeFilter::default() };
+        self.change_channel_filtered(io, channel, afe, (from, from_cal), (to, to_cal, filter))
+    }
+
+    /// Apply a vertical change in the destination trigger's coordinates. The caller follows with the trigger update
+    /// if its source or filter changed; it alone refreshes the comparator words in that case.
+    pub fn change_channel_filtered(
+        &mut self,
+        io: &mut impl Io,
+        channel: SingleChannel,
+        afe: &mut [u16; 0x40],
+        (from, from_cal): (&Settings, &Cal),
+        (to, to_cal, filter): (&Settings, &Cal, EdgeFilter),
+    ) -> Result<(), String> {
         let lane = self
             .shape
             .wire_lane(channel)
@@ -1745,7 +1738,7 @@ impl Scope {
         if to_cal.selection.key_nv != vt.scale_nv || (to_cal.selection.selector == 2) != (vt.band == Band::Limit20) {
             return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
         }
-        check_settings(to, to_cal.offset_limit_nv())?;
+        filter.coupling.check(to, to_cal.offset_limit_nv())?;
         let dac = OffsetDac::of(to_cal).code(to.offset_nv);
         let mut s = *afe;
         let mut ops = if vf.scale_nv != vt.scale_nv || vf.band != vt.band {
@@ -1762,9 +1755,10 @@ impl Scope {
         check_before(&self.fpga, &ops)?;
         let w_from = wpu_of(from_cal.record.gain, vf.coupling, from.offset_nv, vf.scale_nv);
         let w_to = wpu_of(to_cal.record.gain, vt.coupling, to.offset_nv, vt.scale_nv);
-        let (a, b) = levels(to, w_to.effective);
+        let (a, b) = filter.levels(to, w_to.effective);
         let dac_written = ops.iter().any(|o| matches!(o, AfeOp::Write(OFFSET_DAC, _)));
-        let level_words = dac_written || (a, b) != levels(from, w_from.effective);
+        let old_filter = if channel == self.channel() { self.edge_filter } else { EdgeFilter::default() };
+        let level_words = filter == old_filter && (dac_written || (a, b) != filter.levels(from, w_from.effective));
         self.with(io, |q| {
             q.bracketed_for(channel, &ops)?;
             if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
@@ -2648,6 +2642,63 @@ mod tests {
         assert_eq!((s.s201c, s.s2034, s.s205c, s.s1004), (0xaa4706, 0xaa4706, 0x140, 0x04004000));
     }
 
+    #[test]
+    fn edge_filters_program_the_selected_bank_and_preserve_shared_fields() {
+        let s = Settings {
+            offset_nv: 5_000_000,
+            level_nv: 0,
+            vertical: Vertical { scale_nv: 10_000_000, ..FIRST },
+            ..settings()
+        };
+        use EdgeCoupling::*;
+        for (i, bank) in [0x2004, 0x200c, 0x20b8, 0x20c0].into_iter().enumerate() {
+            let mut scope = Scope {
+                shape: AcquisitionShape::Single(SingleChannel::from_index(i).unwrap()),
+                s205c: 0x8000_0041,
+                s208c: 0xabcc_0000,
+                ..Scope::default()
+            };
+            for (coupling, selector) in [(Ac, 3), (LfReject, 2), (HfReject, 1), (Dc, 0)] {
+                let mut io = Board::default();
+                scope.set_edge_filter(&mut io, EdgeFilter { coupling, noise_reject: false }, &s, 1.0);
+                let (a, b) = if coupling == Ac { (0x7736_8000, 0x8000_88ca) } else { (0x85dc_8ea6, 0x8ea6_9770) };
+                let bypass = if coupling == Dc { 0 } else { 0x1000 };
+                assert_eq!(
+                    io.log,
+                    [
+                        ('w', 0x205c, 0x8000_0041 | bypass),
+                        ('w', 0x208c, 0xabcc_8000 | (i as u32) << 2 | selector),
+                        ('w', bank, a),
+                        ('w', bank + 4, b),
+                    ]
+                );
+                scope.slope(&mut io, crate::mho::tpu::Slope::Either);
+                assert_eq!(scope.s205c, 0x8000_0041 | bypass);
+                assert_eq!(writes_to(&io, 0x208c).len(), 1);
+                assert_eq!(writes_to(&io, bank), [a]);
+            }
+        }
+    }
+
+    #[test]
+    fn noise_changes_only_the_hysteresis_pairs_including_the_small_scales() {
+        let mut io = Board::default();
+        let mut scope = Scope { shape: AcquisitionShape::Single(AnalogChannel::Ch4), ..Scope::default() };
+        for (scale_nv, off, on) in
+            [(1_000_000, 7500, 7500), (1_500_000, 7500, 7500), (2_000_000, 3750, 5250), (10_000_000, 2250, 5250)]
+        {
+            let s = Settings { vertical: Vertical { scale_nv, ..FIRST }, ..settings() };
+            for (noise_reject, codes) in [(true, on), (false, off)] {
+                io.log.clear();
+                scope.set_edge_filter(&mut io, EdgeFilter { noise_reject, ..EdgeFilter::default() }, &s, 1.0);
+                assert_eq!(
+                    io.log,
+                    [('w', 0x20c0, (0x8000 - codes) << 16 | 0x8000), ('w', 0x20c4, 0x8000 << 16 | (0x8000 + codes)),]
+                );
+            }
+        }
+    }
+
     fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
@@ -2995,7 +3046,13 @@ mod tests {
         let at = io.log.len();
         let waves = [(wpu(a.record.gain), s1.vertical.band), (wpu(b.record.gain), s4.vertical.band)];
         scope
-            .pair_trigger(&mut io, (SingleChannel::Ch4, crate::mho::tpu::Slope::Rising, &s4), &h, waves, s1.sweep)
+            .pair_trigger(
+                &mut io,
+                (SingleChannel::Ch4, crate::mho::tpu::Slope::Rising, EdgeFilter::default(), [&s1, &s4]),
+                &h,
+                waves,
+                s1.sweep,
+            )
             .unwrap();
         assert_eq!(scope.s201c & trig::SOURCE, 0x4706);
         assert_eq!(scope.s208c & !trig::IIR_KEEP, 0x800c);
@@ -3028,7 +3085,15 @@ mod tests {
         for (fs, source, rate, ctrl, low, delay) in vectors {
             let h = Horizontal { timebase_fs: fs, ..FIRST_HORIZONTAL };
             let mut io = Board::default();
-            let v = scope.pair_trigger(&mut io, (source, Slope::Rising, &settings), &h, waves, Sweep::Normal).unwrap();
+            let v = scope
+                .pair_trigger(
+                    &mut io,
+                    (source, Slope::Rising, EdgeFilter::default(), [&settings; 2]),
+                    &h,
+                    waves,
+                    Sweep::Normal,
+                )
+                .unwrap();
             assert_eq!((v.rate, v.memory_start, v.post_fine), (rate, 0, 0));
             let timing = io
                 .log
