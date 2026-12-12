@@ -5,11 +5,12 @@
 (docs/install-usb.md).
 
     boot/build-gel.py        -> boot/out/DHO800_DHO900_OOS_Install.GEL
+    boot/build-gel.py --package P.oosupd --tool oos-update --out DIR_OR_FILE   (other places, e.g. a package build)
 
 From boot/out/oos-dev.oosupd and oos-update, as boot/build-dev-image.sh leaves them. The stock update takes any gzip tar
 whose name ends in .GEL and holds DHO800_DHO900, unpacks it and runs its shell/do_extract.sh.
 """
-import gzip, io, os, sys, tarfile
+import argparse, gzip, io, os, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,6 +39,14 @@ def folder(t, name):
 
 
 def main():
+    global PKG, TOOL, OUT
+    ap = argparse.ArgumentParser(description="the stock updater's install file of an OOS update package")
+    ap.add_argument("--package", default=PKG, help="the signed update package (.oosupd)")
+    ap.add_argument("--tool", default=TOOL, help="oos-update for the scope (aarch64)")
+    ap.add_argument("--out", default=OUT, help="output file, or a directory for the standard name")
+    a = ap.parse_args()
+    PKG, TOOL = a.package, a.tool
+    OUT = os.path.join(a.out, os.path.basename(OUT)) if os.path.isdir(a.out) else a.out
     for p in (PKG, TOOL):
         if not os.path.exists(p):
             sys.exit(f"missing {p}: run boot/build-dev-image.sh first")
