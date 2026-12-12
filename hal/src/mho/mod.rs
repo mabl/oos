@@ -53,6 +53,7 @@ pub mod horizontal;
 pub mod la;
 pub mod lmk04826;
 pub mod lock;
+pub mod pulse_width;
 pub mod range;
 pub mod recipe;
 pub mod settings;
