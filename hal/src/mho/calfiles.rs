@@ -118,6 +118,93 @@ pub struct Checked<'a> {
     pub trailing: usize,
 }
 
+/// One interleave correction, as sent to the FPGA's three 16-bit data ports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrayCorrection {
+    pub gain: u16,
+    pub offset1: u16,
+    pub offset2: u16,
+}
+
+/// Stock's nominal unity gain (Q14) and zero offsets when the input has no
+/// calibration stream. These still go through the ordinary slot upload.
+const NO_STRAY_CALIBRATION: StrayCorrection = StrayCorrection { gain: 0x4000, offset1: 0, offset2: 0 };
+
+pub const STRAY_UNCORRECTED: &str = "interleave uncorrected: no Stray calibration on this unit";
+
+/// Interleave coefficients for one physical input, either from a checked
+/// stream or stock's no-calibration state. Only the 1 MΩ classes are used.
+#[derive(Debug)]
+pub struct StrayTable {
+    input: super::first_frame::AnalogChannel,
+    uncorrected: bool,
+    high_impedance: [[StrayCorrection; 16]; 11],
+}
+
+impl StrayTable {
+    pub fn file_name(input: super::first_frame::AnalogChannel) -> &'static str {
+        ["AdcStray0.hex", "AdcStray1.hex", "AdcStray2.hex", "AdcStray3.hex"][input.index()]
+    }
+
+    pub fn from_stream(input: super::first_frame::AnalogChannel, bytes: &[u8]) -> Result<Self, Error> {
+        let name = Self::file_name(input);
+        let file = FILES.iter().find(|f| f.name == name).expect("known Stray stream");
+        let payload = check(file, bytes)?.payload;
+        let high_impedance = std::array::from_fn(|class| {
+            std::array::from_fn(|label| {
+                let at = class * 0xc0 + label * 4;
+                // Stock sends the low halfword of each little-endian 32-bit field.
+                let word = |field| u16::from_le_bytes(crate::bytes_at(payload, at + field));
+                StrayCorrection { gain: word(0), offset1: word(0x40), offset2: word(0x80) }
+            })
+        });
+        Ok(Self { input, uncorrected: false, high_impedance })
+    }
+
+    /// There is no default-directory lookup. An absent file selects stock's
+    /// no-calibration values. Its cleared per-input flag does not gate the
+    /// upload; whether it has another consumer is unknown.
+    pub fn read(input: super::first_frame::AnalogChannel, dir: &std::path::Path) -> Result<Self, String> {
+        use std::{
+            fs,
+            io::{ErrorKind, Read},
+        };
+
+        let path = dir.join(Self::file_name(input));
+        let message = |error: &dyn std::fmt::Display| format!("{}: {error}", Self::file_name(input));
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == ErrorKind::NotFound) =>
+            {
+                return Ok(Self { input, uncorrected: true, high_impedance: [[NO_STRAY_CALIBRATION; 16]; 11] });
+            }
+            Err(error) => return Err(message(&error)),
+        };
+        // Unlike stock, never apply a rejected stream: an interrupted read or
+        // bad payload CRC can leave stock's destination partially overwritten.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| message(&error))?;
+        Self::from_stream(input, &bytes).map_err(|error| message(&error))
+    }
+
+    pub const fn input(&self) -> super::first_frame::AnalogChannel {
+        self.input
+    }
+
+    pub const fn uncorrected(&self) -> bool {
+        self.uncorrected
+    }
+
+    pub fn high_impedance(&self, scale_nv: i64) -> &[StrayCorrection; 16] {
+        const SCALE_CEILINGS_MV: [i64; 11] = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
+        let class =
+            SCALE_CEILINGS_MV.iter().position(|&mv| scale_nv <= mv * 1_000_000).unwrap_or(SCALE_CEILINGS_MV.len() - 1);
+        &self.high_impedance[class]
+    }
+}
+
 /// Checks the bytes `d` of `f`'s file. The container is the DHO800/DHO900's (`dho::calfile::parse` checks it); the
 /// stock system expects a size for each file, which OOS checks first.
 pub fn check<'a>(f: &File, d: &'a [u8]) -> Result<Checked<'a>, Error> {
@@ -253,6 +340,70 @@ mod tests {
     fn synthetic(f: &File) -> Vec<u8> {
         let p: Vec<u8> = (0..f.payload).map(|i| (i * 7 % 251) as u8).collect();
         build(&p, (2026, 12, 6, 12, 0, 0))
+    }
+
+    #[test]
+    fn only_a_missing_stray_stream_uses_the_no_calibration_values() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let dir = std::env::temp_dir().join(format!("oos-mho-stray-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for ch in 0..4 {
+            let input = super::super::first_frame::AnalogChannel::from_index(ch).unwrap();
+            let name = StrayTable::file_name(input);
+            let path = dir.join(name);
+            let absent = StrayTable::read(input, &dir).unwrap();
+            assert_eq!(absent.input(), input);
+            assert!(absent.uncorrected());
+            for mv in [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000] {
+                assert_eq!(
+                    absent.high_impedance(mv * 1_000_000),
+                    &[StrayCorrection { gain: 0x4000, offset1: 0, offset2: 0 }; 16]
+                );
+            }
+            symlink("does-not-exist", &path).unwrap();
+            assert!(StrayTable::read(input, &dir).is_err(), "a broken symlink is present, not absent");
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, []).unwrap();
+            assert!(StrayTable::read(input, &dir).unwrap_err().starts_with(name));
+            let mut stream = synthetic(file(name));
+            fs::write(&path, &stream).unwrap();
+            let valid = StrayTable::read(input, &dir).unwrap();
+            assert!(!valid.uncorrected());
+            assert_ne!(valid.high_impedance(5_000_000), absent.high_impedance(5_000_000));
+            stream[PREFIX] ^= 1;
+            fs::write(&path, &stream).unwrap();
+            assert!(StrayTable::read(input, &dir).unwrap_err().contains("payload CRC"));
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stray_checks_the_stream_and_decodes_each_input_class_and_field() {
+        use super::super::first_frame::AnalogChannel;
+        for ch in 0..4 {
+            let input = AnalogChannel::from_index(ch).unwrap();
+            let p: Vec<u8> =
+                (0..19 * 48).flat_map(|i| (0xa5a5_0000u32 | (ch as u32) << 12 | i).to_le_bytes()).collect();
+            let mut stream = build(&p, (2026, 12, 6, 12, 0, 0));
+            let table = StrayTable::from_stream(input, &stream).unwrap();
+            assert_eq!(table.input(), input);
+            assert_eq!(
+                StrayTable::file_name(input),
+                ["AdcStray0.hex", "AdcStray1.hex", "AdcStray2.hex", "AdcStray3.hex"][ch]
+            );
+            for (class, mv) in [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000].into_iter().enumerate() {
+                for (label, slot) in table.high_impedance(mv * 1_000_000).iter().enumerate() {
+                    let gain = (ch * 4096 + class * 48 + label) as u16;
+                    assert_eq!(*slot, StrayCorrection { gain, offset1: gain + 16, offset2: gain + 32 });
+                }
+            }
+            assert_eq!(table.high_impedance(5_000_001), table.high_impedance(10_000_000));
+            assert!(StrayTable::from_stream(input, &stream[..stream.len() - 1]).is_err());
+            stream[PREFIX] ^= 1;
+            assert!(matches!(StrayTable::from_stream(input, &stream), Err(Error::PayloadCrc)));
+        }
     }
 
     #[test]
