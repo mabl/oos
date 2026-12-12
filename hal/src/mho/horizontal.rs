@@ -17,7 +17,7 @@
 //! that is 2 µs/div to 20 ms/div; the other depths shift the range by their factor (1k from 200 ns/div, 1M from
 //! 200 µs/div), less the time bases whose substituted rate gives no whole number of samples per pixel.
 
-use super::first_frame::{auto_ticks, CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
+use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 
 /// Lane mode 1's maximum rate and lane count on the series 900 (CH4 alone).
 pub const LANE_MAX_RATE: u64 = 4_000_000_000;
@@ -65,6 +65,16 @@ pub const READ_MAX: usize = crate::dho::bus::MAX_READ;
 /// The time bases a screen's value may name: the 1-2-5 grid from 1 ns/div to 1000 s/div (fs/div).
 pub const TIMEBASE_MIN_FS: i64 = 1_000_000;
 pub const TIMEBASE_MAX_FS: i64 = 1_000_000_000_000_000_000;
+
+/// The AUTO interval and timeout in timer ticks. Limit before multiplying: 20 divisions can overflow signed
+/// femtoseconds on the slow end of the grid, but the stock curve stops rising at one second of span.
+pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
+    let span = timebase_fs.clamp(0, 50_000_000_000_000) * 20;
+    let interval = (span / 2).max(5_000_000_000_000).max(holdoff_fs);
+    let timeout = span.max(200_000_000_000_000);
+    let ticks = |fs| u32::try_from(fs / CLOCK_CYCLE_FS).unwrap_or(u32::MAX);
+    (ticks(interval), ticks(timeout))
+}
 
 /// CH4's horizontal setting: the time base (fs/div, a step of the 1-2-5 grid), the explicit depth (points) and the
 /// horizontal position (fs: the time at the screen's centre relative to the trigger, positive shows more after it).
@@ -454,6 +464,27 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_timers_match_the_wide_curve_across_the_grid() {
+        let boundaries = [500_000_000_000, 10_000_000_000_000, 50_000_000_000_000];
+        for fs in timebase_grid().chain(boundaries.into_iter().flat_map(|x| [x - 1, x, x + 1])) {
+            for holdoff in [HOLDOFF_FS, 5_000_000_000_000, 990_000_000_000_000] {
+                let span = (i128::from(fs) * 20).min(1_000_000_000_000_000);
+                let ticks = |fs: i128| u32::try_from(fs / i128::from(CLOCK_CYCLE_FS)).unwrap();
+                assert_eq!(
+                    auto_ticks(fs, holdoff),
+                    (
+                        ticks((span / 2).max(5_000_000_000_000).max(i128::from(holdoff))),
+                        ticks(span.max(200_000_000_000_000))
+                    )
+                );
+            }
+        }
+        let slow = 500_000_000_000_000_000;
+        assert_eq!(auto_ticks(slow, HOLDOFF_FS), (125_000_000, 250_000_000));
+        assert!(view(&Horizontal { timebase_fs: slow, ..FIRST_HORIZONTAL }).is_err());
+    }
+
     use super::*;
 
     #[test]

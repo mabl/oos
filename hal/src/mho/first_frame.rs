@@ -177,14 +177,6 @@ pub fn fine_code(v: &View, residual: i64) -> u32 {
     (numerator / v.dt) as u32
 }
 
-/// The AUTO interval and timeout in timer ticks.
-pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
-    let span = timebase_fs.wrapping_mul(20).min(1_000_000_000_000_000);
-    let timeout = span.max(200_000_000_000_000);
-    let interval = (span / 2).max(5_000_000_000_000).max(holdoff_fs);
-    ((interval / CLOCK_CYCLE_FS) as u32, (timeout / CLOCK_CYCLE_FS) as u32)
-}
-
 // ---- the unit's calibration (S1's reader)
 
 // ---- vertical arithmetic (sample conversion)
