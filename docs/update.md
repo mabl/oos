@@ -30,8 +30,9 @@ the kept tables are the suspected cause, not a verified one. A kernel started by
 `poll_mode=1` whatever the setting says
 ([fpga-boot.md](protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)).
 
-Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
-`ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
+Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec, restart), `fpgad/src/bin/oos-update.rs`
+(command line), `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start
+count, watcher).
 
 ## What it protects against
 
@@ -122,8 +123,9 @@ made writable again (`reopen`, a remount when that fails for another reason, whi
 the reopen does; only once it may have been closed; after an unclean close the step fails, is reported and `/oos` stays
 read only until the next start, so clearing the handoff fails too), the handoff is
 cleared from the state with the failure as its last event, then, with the FPGA link still up, what was stopped comes
-back: the display subsystem is bound, every link that went down goes up, every route is put back, `/tmp/oos-ui.off`
-is removed and `oos-ui-loop` starts again. The start-up watcher stays stopped, and the update lock is held through
+back: the display subsystem is bound, every link that went down goes up, every route is put back, and oos-ui comes
+back as it ran before: `/tmp/oos-ui.off` is removed unless it was there before the start (oos-ui kept off by hand),
+and `oos-ui-loop` starts again only when it ran then and the marker is removed. The start-up watcher stays stopped, and the update lock is held through
 the way back. With the FPGA link down (or one the board could not stop) the way back ends after the state and the
 scope restarts warm. The watchdog went back to its kicker before the first step (below). Every step is tried, also
 after one before it failed: each failure is written as it happens to the output of `oos-update` (the update job's
@@ -458,6 +460,7 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
 | `oos-update leave` | before another system takes over the card: the state forgets the installed build and the rollback image ([recovery check at start](#recovery-check-at-start)); nothing on the card changes, the boot selection and mode stay; refused while an update is on trial, under way by kexec or cut |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode. A card of our own (U-Boot) has no mode: OOS starts at every power-on, `mode` says so and refuses a change, `status` shows `mode none` and what starts instead of a boot magic, and the GUI leaves out Boot mode, Start OOS again and Back to stock |
+| `oos-update maskrom [--execute]` | restart into the boot ROM's USB download (see "Restart into the mask ROM" below); dry run without `--execute` |
 | `oos-update verify FILE` | signature, release statement and image check, anywhere (`--keys` only here and for card-file tests) |
 | `oos-update pack ...`, `keygen` | host side; `pack --release vX.Y.Z --attestation SHA256 --release-key FILE` adds the release statement |
 
@@ -560,6 +563,27 @@ cut event.
 
 Host-tested only, not yet verified on hardware. Learned from the behaviour of the fork's start-up reconciliation
 (yottabytesolutions/oos, v0.2.2); there the same check also follows a device tree its installer changes.
+
+## Restart into the mask ROM
+
+`oos-update maskrom --execute` restarts the scope into the RK3399 boot ROM's USB download ("maskrom"), where a computer
+on the rear USB device port starts an image from RAM (a development build, a recovery tool) without the card being
+changed. It asks the kernel for the reboot mode `maskrom` (`reboot(2)` with `LINUX_REBOOT_CMD_RESTART2`,
+`hal/src/update/restart.rs`): the kernel's reboot-mode driver writes the mode's number from the device tree into the
+register the boot chain reads after the reset. The kernel takes a name it does not know as an ordinary restart, so the
+command refuses unless the running kernel lists `maskrom` in `/sys/class/reboot-mode/*/reboot_modes`; OOS's own kernel
+and device trees name no such mode, so it is for kernels that do (a mainline kernel whose board device tree has
+`mode-maskrom`). It refuses as well while the start-up watcher still judges this start (at most 180 s after it: stopping
+oos-ui would count as a failed start). Before the restart it waits for the update lock when `/oos` is mounted (no
+install, rollback or confirmation writes the card into it), stops oos-ui with rcS's loop and closes `/oos`
+(`oos-data-close close`). A close that fails stops it there, without a restart, and a restart the kernel refuses; both
+reopen `/oos` the way a failed kexec start does (`oos-data-close reopen`, else a remount, either removing the closing
+marks so that oos-usb mounts sticks again), except after an unclean close (a stick only detached), where `/oos` and the
+marks stay as they are until the next start, which reports the close, and the command says so. Either way oos-ui comes
+back as it ran before (rcS's loop again only if it ran, an oos-ui kept off by hand stays off) and this build keeps
+running. Whether the ROM's download is reached depends on the first stage on the card: the boot ROM does not read the
+register itself, a first stage that takes the request returns to the ROM. A power cycle leaves the download. Not yet
+verified on hardware: nothing of this has run on a unit; there is no entry in the GUI.
 
 ## Not covered
 

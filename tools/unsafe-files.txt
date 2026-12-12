@@ -8,6 +8,7 @@ hal/src/dho/bus.rs
 hal/src/dho/gpio.rs
 hal/src/update/card.rs
 hal/src/update/kexec.rs
+hal/src/update/restart.rs
 hal/tests/alloc_batch.rs
 ui/remote/src/announce.rs
 ui/src/board/dho/kernels.rs

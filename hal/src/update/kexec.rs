@@ -379,14 +379,10 @@ mod sys {
     /// Start the loaded kernel. Returns only on failure. The caller has synced and unmounted (the kernel does not);
     /// `last` runs after the final sync, right before the jump (`super::jump`).
     pub fn start(last: impl FnOnce() -> Result<(), String>) -> String {
-        super::jump(
-            || unsafe { libc::sync() },
-            last,
-            || {
-                let r = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
-                format!("reboot(KEXEC) returned {}: {}", r, std::io::Error::last_os_error())
-            },
-        )
+        use super::super::restart;
+        super::jump(restart::sync, last, || {
+            format!("reboot(KEXEC) {}", restart::reboot(libc::LINUX_REBOOT_CMD_KEXEC, None))
+        })
     }
 }
 

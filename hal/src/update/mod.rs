@@ -9,6 +9,7 @@
 //! - `first`: the first install from the running stock system, without opening the scope.
 //! - `kexec`: the trial start of a new image by kexec, before recovery is written.
 //! - `reconcile`: at an ordinary start, the state checked against what `recovery` holds; `oos-update leave`.
+//! - `restart`: the kernel's restart call, also into a boot mode of the board (the mask ROM's USB download).
 //! - here: the state file (/oos/update/state) and the operations `install`, `rollback`, `boot_started`, `judge`,
 //!   `confirm`.
 //!
@@ -35,6 +36,7 @@ pub mod output;
 pub mod pkg;
 pub mod reconcile;
 pub mod release;
+pub mod restart;
 
 pub use card::Card;
 use card::{check_image_for, Region};

@@ -68,8 +68,12 @@ fn quiet() -> Quiet {
         links: vec!["eth0".into(), "usb0".into()],
         routes: vec!["default via 192.0.2.1 dev eth0".into()],
         display: true,
+        ui: LOOPED,
     }
 }
+
+/// oos-ui ran in rcS's loop before the kexec start, as on every ordinary start.
+const LOOPED: UiBefore = UiBefore { off: false, looped: true };
 
 // Break it catches: a way back that ends at its first failure (a link left down, oos-ui never started again), one
 // that drops a failure without a report or with Ok, a report without the step's name, or steps out of today's order
@@ -108,10 +112,26 @@ fn the_way_back_brings_back_only_what_was_stopped() {
         assert!(back.unwrap_err().ends_with("1 of its steps: unload the kernel"));
     }
     // a display left bound and no link down: nothing of them to bring back
-    let q = Quiet { links: Vec::new(), routes: Vec::new(), display: false };
+    let q = Quiet { links: Vec::new(), routes: Vec::new(), display: false, ui: LOOPED };
     let f = Fake::default();
     assert_eq!(back(&f, "failed", true, Some(&q), |_| panic!("nothing failed")), Ok(()));
     assert_eq!(*f.log.borrow(), ["unload", "reopen", "clear failed", "marker", "loop"]);
+}
+
+// Break it catches: a way back that starts oos-ui kept off by hand (`/tmp/oos-ui.off` before the start), or starts
+// rcS's loop where none ran (an oos-ui started by hand, or none)
+#[test]
+fn the_way_back_puts_oos_ui_back_as_it_ran() {
+    for (off, looped, want) in [
+        (true, true, vec!["unload", "reopen", "clear failed"]),
+        (true, false, vec!["unload", "reopen", "clear failed"]),
+        (false, false, vec!["unload", "reopen", "clear failed", "marker"]),
+    ] {
+        let q = Quiet { links: Vec::new(), routes: Vec::new(), display: false, ui: UiBefore { off, looped } };
+        let f = Fake::default();
+        assert_eq!(back(&f, "failed", true, Some(&q), |_| panic!("nothing failed")), Ok(()));
+        assert_eq!(*f.log.borrow(), want, "off {} looped {}", off, looped);
+    }
 }
 
 // Break it catches: a failed warm restart whose notice replaces the one before it (the undo steps that failed no
