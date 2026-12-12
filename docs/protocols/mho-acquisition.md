@@ -1261,10 +1261,40 @@ gates and holds the split-gain candidates for stopped-record verification.
 All 50 Ω choices remain pending separately, including bypass. The
 350 MHz 50 Ω reference also fails the wrap bound at 1 GSa/s.
 
-This is a per-input result, not a plan for the shared FPGA filter enable
-or coefficient banks. The 20 MHz bypass result cannot be applied by
-itself alongside an enabled filter on another input. No new settings
-reach the board or the screen.
+The host `NormalPlan` keeps all four settings, including those for inactive
+inputs. Its first pass selects the Normal reference profile for the settled
+rate and effective analogue path. The second pass selects the adjacent mean
+for a 20 MHz input if another input requested a filter and either belongs
+to the sample mask or the layout uses four lanes. The analogue triplet, vertical
+bank and nominal fine fraction do not change in the second pass. The
+fraction is a reference CPU operand, not a timing correction in OOS.
+
+The loader model visits all four inputs in physical order. Bypass
+changes the shared enable even for an inactive input. Single- and two-lane
+uploads skip inactive inputs; four-lane uploads use each input's physical
+bank, including the inactive fourth slot of a three-input capture.
+An upload requests load, streams 64 entries per selected bank, then
+requests enable. Every control operation requests 64, as does the final
+Normal output-count operation. Single-lane banks repeat every fourth tap;
+two-lane groups use two banks per sampled input, each repeating every
+second tap. Four-lane banks use all taps in order.
+
+Bypass preserves the CPU's pair bank phase. Single- and four-lane writers
+reset it, even when the single writer skips an inactive input. A filtered
+pair requires the first phase and a complete cycle. The plan refuses a
+wrong final enable or a missing bank, including an inactive four-lane bank
+when the shared filter is enabled. It assumes no prior bank contents;
+on interruption the predicted phase and coverage are not evidence of
+accepted state. These are models of stock CPU requests, not verification
+of coefficient placement, completion or sample timing on OOS hardware.
+
+Simulation selects either independently constructed stock-compatible
+taps or explicitly named OOS candidates. Missing taps refuse the complete
+simulation. The 20 MHz companion uses the same adjacent mean for either
+basis. The FIR envelope check accepts neither filtered output nor 50 Ω
+operation; it allows only current 1 MΩ bypass requests, with all four
+explicitly at 20 MHz above 500 MSa/s and only one sampled input at 1 GSa/s.
+Neither the plan nor the envelope check is called by the acquisition path.
 
 ## 6. Measurements
 
