@@ -11,6 +11,9 @@ use crate::mho::{
     horizontal::LaneMode,
 };
 
+mod reference;
+pub use reference::{Candidate, Profile, ReferenceBand};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Model {
     Mho934,
@@ -32,6 +35,8 @@ pub enum Impedance {
 pub enum Request {
     Full,
     Limit20,
+    /// Reference selector only. The own path does not offer this request.
+    Limit200,
     Limit250,
 }
 
@@ -74,6 +79,7 @@ impl Model {
     fn effective(self, impedance: Impedance, request: Request, scale_nv: i64) -> Effective {
         match request {
             Request::Limit20 => Effective::Mhz20,
+            Request::Limit200 => Effective::Mhz200,
             Request::Limit250 if scale_nv <= 200_000 => Effective::Mhz20,
             Request::Limit250 => Effective::Mhz250,
             Request::Full => Effective::from_selector(calfiles::effective_selector(
@@ -118,6 +124,7 @@ impl SpecialRange {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hold {
+    InvalidScale,
     RateNotCovered,
     LaneLayout,
     UnknownHardware,
@@ -234,16 +241,17 @@ impl Effective {
         if rate != 1_000_000_000 {
             return hold(Hold::NeedsDesign);
         }
-        if special == SpecialRange::UnknownHardware && matches!(self, Self::Mhz350 | Self::Mhz500) {
-            return hold(Hold::UnknownHardware);
-        }
-        match (self, special) {
-            (Self::Mhz200, _) => hold(Hold::NeedsHighRateBench),
-            (Self::Mhz250, _) => Status::Held(Hold::NeedsHighRateBench, Some(Design::Limit250)),
-            (Self::Mhz350, _) => Status::Held(Hold::NeedsSplitGainBench, Some(Design::Full350)),
-            (Self::Mhz500, SpecialRange::Special) => Status::Held(Hold::NeedsSplitGainBench, Some(Design::Special500)),
-            (Self::Mhz500, _) => Status::Held(Hold::NeedsHighRateBench, Some(Design::Full500)),
-            _ => unreachable!("other bandwidths were handled before FIR selection"),
+        match reference::profile(self, impedance, special, reference::HighRate::G1)
+            .map(|p| p.and_then(Profile::candidate))
+        {
+            Ok(Some(candidate)) => {
+                let design = candidate.design;
+                let reason =
+                    if design.scaling().is_some() { Hold::NeedsSplitGainBench } else { Hold::NeedsHighRateBench };
+                Status::Held(reason, Some(design))
+            }
+            Ok(None) => hold(Hold::NeedsHighRateBench),
+            Err(reason) => hold(reason),
         }
     }
 }
