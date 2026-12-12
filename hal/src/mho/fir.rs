@@ -6,6 +6,7 @@
 pub mod construction;
 pub mod design;
 mod generated;
+pub mod selection;
 
 pub const TAPS: usize = 64;
 pub const UNITY: i64 = 1 << 22;

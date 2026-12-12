@@ -1193,6 +1193,29 @@ tests cover the constant lattice; a stopped-record A/B and verified
 restoration on each waveform path are required before these choices can be
 offered on the scope.
 
+#### Normal FIR selection
+
+The host map returns the effective analogue triplet and vertical
+calibration bank together with the FIR decision. It first resolves the
+input-referred scale. At or below 0.2 mV/div, Full and 250 MHz become
+20 MHz; above that and at or below 0.5 mV/div, Full becomes 250 MHz.
+Above those overrides, Full uses the model's limit, with 800 or 1000 MHz
+demoted to 500 MHz at 1 MΩ. The 1 MΩ range starts at 1 mV/div, so these
+small-scale overrides do not normally apply to that path.
+
+The special predicate for 350 and 500 MHz at 1 MΩ requires physical
+CH1, at least 2.75 V/div at the input, and a known board code of 3 or
+less. It changes the FIR, not the calibration bank. At 1 GSa/s with one
+lane, the map marks the unity-gain candidates as meeting the design
+gates and holds the split-gain candidates for stopped-record verification.
+All 50 Ω choices remain pending separately, including bypass. The
+350 MHz 50 Ω reference also fails the wrap bound at 1 GSa/s.
+
+This is a per-input result, not a plan for the shared FPGA filter enable
+or coefficient banks. The 20 MHz bypass result cannot be applied by
+itself alongside an enabled filter on another input. No new settings
+reach the board or the screen.
+
 ## 6. Measurements
 
 The stock system computes its measurements on the processor, from the decoded read-out, not in the FPGA. It reads two
