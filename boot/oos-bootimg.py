@@ -8,7 +8,8 @@ Format (see docs/boot.md):
   header page (2048):  "ANDROID!", kernel_size, kernel_addr 0x00280000, ramdisk_size, ramdisk_addr 0x04BF0000,
                        second_size, second_addr 0, tags_addr 0, page_size 2048, header_version 0, os_version 0,
                        name[16], cmdline[512], id[32], extra_cmdline[1024]
-  kernel   uncompressed arm64 Image (text_offset 0), entered at 0x00280000
+  kernel   uncompressed arm64 Image (text_offset 0), entered at 0x00280000; or an x86_64 bzImage, for a virtual
+           machine laid out like a card of our own (it loads the parts itself; the addresses do not apply)
   ramdisk  gzip newc cpio, at 0x04BF0000
   second   Rockchip RSCE container with "rk-kernel.dtb"
   id       SHA-1(kernel, le32 len, ramdisk, le32 len, second, le32 len, header[32:576]), zero-padded to 32 bytes
@@ -118,8 +119,22 @@ def image_id(header, kernel, ramdisk, second):
     return h.digest().ljust(32, b"\0")
 
 
+def is_bzimage(img):
+    """An x86_64 bzImage: the boot protocol's "HdrS" at 0x202 and a 64-bit entry (xloadflags bit 0 at 0x236)."""
+    return img[0x202:0x206] == b"HdrS" and len(img) > 0x236 and img[0x236] & 1 == 1
+
+
 def check_kernel(img, strict=True):
     problems = []
+    if is_bzimage(img):
+        # the same limits as an Image: oos-update checks every image against them
+        if KERNEL_ADDR + len(img) > KERNEL_LIMIT:
+            problems.append(f"bzImage ends at {KERNEL_ADDR + len(img):#x}, past {KERNEL_LIMIT:#x}")
+        if len(img) % 4:
+            problems.append("length not a multiple of 4")
+        if problems and strict:
+            raise SystemExit("kernel: " + "; ".join(problems))
+        return problems
     if img[:2] == b"\x1f\x8b":
         problems.append("gzip-compressed; the loader needs the raw Image")
     if img[0x38:0x3c] != b"ARM\x64":
@@ -206,7 +221,8 @@ def info(path):
     f, k, r, s = parts(blob)
     idok = blob[ID_OFFSET:ID_OFFSET + 32] == image_id(blob[:PAGE], k, r, s)
     print(f"{path}: {len(blob)} bytes (recovery holds {RECOVERY_BYTES})")
-    print(f"  kernel  {f[0]:9d} bytes @ {f[1]:#010x}  {'; '.join(check_kernel(k, strict=False)) or 'arm64 Image ok'}")
+    kind = "x86_64 bzImage" if is_bzimage(k) else "arm64 Image"
+    print(f"  kernel  {f[0]:9d} bytes @ {f[1]:#010x}  {'; '.join(check_kernel(k, strict=False)) or kind + ' ok'}")
     kind = "gzip" if r[:2] == b"\x1f\x8b" else repr(r[:4])
     name = blob[48:64].split(b"\0")[0].decode()
     cmdline = blob[64:576].split(b"\0")[0].decode()

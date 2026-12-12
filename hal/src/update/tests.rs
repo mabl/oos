@@ -769,6 +769,9 @@ fn first_install_refuses_and_writes_nothing() {
     let n = bad.len();
     bad[n - 100] ^= 1;
     check("first-pkg", &|_| {}, &bad, "");
+    // a stock-target package whose image carries an x86_64 kernel (a virtual machine's): no board file, so arm64
+    let x86 = pkg::build(&SEED, "20260101-000000 kernel x", "6.12.115+", &bootimg_x86(1, 1)).unwrap();
+    check("first-x86", &|_| {}, &x86, "for x86_64, this system starts arm64");
 }
 
 /// `update.releases_only`: a missing settings file is the default (off); one that is there but cannot be read refuses,
@@ -1041,6 +1044,57 @@ fn build_ids_compare_without_surrounding_space() {
     let f = Fake::new("trim", Some(1));
     install(&mut f.card(), &f.state(), &package(2, "20261105-170000 kernel x"), &[pk()], &RUN).unwrap();
     assert_eq!(boot_started(&f.state(), Some("20261105-170000 kernel x\n")).unwrap(), Boot::Trial(1));
+}
+
+/// `bootimg(tag)` with an x86_64 bzImage as its kernel (the boot protocol's header, a 64-bit entry).
+fn bootimg_x86(tag: u8, xloadflags: u8) -> Vec<u8> {
+    let mut b = bootimg(tag);
+    let k = &mut b[2048..2048 + 4096 + 512];
+    k[0x38..0x3c].copy_from_slice(&[tag; 4]);
+    k[0x202..0x206].copy_from_slice(b"HdrS");
+    k[0x236] = xloadflags;
+    // the id covers the kernel
+    let id = hash::sha1(&[
+        &b[2048..2048 + 4608],
+        &4608u32.to_le_bytes(),
+        &b[2048 + 6144..2048 + 6144 + 1000],
+        &1000u32.to_le_bytes(),
+        &b[2048 + 6144 + 2048..2048 + 6144 + 2048 + 300],
+        &300u32.to_le_bytes(),
+        &b[32..576],
+    ]);
+    b[576..596].copy_from_slice(&id);
+    b
+}
+
+#[test]
+fn kernels_for_arm64_and_x86_64_are_told_apart() {
+    assert_eq!(check_image(&bootimg(5)).unwrap().arch, KernelArch::Arm64);
+    assert_eq!(check_image(&bootimg_x86(5, 1)).unwrap().arch, KernelArch::X86_64);
+    // a 32-bit bzImage (no 64-bit entry) is neither
+    let e = check_image(&bootimg_x86(5, 0)).unwrap_err();
+    assert!(e.contains("neither an arm64 Image nor an x86_64 bzImage"), "{}", e);
+    assert_eq!(KernelArch::parse(""), KernelArch::Arm64);
+    assert_eq!(KernelArch::parse("OOS_BOARD=mho\nOOS_KERNEL_ARCH=x86_64\n"), KernelArch::X86_64);
+    assert_eq!(KernelArch::parse("OOS_KERNEL_ARCH=x86_64\nOOS_KERNEL_ARCH=arm64\n"), KernelArch::Arm64);
+}
+
+#[test]
+fn an_image_for_another_cpu_is_refused() {
+    let x86 = check_image(&bootimg_x86(5, 1)).unwrap();
+    let arm = check_image(&bootimg(5)).unwrap();
+    assert!(KernelArch::X86_64.check(&x86).is_ok());
+    assert!(KernelArch::Arm64.check(&arm).is_ok());
+    let e = KernelArch::Arm64.check(&x86).unwrap_err();
+    assert!(e.contains("for x86_64, this system starts arm64"), "{}", e);
+    assert!(KernelArch::X86_64.check(&arm).is_err());
+    // without OOS_KERNEL_ARCH in the board file (the scope) an install of an x86_64 image writes nothing
+    let f = Fake::new("x86", Some(1));
+    let before = (f.region(Region::Recovery), f.region(Region::Slot));
+    let p = pkg::build(&SEED, "20261105-170000 kernel x", "6.12.115+", &bootimg_x86(2, 1)).unwrap();
+    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains("for x86_64"), "{}", e);
+    assert_eq!((f.region(Region::Recovery), f.region(Region::Slot)), before);
 }
 
 #[test]

@@ -240,6 +240,11 @@ selected by `arm` or persist mode, and the first install from the stock system c
 damaged. `kexec-check` checks the image's kind before it loads the kernel, as does every install: a full-card package
 packed before targets named the way of starting carries the stock target with a raw device tree.
 
+The kernel of an image is an arm64 `Image`, or an x86_64 `bzImage` for a virtual machine laid out like a card of our
+own (its board file says `OOS_KERNEL_ARCH=x86_64`). A running image writes, keeps and selects only images whose
+kernel is of its own kind (arm64 when its board file names none), by the same rule as the way of starting. The host
+tools (`pack`, `verify`) take either kind: a build computer has no running image to compare a kernel with.
+
 ## Keys
 
 - Community key: `keys/community-signing.key` is in the repository **on purpose**, and every build trusts it, so that

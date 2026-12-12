@@ -4,7 +4,7 @@
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
 use crate::update::card::{check_image_for, Region};
-use crate::update::{check_image, hash, install_locked, io, lock, pkg, rollback_locked};
+use crate::update::{hash, install_locked, io, lock, pkg, rollback_locked};
 use crate::update::{Card, Entry, InstallOpt, Report, State};
 use std::path::Path;
 
@@ -115,7 +115,7 @@ fn package(card: &mut Card, header: &[u8], running: &str, keys: &[[u8; 32]]) -> 
     if sha != m.sha256 {
         return Err("staged image SHA-256 mismatch".into());
     }
-    check_image(&image)?;
+    check_image_for(&image, card.backend)?;
     let mut package = header.to_vec();
     package.extend_from_slice(&image);
     Ok(package)
@@ -219,5 +219,5 @@ fn pending_complete(card: &mut Card, cur: &Entry) -> Result<bool, String> {
         .filter(|n| (1..=Region::Recovery.max()).contains(n))
         .ok_or("pending recovery image length is invalid")?;
     let (image, sha) = card.read_image(Region::Recovery, len).map_err(io("reading pending recovery"))?;
-    Ok(sha == cur.sha256 && check_image(&image).is_ok())
+    Ok(sha == cur.sha256 && check_image_for(&image, card.backend).is_ok())
 }

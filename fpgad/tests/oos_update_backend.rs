@@ -15,11 +15,24 @@ use std::process::{Command, Output};
 
 const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../keys/community-signing.key");
 
-/// A boot image as boot/oos-bootimg.py builds it, with this `second` section.
+/// A boot image as boot/oos-bootimg.py builds it, with an arm64 kernel and this `second` section.
 fn bootimg(tag: u8, second: &[u8]) -> Vec<u8> {
-    let page = 2048usize;
     let mut kernel = vec![tag; 4096 + 512];
     kernel[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    bootimg_with(kernel, tag, second)
+}
+
+/// `bootimg` with an x86_64 bzImage as its kernel (the boot protocol's `HdrS`, a 64-bit entry), as a virtual
+/// machine's image carries it.
+fn bootimg_x86(tag: u8, second: &[u8]) -> Vec<u8> {
+    let mut kernel = vec![tag; 4096 + 512];
+    kernel[0x202..0x206].copy_from_slice(b"HdrS");
+    kernel[0x236] = 1;
+    bootimg_with(kernel, tag, second)
+}
+
+fn bootimg_with(kernel: Vec<u8>, tag: u8, second: &[u8]) -> Vec<u8> {
+    let page = 2048usize;
     let ramdisk = vec![tag ^ 0x55; 1000];
     let mut h = vec![0u8; page];
     h[..8].copy_from_slice(b"ANDROID!");
@@ -163,6 +176,51 @@ fn pack_names_the_backend_and_refuses_an_image_of_the_other_kind() {
     assert!(o.status.success(), "{}", text(&o));
     let o = oos_update(&none, &["verify", u, "--backend", "stock-recovery"]);
     assert!(!o.status.success() && text(&o).contains(&pkg::target(Backend::Uboot)), "{}", text(&o));
+}
+
+/// The host tools say what a package is whatever its kernel is for: a build computer has no board file, and before
+/// this a host took every image for arm64 and refused a virtual machine's package. A scope's own install keeps
+/// refusing a kernel of the other kind, before anything is written; an image whose board file names x86_64 takes it.
+/// Break it catches: `verify` judging the kernel by the running image (arm64 without a board file), or an install
+/// that takes an x86_64 kernel on the scope.
+#[test]
+fn verify_takes_either_kernel_and_install_only_the_running_ones() {
+    let d = Dir::new("x86");
+    let none = d.file("no-board", b"");
+    for (name, img, backend) in [
+        ("u.oosupd", bootimg_x86(3, &raw_tree()), Some("uboot")),
+        ("s.oosupd", bootimg_x86(4, &rsce()), None),
+        ("a.oosupd", bootimg(5, &raw_tree()), Some("uboot")),
+    ] {
+        let o = pack(&d, &none, &d.file(&format!("{}.img", name), &img), name, backend);
+        assert!(o.status.success(), "{}: {}", name, text(&o));
+        let p = d.0.join(name);
+        let p = p.to_str().unwrap();
+        let o = oos_update(&none, &["verify", p]);
+        assert!(o.status.success() && text(&o).contains("loader id"), "{}: {}", name, text(&o));
+        let mut a = vec!["verify", p, "--backend", backend.unwrap_or("stock-recovery")];
+        let o = oos_update(&none, &a);
+        assert!(o.status.success(), "{}: {}", name, text(&o));
+        // the backend stays strict
+        a[3] = if backend.is_some() { "stock-recovery" } else { "uboot" };
+        let o = oos_update(&none, &a);
+        assert!(!o.status.success(), "{}: {}", name, text(&o));
+    }
+
+    let card = d.stock_card();
+    let state = d.0.join("oos/update/state");
+    let before = card_sum(&card);
+    let install = |board: &Path| {
+        let (p, c, st) = (d.0.join("s.oosupd"), card.to_str().unwrap(), state.to_str().unwrap());
+        oos_update(board, &["install", p.to_str().unwrap(), "--card", c, "--state", st, "--execute"])
+    };
+    // the scope's board file names no kernel kind: arm64
+    let o = install(&d.file("stock-board", b"OOS_BOOT_BACKEND=stock-recovery\n"));
+    assert!(!o.status.success() && text(&o).contains("for x86_64, this system starts arm64"), "{}", text(&o));
+    assert_eq!(card_sum(&card), before, "nothing written");
+    let vm = d.file("vm-board", b"OOS_BOOT_BACKEND=stock-recovery\nOOS_KERNEL_ARCH=x86_64\n");
+    let o = install(&vm);
+    assert!(o.status.success() && text(&o).contains("recovery written and read back"), "{}", text(&o));
 }
 
 #[test]
