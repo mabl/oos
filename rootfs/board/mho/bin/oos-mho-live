@@ -68,7 +68,7 @@ ui_with() {
 # reason there while the screen stays on the demo signal, a later start that hands the board over replaces it
 RESULT=$tmp/oos-mho-start.result
 result() {
-	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
+	printf '%s\n' "$1" > "$RESULT.new" && mv -T "$RESULT.new" "$RESULT"
 }
 
 # own_options WORD...: the own start's options from WORD... (--scale-mv MV, --offset-mv MV, --level-mv MV, MV whole
@@ -252,6 +252,11 @@ warnings=$(grep '^WARNING:' "$RUN")
 result "${warnings:+$warnings
 }${last:-RESULT: $1 gave no result: $(tail -n 1 "$RUN")}" || {
 	echo "oos-mho-live: $RESULT could not be written: oos-ui stays on the demo signal" >&2
+	if [ "$mode" = own ] && [ "$rc" = 0 ] && printf '%s\n' "$last" | grep -Eq "$ok"; then
+		supplies_off "the own start's result could not be published"
+		echo "$last" >&2
+		cp "$RUN" "$REPORT" 2>/dev/null
+	fi
 	exit 1
 }
 # the own start must also have exited 0; the snapshot's start ends 1 after a frame without the square, and hands over
@@ -262,5 +267,11 @@ result "${warnings:+$warnings
 # the screen on the board: oos-ui's acquisition thread of the MHO900 takes the own start's hand-over, or the snapshot
 ui_with "$hw" || {
 	echo "oos-mho-live: oos-ui's arguments could not be written: it stays on the demo signal" >&2
+	if [ "$mode" = own ]; then
+		supplies_off "the own start could not hand the board to oos-ui"
+		result "${warnings:+$warnings
+}$last" || echo "$last" >&2
+		cp "$RUN" "$REPORT" 2>/dev/null
+	fi
 	exit 1
 }

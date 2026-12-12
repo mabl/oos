@@ -81,6 +81,7 @@ class MhoLive(Base):
         check="mho-start --own --check: within the first target's limits",
         check_rc=0,
         boot_allowed=True,
+        fail_publish=None,
     ):
         # These tests exercise the own start, unless a snapshot, boot or off is requested explicitly.
         if not args or args[0] in ("--scale-mv", "--offset-mv", "--level-mv", "--timebase-ns", "--depth"):
@@ -98,6 +99,15 @@ class MhoLive(Base):
         board = self.write(
             self.bin, "oos-board", '#!/bin/sh\n[ "$1" = ui-args ] && exit 0\nexit %d\n' % (not boot_allowed), stat.S_IRWXU
         )
+        if fail_publish == "result":
+            os.mkdir(os.path.join(self.run_dir, "oos-mho-start.result.new"))
+        elif fail_publish == "args":
+            # Replace rcS's arguments only after the start succeeds.
+            with open(fpgad) as f:
+                script = f.read()
+            before = 'echo "---- power"'
+            script = script.replace(before, 'rm -f "$OOS_TMP/oos-ui.args"; mkdir "$OOS_TMP/oos-ui.args"\n' + before)
+            self.write(self.bin, "oos-fpgad", script, stat.S_IRWXU)
         self.write(self.bin, "killall", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
         self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
         self.flock()
@@ -173,6 +183,16 @@ class MhoLive(Base):
                 "RESULT: the own start ended without a result (exit 134); its supplies' switch-off failed (exit %d): "
                 "it gave no result: power the unit off before anything else\n" % off_rc,
             )
+
+    def test_successful_start_with_failed_publication_switches_supplies_off(self):
+        for failure in ("result", "args"):
+            r, calls = self.live(fail_publish=failure)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
+            if failure == "result":
+                os.rmdir(os.path.join(self.run_dir, "oos-mho-start.result.new"))
+            else:
+                self.assertIn("supplies: off", self.read(self.run_dir, "oos-mho-start.result"))
 
     def test_the_own_start_runs_the_images_oos_fpgad(self):
         os.makedirs(os.path.join(self.data, "bin"))
