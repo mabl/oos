@@ -177,4 +177,8 @@ else
 	# no acquisition hardware (the MHO900's platform port): the start-up ends here, so what waits for `end` (WLAN,
 	# Bluetooth, the start-up watcher) need not wait for its time-out
 	st end "" ""
+	# MHO owns a separate, opt-in start. Its initial UI arguments and saved analog selection are ready now.
+	if [ -x /bin/oos-mho-live ] && /bin/oos-board live-at-boot; then
+		(setsid sh -c '/bin/oos-mho-live --boot > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+	fi
 fi

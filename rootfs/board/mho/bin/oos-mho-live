@@ -19,7 +19,7 @@
 #                                  (--hw --mho-own) when the start exited 0 and handed the board over at the setting
 #                                  asked for (its exact RESULT: acquiring ... line); a start that ended without a
 #                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`
-#   oos-mho-live --boot            at boot (oos-board early): the own start when /oos/mho-own-start is there (its one
+#   oos-mho-live --boot            at boot (rcS): the own start when /oos/mho-own-start is there (its one
 #                                  line holds the options of --own, or nothing), else the snapshot's; and only after
 #                                  rcS wrote oos-ui's arguments (at most 60 s), so that rcS cannot write them back to
 #                                  the demo's after this start
@@ -59,7 +59,7 @@ own_result() {
 
 # oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
 ui_with() {
-	printf '%s\n' "$1" > "$tmp/oos-ui.args" || return 1
+	printf '%s\n' "$1" > "$tmp/oos-ui.args.new" && mv -T "$tmp/oos-ui.args.new" "$tmp/oos-ui.args" || return 1
 	killall oos-ui 2>/dev/null
 	echo "oos-mho-live: oos-ui restarts in a few seconds${1:+ with: $1}"
 }
@@ -110,17 +110,14 @@ off)
 	boot=1
 	shift
 	[ $# -eq 0 ] || { echo "$USAGE" >&2; exit 2; }
-	# rcS writes oos-ui's arguments once at boot: wait for it, so that it cannot write the demo's after this start, and
-	# with a saved setup for the selection the screen restores from it (oos-board ui-args, run as rcS writes them)
-	n=0
-	while [ ! -e "$tmp/oos-ui.args" ] || { [ -e "$tmp/oos-ui.setup" ] && [ ! -e "$tmp/oos-mho-selection" ]; }; do
-		n=$((n + 1))
-		[ $n -le 60 ] || {
-			result "RESULT: refused: rcS did not write oos-ui's arguments and the restored selection within 60 s; nothing switched on"
-			exit 1
-		}
-		sleep 1
-	done
+	[ -e "$tmp/oos-ui.args" ] || {
+		result "RESULT: refused: rcS has not prepared the UI arguments; nothing switched on"
+		exit 1
+	}
+	"$board" live-at-boot || {
+		result "RESULT: refused: acquisition at boot is not enabled; nothing switched on"
+		exit 2
+	}
 	if [ -e "$OWNFILE" ] || [ -L "$OWNFILE" ]; then
 		mode=own
 		# a regular file (no device, pipe or dangling link), one line of at most 256 bytes, or empty

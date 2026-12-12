@@ -1,6 +1,6 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The MHO900 board scripts' acquisition hand-over, tested without hardware."""
+"""The MHO900 board scripts' boot gate and acquisition hand-over, tested without hardware."""
 import fcntl
 import os
 import stat
@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
 LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
 OWN_TB = "RESULT: acquiring CH4 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH4 (own start %016x)"
 OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
@@ -38,6 +39,27 @@ class Base(unittest.TestCase):
             return f.read()
 
 
+class LiveAtBoot(Base):
+    def live(self):
+        env = dict(os.environ, OOS_DATA=self.data)
+        r = subprocess.run(["sh", BOARD, "live-at-boot"], env=env, capture_output=True, text=True)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode == 0
+
+    def test_only_the_owners_files_start_acquisition_at_boot(self):
+        self.assertFalse(self.live(), "no snapshot, no own-start file")
+        self.write(self.data, "mho-own-start", "")
+        self.assertTrue(self.live(), "OOS's own start")
+        os.remove(os.path.join(self.data, "mho-own-start"))
+        os.symlink(os.path.join(self.data, "none"), os.path.join(self.data, "mho-own-start"))
+        self.assertTrue(self.live(), "a dangling own-start link: oos-mho-live refuses it with its reason")
+        os.remove(os.path.join(self.data, "mho-own-start"))
+        self.write(self.data, "mho-snapshot.txt", "")
+        self.assertTrue(self.live(), "the snapshot's start")
+        self.write(self.data, "mho-manual", "")
+        self.assertFalse(self.live(), "/oos/mho-manual leaves the start to the owner")
+
+
 class MhoLive(Base):
     def flock(self):
         """`flock -n FD` as busybox's: the lock of the open file FD (inherited, so the shell's), without waiting."""
@@ -58,6 +80,7 @@ class MhoLive(Base):
         off_rc=0,
         check="mho-start --own --check: within the first target's limits",
         check_rc=0,
+        boot_allowed=True,
     ):
         # These tests exercise the own start, unless a snapshot, boot or off is requested explicitly.
         if not args or args[0] in ("--scale-mv", "--offset-mv", "--level-mv", "--timebase-ns", "--depth"):
@@ -73,7 +96,7 @@ class MhoLive(Base):
             stat.S_IRWXU,
         )
         board = self.write(
-            self.bin, "oos-board", '#!/bin/sh\n[ "$1" = ui-args ] && exit 0\nexit 1\n', stat.S_IRWXU
+            self.bin, "oos-board", '#!/bin/sh\n[ "$1" = ui-args ] && exit 0\nexit %d\n' % (not boot_allowed), stat.S_IRWXU
         )
         self.write(self.bin, "killall", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
         self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
@@ -203,7 +226,9 @@ class MhoLive(Base):
         self.write(self.data, "mho-own-start", "")
         r, calls = self.live("--boot", ui_args_file=False)
         self.assertEqual((r.returncode, calls), (1, []))
-        self.assertIn("did not write oos-ui's arguments", self.read(self.run_dir, "oos-mho-start.result"))
+        self.assertIn("has not prepared the UI arguments", self.read(self.run_dir, "oos-mho-start.result"))
+        r, calls = self.live("--boot", boot_allowed=False)
+        self.assertEqual((r.returncode, calls), (2, []))
         r, calls = self.live("--boot")
         self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
@@ -211,11 +236,9 @@ class MhoLive(Base):
     def test_a_saved_setup_starts_only_its_published_fixed_selection(self):
         self.write(self.data, "mho-own-start", "")
         self.write(self.run_dir, "oos-ui.setup", "")
-        r, calls = self.live("--boot")
-        self.assertEqual((r.returncode, calls), (1, []), "the boot waits for the restored selection")
-        self.assertIn("the restored selection within 60 s", self.read(self.run_dir, "oos-mho-start.result"))
-        for published in ["none\n", "1 1\n", "4 1\n", "4 4 4\n"]:
-            self.write(self.run_dir, "oos-mho-selection", published)
+        for published in [None, "none\n", "1 1\n", "4 1\n", "4 4 4\n"]:
+            if published is not None:
+                self.write(self.run_dir, "oos-mho-selection", published)
             r, calls = self.live("--own")
             self.assertEqual((r.returncode, calls), (2, []), published)
             self.assertIn("not the fixed first-frame selection", self.read(self.run_dir, "oos-mho-start.result"))
