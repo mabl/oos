@@ -72,12 +72,18 @@ pub fn fpga_zone(dir: &Path) -> FpgaZone {
 
 /// The zone the fan follows and its name: the FPGA's where the kernel registers one, else the CPU's (`CPU_ZONE`, its
 /// `hot` or else `critical` trip as the limit). OOS's kernel has no FPGA zone: there the fan follows the SoC, as in the
-/// start from a snapshot.
-pub fn fan_zone(dir: &Path) -> (&'static str, FpgaZone) {
+/// start from a snapshot. A kernel whose device tree describes an FPGA zone must not fall back if that zone fails
+/// to register or disappears.
+pub fn fan_zone(dir: &Path, require_fpga: bool) -> (&'static str, FpgaZone) {
     match fpga_zone(dir) {
-        FpgaZone::Absent => (CPU_ZONE, zone_of(dir, CPU_ZONE, &["hot", "critical"])),
+        FpgaZone::Absent if !require_fpga => (CPU_ZONE, zone_of(dir, CPU_ZONE, &["hot", "critical"])),
         z => (FPGA_ZONE, z),
     }
+}
+
+/// Whether the running kernel describes an FPGA thermal zone, even before its sensor registers.
+pub fn fpga_zone_described() -> bool {
+    Path::new("/proc/device-tree/thermal-zones/fpga-thermal").exists()
 }
 
 /// The first zone of type `name` under `dir`, its limit the first trip of the first of `limits` types it has.
@@ -252,14 +258,16 @@ mod tests {
         put("thermal_zone0", "trip_point_1_type", "critical\n");
         put("thermal_zone0", "trip_point_1_temp", "95000\n");
         put("thermal_zone0/cdev0", "type", "pwm-fan\n");
-        let (name, z) = fan_zone(&d);
+        let (name, z) = fan_zone(&d, false);
         assert_eq!(name, CPU_ZONE);
+        assert_eq!(fan_zone(&d, true), (FPGA_ZONE, FpgaZone::Absent));
+        assert!(check_zone(FPGA_ZONE, &fan_zone(&d, true).1).is_err());
         assert!(check_zone(name, &z).unwrap().contains("the fan follows the CPU's zone"));
         assert!(matches!(z, FpgaZone::Reading { hot: Some(h), .. } if h == 95.0), "{:?}", z);
         put("thermal_zone0", "temp", "96000\n");
-        assert!(check_zone(CPU_ZONE, &fan_zone(&d).1).is_err(), "at the limit the start stops");
+        assert!(check_zone(CPU_ZONE, &fan_zone(&d, false).1).is_err(), "at the limit the start stops");
         put("thermal_zone4", "type", "fpga-thermal\n");
-        assert_eq!(fan_zone(&d).0, FPGA_ZONE, "an FPGA zone where there is one");
+        assert_eq!(fan_zone(&d, false).0, FPGA_ZONE, "an FPGA zone where there is one");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

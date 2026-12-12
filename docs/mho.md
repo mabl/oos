@@ -458,7 +458,8 @@ echo "" > /oos/mho-own-start             # the own start at every boot instead o
 ```
 
 The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
-FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). Its report goes
+FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). If the
+device tree describes an FPGA zone, failure to register it or loss of that zone stops the acquisition instead. Its report goes
 to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with little margin) to
 System info. A start that fails switches the ADCs' and front ends' supplies off again and leaves the screen on the
 demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a

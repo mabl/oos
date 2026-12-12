@@ -414,7 +414,7 @@ fn wait_zone() -> Result<String, String> {
     let dir = Path::new("/sys/class/thermal");
     let t = Instant::now();
     loop {
-        let (name, z) = board::fan_zone(dir);
+        let (name, z) = board::fan_zone(dir, board::fpga_zone_described());
         let reading = matches!(z, board::FpgaZone::Reading { .. });
         if reading || t.elapsed() >= Duration::from_millis(ZONE_LIMIT_MS) {
             return board::check_zone(name, &z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
