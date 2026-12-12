@@ -1151,6 +1151,48 @@ constructions reproduce the reference quantization, including a small DC
 deficit. A reference is not permission to load a filter with insufficient
 accumulator headroom.
 
+#### Normal wideband candidates at 1 GSa/s
+
+The host-only designs below preserve the DC-normalized reference response
+without copying a tap table. Their maximum deviations are numerical
+comparisons, not RF measurements. In-band comparisons end at the lesser of
+the nominal bandwidth and 400 MHz. `J` is the maximum of complex relative
+error, relative error slope, and absolute upper-band error, normalized to
+their respective limits. Wrap margin applies to the actual taps and the
+entire input lattice, not the restored response.
+
+| 1 MΩ path | Purpose | J | Max dB / degrees / delay samples | Wrap margin |
+|---|---|---:|---|---:|
+| 250 MHz | Restore the missing 0.145 dB at DC without overflowing the centre tap | 0.8794 | 0.04176 / 0.12074 / 0.03148 | 35.07% |
+| Ordinary 350 MHz | Preserve the response with 7/8 tap gain | 0.1916 | 0.00935 / 0.01920 / 0.00241 | 9.96% |
+| Ordinary 500 MHz | Reproduce the response at exact unity DC | 0.1309 | 0.00573 / 0.02757 / 0.00371 | 2.87% |
+| Special 500 MHz | Preserve the symmetric response with 3/4 tap gain | 0.00061 | 0.000014 / 0 / 0 | 10.62% |
+
+The special 350 MHz range uses ordinary 350 MHz compensation instead of
+the reference whose knots correspond to the 2 GSa/s shape. This substitution
+does not establish the special-range analogue response.
+
+The ordinary designs use frequency-domain gain and phase inputs spaced
+62.5 MHz apart. These approximate the corrections for analogue gain and phase
+at the digital input to the FIR, relative to DC and the slot-32 time origin.
+They are inferred from the digital transfer, not independent path
+measurements. The 250 MHz construction separates a putative least-squares
+bandwidth stage from the correction and multiplies it back in before rate
+conversion. The minimax solve preserves that shape after accounting for the
+reference's centre-tap saturation. The ordinary full-bandwidth designs
+instead apply a shared bandwidth stage after decimation. See
+[`tools/mho-fir-design.py`](../../tools/mho-fir-design.py) for the numerical
+inputs and constraints.
+
+On a split-gain path, the post-FIR code `q` needs exact gain restoration
+before any consumer interprets it: `32 G + O + floor(8 q G / (1024 p))`,
+where the taps sum to `p/8` of unity. Keep the original gain and origin,
+and do not round an intermediate code or change the ADC gain or trigger
+scale. No clipped neutral read can recover the unclipped code. The host
+tests cover the constant lattice; a stopped-record A/B and verified
+restoration on each waveform path are required before these choices can be
+offered on the scope.
+
 ## 6. Measurements
 
 The stock system computes its measurements on the processor, from the decoded read-out, not in the FPGA. It reads two
