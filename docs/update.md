@@ -435,10 +435,10 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | `oos-update install FILE [--execute] [--downgrade] [--force] [--no-kexec \| --new-dt] [--any-build]` | see above; `--any-build`: also when only releases are taken ([release statement](#release-statement)) |
 | `oos-update kexec-check FILE` | load and unload the package's kernel for a kexec start; nothing written |
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
-| `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
+| `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node; on a card of our own (U-Boot), which has no stock system, it changes nothing and says so |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
 | `oos-update leave` | before another system takes over the card: the state forgets the installed build and the rollback image ([recovery check at start](#recovery-check-at-start)); nothing on the card changes, the boot selection and mode stay; refused while an update is on trial, under way by kexec or cut |
-| `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
+| `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode. A card of our own (U-Boot) has no mode: OOS starts at every power-on, `mode` says so and refuses a change, `status` shows `mode none` and what starts instead of a boot magic, and the GUI leaves out Boot mode, Start OOS again and Back to stock |
 | `oos-update verify FILE` | signature, release statement and image check, anywhere (`--keys` only here and for card-file tests) |
 | `oos-update pack ...`, `keygen` | host side; `pack --release vX.Y.Z --attestation SHA256 --release-key FILE` adds the release statement |
 

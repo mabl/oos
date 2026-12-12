@@ -4,10 +4,17 @@
 echo "================ OOS development image ================"
 echo "build:   $(cat /etc/oos-build)"
 echo "kernel:  $(uname -r)"
-echo "model:   $(tr -d '\000' < /proc/device-tree/model)"
+if [ -r /proc/device-tree/model ]; then
+	echo "model:   $(tr -d '\000' < /proc/device-tree/model)"
+fi
 echo "eth0:    $(ip -4 addr show eth0 2>/dev/null | awk '/inet /{print $2}')"
 echo "access:  ssh root@<ip>   (password or key, once on: System > Network > Remote services)"
-echo "stock:   power-cycle (boot magic restored at start)"
-echo "again:   oos-boot-oos-again && reboot"
+[ ! -r "${OOS_BOARD_FILE:-/etc/oos-board}" ] || . "${OOS_BOARD_FILE:-/etc/oos-board}"
+if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
+	echo "boot:    U-Boot starts OOS at power-on"
+else
+	echo "stock:   power-cycle (boot magic restored at start)"
+	echo "again:   oos-boot-oos-again && reboot"
+fi
 echo "update:  oos-update status   (install: http://<ip>:8080/update)"
 echo "========================================================"

@@ -287,6 +287,23 @@ impl Report {
     fn say(&mut self, l: impl Into<String>) {
         self.lines.push(l.into());
     }
+
+    /// What starts the trial image and what can start if the trial fails.
+    fn trial_plan(&mut self, backend: card::Backend, build: &str, rollback: bool) {
+        let stock = backend.has_stock();
+        if !rollback {
+            self.say(if stock {
+                "WARNING: no rollback image; a failed start falls back to stock Android only"
+            } else {
+                "WARNING: no rollback image; U-Boot has no image to fall back to after starts that fail"
+            });
+        }
+        if stock {
+            self.say(format!("write build {build} to recovery, on trial; arm OOS for the next power-on"));
+        } else {
+            self.say(format!("write build {build} to oos-image, on trial; U-Boot starts it at the next power-on"));
+        }
+    }
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
@@ -465,10 +482,7 @@ fn install_locked(
             return Err("the rollback slot (backup + 32 MiB) holds data that is not an OOS image: nothing written, inspect it first".into());
         }
     }
-    if save.is_none() && st.previous.is_none() {
-        r.say("WARNING: no rollback image; a failed start falls back to stock Android only");
-    }
-    r.say(format!("write build {} to recovery, on trial; arm OOS for the next power-on", short(&new.build)));
+    r.trial_plan(card.backend, short(&new.build), save.is_some() || st.previous.is_some());
     if !opt.execute {
         r.say("dry run: nothing written (--execute)");
         return Ok(r);

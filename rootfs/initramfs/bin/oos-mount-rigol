@@ -9,6 +9,14 @@
 LBA=$OOS_RIGOL_LBA
 DEV=${1:-/dev/mmcblk0}
 grep -q ' /rigol ' /proc/mounts && { echo "/rigol already mounted"; exit 0; }
+# a card of our own: the unit's stock `rigol` partition was copied into the GPT partition `rigol`
+if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
+	P=$(/bin/oos-part rigol) || { echo "oos-mount-rigol: no usable GPT partition rigol, not mounting"; exit 1; }
+	mkdir -p /rigol
+	mount -t ext4 -o ro,noload "$P" /rigol || { echo "oos-mount-rigol: $P holds no ext4 file system (no unit data copied?)"; exit 1; }
+	ls /rigol/data/cal_*.hex 2>/dev/null || echo "oos-mount-rigol: mounted, but no cal_*.hex in /rigol/data"
+	exit 0
+fi
 # ext4 superblock at +1024, magic 0xef53 at +56 of it
 magic=$(dd if=$DEV bs=512 skip=$((LBA + 2)) count=1 2>/dev/null | od -An -tx1 -j56 -N2 | tr -d ' ')
 label=$(dd if=$DEV bs=512 skip=$((LBA + 2)) count=1 2>/dev/null | dd bs=1 skip=120 count=5 2>/dev/null)

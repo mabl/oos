@@ -20,8 +20,10 @@ const NOTICE: &str = "/tmp/oos-update.notice";
 const UPLOAD: &str = "/tmp/oos-update.upload";
 const JOB_LOG: &str = "/tmp/oos-update.job";
 
-#[derive(Default)]
 pub(super) struct UpdateUi {
+    /// the card holds the stock system next to OOS (`Backend::has_stock`, from the board file): a card of our own has
+    /// no boot selection, so neither Boot mode nor Start OOS again nor Back to stock
+    stock: bool,
     job: Option<(std::process::Child, String)>,
     /// first tap on Roll back: the second must come before this time
     arm_until: f64,
@@ -32,6 +34,23 @@ pub(super) struct UpdateUi {
     /// output of the last job (web page)
     pub(super) last: String,
 }
+
+impl Default for UpdateUi {
+    fn default() -> Self {
+        UpdateUi {
+            stock: update::card::Backend::of_board_file().has_stock(),
+            job: None,
+            arm_until: 0.0,
+            again_until: 0.0,
+            next_check: 0.0,
+            notice_shown: String::new(),
+            last: String::new(),
+        }
+    }
+}
+
+/// What a card of our own says where the stock card has a boot selection.
+const NO_STOCK: &str = "A card of our own has no stock system: OOS starts at every power-on";
 
 fn state() -> Option<State> {
     Path::new(update::STATE_PATH).parent().filter(|d| d.exists())?;
@@ -87,7 +106,11 @@ impl Ui {
                     d.push(release_line(e));
                 }
                 d.push(format!("Rollback image {}", b(&st.previous)));
-                d.push(format!("Boot mode {}", if st.persist { "persist" } else { "one-shot" }));
+                if self.upd.stock {
+                    d.push(format!("Boot mode {}", if st.persist { "persist" } else { "one-shot" }));
+                } else {
+                    d.push("Starts OOS at every power-on (U-Boot)".into());
+                }
                 if let Some(t) =
                     update::kexec::evidence::Evidence::for_state(Path::new(update::STATE_PATH)).and_then(|e| e.newest())
                 {
@@ -125,6 +148,12 @@ impl Ui {
         &self.upd.last
     }
 
+    /// Boot mode, Start OOS again and Back to stock are in the menu: only on the stock card, the only one with a stock
+    /// system to choose.
+    pub(super) fn boot_choice(&self) -> bool {
+        self.upd.stock
+    }
+
     /// System > Boot mode.
     pub(super) fn boot_mode(&self) -> &'static str {
         if state().is_some_and(|s| s.persist) {
@@ -136,6 +165,9 @@ impl Ui {
 
     /// Persist keeps OOS as the system from now on, One-shot makes the next power-on start stock.
     pub(super) fn boot_mode_toggle(&mut self) {
+        if !self.upd.stock {
+            return self.toast(NO_STOCK);
+        }
         if self.update_busy() {
             return self.toast("An update job is running");
         }
@@ -145,7 +177,9 @@ impl Ui {
 
     /// System > Back to stock: says what the next power-on really does.
     pub(super) fn stock_tap(&mut self) {
-        if state().is_some_and(|s| s.persist) {
+        if !self.upd.stock {
+            self.toast(NO_STOCK);
+        } else if state().is_some_and(|s| s.persist) {
             self.toast("Boot mode is Persist: set it to One-shot, then power-cycle");
         } else {
             self.toast("Power-cycle the scope: stock boots next");
@@ -157,6 +191,9 @@ impl Ui {
     /// that `recovery` holds an image the loader takes and only then writes the magic of `boot` (docs/boot.md). The
     /// dialog of the job says what it did.
     pub(super) fn boot_again_tap(&mut self) {
+        if !self.upd.stock {
+            return self.toast(NO_STOCK);
+        }
         let persist = state().is_some_and(|s| s.persist);
         match again_step(self.update_busy(), persist, self.now, self.upd.again_until) {
             Again::Busy => self.toast("An update job is running"),
@@ -424,6 +461,29 @@ mod tests {
         // what the shell's `oos-boot-oos-again` runs, so the two do the same
         let script = include_str!("../../../rootfs/initramfs/bin/oos-boot-oos-again");
         assert!(script.lines().any(|l| l.trim() == "exec oos-update arm"), "{script}");
+    }
+
+    /// Break it catches: a card of our own offering Back to stock, a one-shot Boot mode or Start OOS again, which
+    /// promise a stock system (or a choice of it) that is not on the card; a tap that reaches them anyway writes
+    /// nothing and says why.
+    #[test]
+    fn a_card_of_our_own_offers_no_boot_selection() {
+        let mut u = crate::ui::testkit::demo_ui();
+        // the build machine has no board file: the stock card
+        assert!(u.boot_choice());
+        let boot = [Item::BootMode, Item::BootAgain, Item::Stock];
+        assert!(boot.iter().all(|i| u.items(MenuId::Utility).contains(i)));
+        u.upd.stock = false;
+        let items = u.items(MenuId::Utility);
+        assert!(!boot.iter().any(|i| items.contains(i)), "{:?}", items);
+        assert!(items.contains(&Item::Update) && items.contains(&Item::UpdateRollback));
+        for tap in [Ui::stock_tap, Ui::boot_again_tap, Ui::boot_mode_toggle] {
+            u.toast = None;
+            u.upd.again_until = u.now + 5.0;
+            tap(&mut u);
+            assert!(u.upd.job.is_none(), "nothing runs");
+            assert_eq!(u.toast.as_ref().unwrap().0, NO_STOCK);
+        }
     }
 
     #[test]
