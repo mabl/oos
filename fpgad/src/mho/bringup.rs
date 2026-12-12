@@ -56,8 +56,7 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
 /// (`first_frame`): CH4's front end, the edge trigger and the scope configuration from OOS's formulas and the unit's
 /// calibration, with census 4 of both ADCs right after the ADC channel-mode writes (read only), one Single and then
 /// continuous Run, each frame read from the card-to-host stream.
-const STEPS: [&str; 10] =
-    ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "first-frame", "cycle", "census"];
+const STEPS: [&str; 10] = ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "first-frame", "cycle", "census"];
 const DEFAULT_UNTIL: &str = "adc";
 
 /// The steps `--until until` runs, in order: those up to the named one, but `census` runs its own supply cycles, so
@@ -98,11 +97,9 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
         2
     };
     let code = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).ok_or_else(|| {
-        fail(
-            "--hw-code N is needed: the hardware code tools/mho-check.py reported under the stock system (3 on every \
+        fail("--hw-code N is needed: the hardware code tools/mho-check.py reported under the stock system (3 on every \
               unit so far)"
-                .into(),
-        )
+            .into())
     })?;
     let until = super::opt(args, "--until").unwrap_or(DEFAULT_UNTIL);
     let plan = steps_for(until).ok_or_else(|| fail(format!("--until takes one of {:?}", STEPS)))?;
@@ -161,7 +158,7 @@ fn beyond(cycles: bool, acquires: bool, starts_adcs: bool, front_ends: bool) -> 
          and writes the clock chip again (twice with --census-twice)"
     } else if acquires {
         ", then sets the four front ends up and starts the ADCs as `--until adc-start` does, then takes the first \
-         acquisition: CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, an edge trigger on CH4 (sets CH4's front end \
+         acquisition: the selected input at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, an edge trigger on that input (sets its front end \
          and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's calibration, \
          reads every ADC register but the OTP group right after the ADC channel mode, census 4), one Single, then \
          continuous Run, each frame read over the card-to-host stream and saved under /tmp"
@@ -338,11 +335,7 @@ pub(super) fn run(args: &[String]) -> i32 {
     if failed.is_some() || criteria != 0 {
         return 1;
     }
-    println!(
-        "bringup: done up to {}{}",
-        until,
-        if repeat > 0 { format!(" and {} restarts", repeat) } else { String::new() }
-    );
+    println!("bringup: done up to {}{}", until, if repeat > 0 { format!(" and {} restarts", repeat) } else { String::new() });
     0
 }
 
@@ -359,8 +352,10 @@ fn restarts(n: usize, mut restart: impl FnMut(usize) -> Result<(), String>) -> O
 /// The hardware code straps as they read (inputs only), printed, and the code they give (`bringup::strap_code`); None
 /// when one of them could not be read.
 pub(super) fn straps() -> Option<u32> {
-    let read: Vec<Result<bool, String>> =
-        b::line::HD_CODE.iter().map(|n| Line::input(n).and_then(|l| l.get()).map_err(|e| e.to_string())).collect();
+    let read: Vec<Result<bool, String>> = b::line::HD_CODE
+        .iter()
+        .map(|n| Line::input(n).and_then(|l| l.get()).map_err(|e| e.to_string()))
+        .collect();
     let v: Vec<String> =
         read.iter().map(|r| r.as_ref().map_or_else(|e| format!("? ({})", e), |l| (*l as u8).to_string())).collect();
     let levels: Option<Vec<bool>> = read.into_iter().map(Result::ok).collect();
@@ -462,8 +457,7 @@ pub(super) fn clock_source(code: u32, given: Option<&str>, table: &str) -> Resul
     let unit = format!("{}/{}", b::CLOCK_DIR, table);
     let own = (3..=11).contains(&code);
     let needed = if own { "for the comparison" } else { "on this hardware code" };
-    let words =
-        super::clocktable::unit_table(&unit).map_err(|e| format!("the unit's table, needed {}: {}", needed, e))?;
+    let words = super::clocktable::unit_table(&unit).map_err(|e| format!("the unit's table, needed {}: {}", needed, e))?;
     if !own {
         return Ok((words, format!("the unit's table {} (OOS's own is for hardware code 3 and up)", unit)));
     }
@@ -638,8 +632,7 @@ fn read_regs(
 
 /// One read transfer through the FPGA's SPI bridge for register `reg` of ADC `adc`: the bridge's whole answer word.
 fn read_reg(bar: &mut impl oos_hal::dho::bus::Bus, adc: u32, reg: u32) -> Result<u32, String> {
-    let words =
-        acq::adc_read(adc, reg).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", adc, reg))?;
+    let words = acq::adc_read(adc, reg).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", adc, reg))?;
     for (off, w) in words {
         bar.wr(off, w);
         std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
@@ -663,24 +656,22 @@ pub(super) fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<Vec<afe_
         count(afe_init::Class::Stock),
         count(afe_init::Class::Efuse)
     );
-    let chips = afe_init::set_up_all(bus, |chip| println!("bringup: {}", afe_init::chip_line(chip, values))).map_err(
-        |(c, e)| {
-            let rest = if c + 1 < afe_init::CHIPS {
-                format!("; no set-up write to CH{} to CH{}", c + 2, afe_init::CHIPS)
-            } else {
-                String::new()
-            };
-            format!(
-                "front end CH{}: {}{}; the front ends are partly set up (a failed access can leave CH{}'s efuse read \
+    let chips = afe_init::set_up_all(bus, |chip| println!("bringup: {}", afe_init::chip_line(chip, values))).map_err(|(c, e)| {
+        let rest = if c + 1 < afe_init::CHIPS {
+            format!("; no set-up write to CH{} to CH{}", c + 2, afe_init::CHIPS)
+        } else {
+            String::new()
+        };
+        format!(
+            "front end CH{}: {}{}; the front ends are partly set up (a failed access can leave CH{}'s efuse read \
              selected); {}",
-                c + 1,
-                e,
-                rest,
-                c + 1,
-                b::POWER_OFF
-            )
-        },
-    )?;
+            c + 1,
+            e,
+            rest,
+            c + 1,
+            b::POWER_OFF
+        )
+    })?;
     let after = statuses(bus).map_err(|e| format!("{}, after the four set-ups; {}", e, b::POWER_OFF))?;
     println!("bringup: front ends' register 0 after: {}", afe_init::status_line(&after, values));
     println!("bringup: {} of {} front ends set up", afe_init::CHIPS, afe_init::CHIPS);
@@ -821,11 +812,7 @@ fn against_written(pass: u32, c: &adc_start::AfterStart) -> String {
 fn first_frame_settings(args: &[String], acquires: bool) -> Result<Option<(ff::Settings, usize)>, String> {
     let given = ["--offset-mv", "--level-mv", "--frames", "--auto-sweep"].iter().any(|o| args.iter().any(|a| a == o));
     if !acquires {
-        return if given {
-            Err("--offset-mv, --level-mv, --frames and --auto-sweep need --until first-frame".into())
-        } else {
-            Ok(None)
-        };
+        return if given { Err("--offset-mv, --level-mv, --frames and --auto-sweep need --until first-frame".into()) } else { Ok(None) };
     }
     let frames = match super::opt(args, "--frames").map(|v| v.parse::<usize>()) {
         None => FIRST_RUN_FRAMES,
@@ -864,7 +851,6 @@ fn afe_overrides(args: &[String], acquires: bool, channel: ff::AnalogChannel) ->
             .map_err(|e| format!("{}: {}", f, e)),
     }
 }
-
 
 /// A frame's codes as one line: extremes, mean and standard deviation (for an A/B: a cut input reads a constant).
 fn code_stats(codes: &[u16]) -> String {
@@ -922,13 +908,13 @@ pub(super) fn first_frame_files(
     vertical: &ff::Vertical,
     channel: usize,
 ) -> Result<(ff::Cal, String, String, Vec<String>), String> {
-    let c = first_frame_files_for(model, dirs, vertical, channel, false)?;
-    Ok((c.first, c.description, c.model, c.paths))
+    let shape = ff::AcquisitionShape::Single(ff::AnalogChannel::from_index(channel)?);
+    let mut c = first_frame_files_for(model, dirs, vertical, shape)?;
+    Ok((c.channels[0].take().expect("single calibration"), c.description, c.model, c.paths))
 }
 
 pub(super) struct FirstFrameFiles {
-    pub first: ff::Cal,
-    pub other: Option<ff::Cal>,
+    pub channels: [Option<ff::Cal>; 4],
     pub description: String,
     pub model: String,
     pub paths: Vec<String>,
@@ -938,8 +924,7 @@ pub(super) fn first_frame_files_for(
     model: Option<&str>,
     dirs: &[&str],
     vertical: &ff::Vertical,
-    channel: usize,
-    pair: bool,
+    shape: ff::AcquisitionShape,
 ) -> Result<FirstFrameFiles, String> {
     let (name, mhz) = match model {
         Some(m) => oos_hal::mho::target::MODEL_TABLE
@@ -980,12 +965,12 @@ pub(super) fn first_frame_files_for(
     let z = load("cal_afe_zero.hex")?;
     let b = load("cal_afe_bandwidth.hex")?;
     let a = load("cal_adc.hex")?;
-    let (c, other) = if pair {
-        let [first, second] = ff::pair_books(&v, &l, &z, &b, &a, selector)?;
-        (first.cal(vertical)?, Some(second.cal(vertical)?))
-    } else {
-        (ff::channel_book(&v, &l, &z, &b, &a, selector, channel)?.cal(vertical)?, None)
-    };
+    let mut channels = [None, None, None, None];
+    for (i, book) in ff::layout_books([&v, &l, &z, &b, &a], selector, shape)?.into_iter().enumerate() {
+        channels[i] = book.map(|book| book.cal(vertical)).transpose()?;
+    }
+    let channel = shape.trigger().index();
+    let c = channels[shape.wire_lane(shape.trigger()).expect("active trigger")].as_ref().expect("primary calibration");
     let what = format!(
         "model {}, {} (CH{} {} mV/div: bank {} record {})",
         name,
@@ -995,7 +980,7 @@ pub(super) fn first_frame_files_for(
         c.selection().bank,
         c.selection().slot
     );
-    Ok(FirstFrameFiles { first: c, other, description: what, model: name, paths: from })
+    Ok(FirstFrameFiles { channels, description: what, model: name, paths: from })
 }
 
 /// The first acquisition's access to the board: the ADC start's (register window, waits, clock), the front ends' bus,
@@ -1085,7 +1070,7 @@ fn first_frame_step(
     }
     println!(
         "bringup: CH{channel} alone, 1 MOhm, DC, 50 mV/div, offset {} mV, 200 us/div, 10000 points, Normal; edge trigger on CH{channel}, \
-         rising, level {} mV, sweep {}; one Single, then Run for {} frames (volts at CH4's input: with a 10:1 probe the \
+         rising, level {} mV, sweep {}; one Single, then Run for {} frames (volts at the input: with a 10:1 probe the \
          tip sees ten times as much)",
         s.offset_nv / 1_000_000,
         s.level_nv / 1_000_000,
@@ -1116,8 +1101,7 @@ fn first_frame_step(
         println!("bringup: {}", against_written(ff::CENSUS, &c));
     }
     let got = res.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
-    let dir = save_frames(FRAMES_DIR, &got.single, &got.run)
-        .map_err(|e| format!("frames not saved: {}; {}", e, b::POWER_OFF))?;
+    let dir = save_frames(FRAMES_DIR, &got.single, &got.run).map_err(|e| format!("frames not saved: {}; {}", e, b::POWER_OFF))?;
     println!(
         "bringup: frames saved in {}: single.bin ({} frame), run.bin ({} frames), {} bytes a frame",
         dir,
@@ -1136,10 +1120,7 @@ fn first_frame_step(
     let single = got.single.first().map(measure).ok_or("the Single returned no frame")?;
     println!("bringup: Single: {}", ff::analysis_line(&single));
     let (Some(freq), Some(_)) = (single.freq_hz, single.duty) else {
-        return Err(format!(
-            "the Single's frame holds no two-level signal with edges (is the probe compensation output on CH{channel}?); {}",
-            b::POWER_OFF
-        ));
+        return Err(format!("the Single's frame holds no two-level signal with edges (is the probe compensation output on CH{channel}?); {}", b::POWER_OFF));
     };
     let near = (freq - 1000.0).abs() <= 10.0;
     println!(
@@ -1173,9 +1154,7 @@ fn first_frame_step(
     if !near {
         return Err(format!("the Single's frequency is not within 1 % of 1 kHz; {}", b::POWER_OFF));
     }
-    println!(
-        "bringup: first acquisition done; the stop sequence followed the last read (no check that the board is idle)"
-    );
+    println!("bringup: first acquisition done; the stop sequence followed the last read (no check that the board is idle)");
     Ok(())
 }
 
@@ -1691,11 +1670,7 @@ mod tests {
         census(&mut r, true, 3).unwrap();
         assert_eq!(r.chip.requests(), 2, "the second cycle switches the lines the first took");
         let offs: Vec<usize> =
-            r.ev.iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e, Ev::Supply(n, false) if n == b::line::AFE_POWER))
-                .map(|(i, _)| i)
-                .collect();
+            r.ev.iter().enumerate().filter(|(_, e)| matches!(e, Ev::Supply(n, false) if n == b::line::AFE_POWER)).map(|(i, _)| i).collect();
         let clocks: Vec<usize> = r.ev.iter().enumerate().filter(|(_, e)| **e == Ev::Clock).map(|(i, _)| i).collect();
         assert_eq!((offs.len(), clocks.len()), (2, 2), "two cycles");
         for (o, c) in offs.iter().zip(&clocks) {
@@ -1823,12 +1798,9 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (s, n) = first_frame_settings(&a(&[]), true).unwrap().unwrap();
         assert_eq!((s.offset_nv, s.level_nv, s.sweep, n), (0, 0, ff::Sweep::Normal, 10));
-        let (s, n) = first_frame_settings(
-            &a(&["--offset-mv", "-150", "--level-mv", "150", "--auto-sweep", "--frames", "3"]),
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let (s, n) = first_frame_settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--auto-sweep", "--frames", "3"]), true)
+            .unwrap()
+            .unwrap();
         assert_eq!((s.offset_nv, s.level_nv, s.sweep, n), (-150_000_000, 150_000_000, ff::Sweep::Auto, 3));
         assert!(first_frame_settings(&a(&["--offset-mv", "-150"]), false).is_err());
         assert_eq!(first_frame_settings(&a(&[]), false), Ok(None));
@@ -1871,13 +1843,12 @@ mod tests {
         std::fs::write(&good, "pre 2e 003f 000b\n").unwrap();
         std::fs::write(&bad, "pre 08 ffff 0\n").unwrap();
         let p = |f: &std::path::Path| f.to_str().unwrap().to_string();
-        assert_eq!(afe_overrides(&a(&[]), false, ff::AnalogChannel::Ch4), Ok(ff::Overrides::default()));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, ff::AnalogChannel::Ch4)
-            .unwrap_err()
-            .contains("needs --until first-frame"));
-        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, ff::AnalogChannel::Ch4).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
-        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, ff::AnalogChannel::Ch4).unwrap_err().contains("override line 1"));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, ff::AnalogChannel::Ch4).is_err());
+        let channel = ff::AnalogChannel::Ch2;
+        assert_eq!(afe_overrides(&a(&[]), false, channel), Ok(ff::Overrides::default()));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, channel).unwrap_err().contains("needs --until first-frame"));
+        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, channel).unwrap().pre, [(1, 0x2e, 0x003f, 0x000b)]);
+        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, channel).unwrap_err().contains("override line 1"));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, channel).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(code_stats(&[10, 10, 10]), "min 10 max 10 mean 10.0 sd 0.0");
     }
@@ -1908,14 +1879,15 @@ mod tests {
         for n in ["cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"] {
             write(n, &vec![0u8; size(n)]);
         }
-        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], ff::AnalogChannel::Ch4).unwrap();
+        let channel = ff::AnalogChannel::Ch4;
+        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], channel).unwrap();
         assert_eq!((c.selection().slot, c.record.gain), (430, 1.25));
         assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
-        let e = first_frame_inputs(Some("MHO934"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO934"), &[&d], channel).unwrap_err();
         assert!(e.contains("bank 2 record 430 holds another key"), "the MHO934's bank: {}", e);
-        assert!(first_frame_inputs(Some("XYZ"), &[&d], ff::AnalogChannel::Ch4).is_err());
+        assert!(first_frame_inputs(Some("XYZ"), &[&d], channel).is_err());
         std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
-        let e = first_frame_inputs(Some("MHO984"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO984"), &[&d], channel).unwrap_err();
         assert!(e.starts_with("no cal_lsb.hex passed"), "{}", e);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1978,8 +1950,7 @@ mod tests {
         };
         let (pref, def) = (dir("data"), dir("default"));
         let file = |d: &str, p: &[u8]| {
-            std::fs::write(format!("{}/cal_adc.hex", d), oos_hal::dho::calfile::build(p, (2026, 12, 6, 0, 0, 0)))
-                .unwrap()
+            std::fs::write(format!("{}/cal_adc.hex", d), oos_hal::dho::calfile::build(p, (2026, 12, 6, 0, 0, 0))).unwrap()
         };
         let mut p = vec![0u8; 1936];
         p[0x050] = 32;
@@ -2013,18 +1984,10 @@ mod tests {
         let n = 4 + 4 * 818;
         let mut bus = AfeBus { fail_at: Some(n + 2), ..Default::default() };
         let e = afe(&mut bus, false).unwrap_err();
-        assert!(
-            e.starts_with("CH3 register 0: line failed, after the four set-ups") && e.ends_with(b::POWER_OFF),
-            "{}",
-            e
-        );
+        assert!(e.starts_with("CH3 register 0: line failed, after the four set-ups") && e.ends_with(b::POWER_OFF), "{}", e);
         let mut bus = AfeBus { fail_at: Some(1), ..Default::default() };
         let e = afe(&mut bus, false).unwrap_err();
-        assert!(
-            e.starts_with("CH2 register 0: line failed, before any set-up write") && e.ends_with(b::POWER_OFF),
-            "{}",
-            e
-        );
+        assert!(e.starts_with("CH2 register 0: line failed, before any set-up write") && e.ends_with(b::POWER_OFF), "{}", e);
         assert!(bus.ops.iter().all(|(_, o)| o.is_none()), "nothing written");
     }
 }

@@ -114,19 +114,6 @@ impl Session {
         (report, self.first_target(result))
     }
 
-    pub fn start_pair(
-        &mut self,
-        io: &mut impl Io,
-        pair: (AnalogChannel, [(&Cal, &Settings); 2]),
-        h: &Horizontal,
-        adc: (&mut Shadows, &mut Fpga),
-        afe: &mut [AfeShadow; 2],
-        mode: &PairMode,
-    ) -> Result<View, String> {
-        self.check_initial()?;
-        self.first_target(start_pair(io, pair, h, adc, afe, mode))
-    }
-
     pub fn start_group(
         &mut self,
         io: &mut impl Io,
@@ -316,21 +303,6 @@ impl Configured<'_> {
         let view = self.0.scope.horizontal_for_mode(io, request, first, second, sweep)?;
         self.0.view = Some(view);
         Ok(view)
-    }
-
-    pub fn pair_trigger(
-        &mut self,
-        io: &mut impl Io,
-        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
-        request: (&Horizontal, Processing),
-        waves: [Wave; 2],
-        sweep: Sweep,
-    ) -> Result<View, String> {
-        if self.0.scope.shape.pair_inputs() != Some(PairInputs::Ch1Ch4) {
-            return Err("this trigger selection requires CH1 and CH4".into());
-        }
-        let wave = |i: usize| Some(GroupWave { settings: *settings[i], wave: waves[i] });
-        self.group_trigger(io, (source, slope, filter), request, [wave(0), wave(1), None, None], sweep)
     }
 
     pub fn group_trigger(

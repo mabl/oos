@@ -441,19 +441,20 @@ probe compensation edge at 2 us/div and the square at 200 us/div with the 20 MHz
 and at 2 ms/div with 1.25k points (50 kSa/s and less at the smallest depth) the samples were not in time order; not
 yet known why. Take 10k points or more meanwhile.
 
-**What it covers:** hardware code 3 only, one channel (`--channel 1` to `--channel 4`) or CH1+CH4
-(`--channel 1,4`), at 1 MOhm in Normal acquisition; without `--channel`, the inputs and trigger of the saved
-setup the screen restored, or CH1 alone without a saved setup. Each input has its own scale
-(1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The supported edge
-source is the selected input, or either input in the pair. Startup uses a rising edge, on CH1
-for the pair. RUN, STOP, AUTO, NORMAL, SINGLE, the time base, Auto or supported explicit depths
-through 100M points with one input or 50M per input with the pair, and positions inside the record
-are subject to the [time base and read limits](protocols/mho-acquisition.md). Another mask requires another
-own start; the screen holds unsupported settings, including other masks, 50 Ohm and faster
-rates. The two channels of the pair are published from the same frame; both take the requested
-vertical setting at startup, then follow their own controls. The pair is synthetic-tested,
-not verified on hardware. Not the default (ADR 0010): the start from the unit's own snapshot stays what
-`oos-mho-live` and the boot run.
+**What it covers:** hardware code 3 only, 1 MOhm Normal acquisition at rates up to 500 MSa/s.
+`--channel LIST` accepts one to four comma-separated channels in ascending order, with no
+duplicates. Without it, a manual or enabled boot start uses the saved setup's restored analog
+channel set and edge source. A saved source outside that set is refused. No stock cold
+power-on selection has been established; without a saved setup, OOS falls back to CH1 alone.
+With an explicit list, the lowest selected input is the initial source. Any selected input
+can trigger after startup. All inputs in the frame share the time base but have their own
+scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The unextended
+Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
+three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply.
+Change the mask by starting again: the screen restores live mask changes with a toast.
+Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
+than CH1+CH4 have only synthetic signal tests.
+The own start is not the default (ADR 0010).
 
 To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
 picks the calibration records by the model, and this build cannot read the model from the unit yet: give it once in
@@ -461,9 +462,10 @@ picks the calibration records by the model, and this build cannot read the model
 
 ```sh
 echo "model = MHO934" >> /oos/limits.conf     # once: MHO934, MHO954, MHO984 or MHO98
-oos-mho-live --own                       # the saved setup's inputs, or CH1 alone; 50 mV/div, 200 us/div, 10k points
+oos-mho-live --own                       # saved setup's inputs and source, or CH1 alone
 oos-mho-live --own --channel 1           # CH1 only; the screen follows CH1 then
 oos-mho-live --own --channel 1,4         # CH1 and CH4; initially triggers on CH1
+oos-mho-live --own --channel 2,3,4       # CH2, CH3 and CH4; initially triggers on CH2
 oos-mho-live --own --scale-mv 500 --timebase-ns 1000000 --depth 100000   # another first setting
 echo "" > /oos/mho-own-start             # the own start at every boot instead of the snapshot's (rm to go back)
 ```
@@ -471,6 +473,9 @@ echo "" > /oos/mho-own-start             # the own start at every boot instead o
 After an own start dies without a result, `oos-mho-live` calls `oos-fpgad mho-start --own --power-off --yes`.
 This command requires the board lock but not a saved input selection. It accepts no acquisition options
 and performs no release without `--yes`.
+
+The diagnostic `oos-fpgad bringup --until first-frame` tests one input with the probe compensation signal.
+Use `--channel N` to select it; otherwise it uses the restored trigger input or the CH1 fallback.
 
 The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
 FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). If the

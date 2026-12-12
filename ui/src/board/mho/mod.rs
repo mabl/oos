@@ -231,26 +231,24 @@ impl Board for Mho {
         }
         let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
         #[cfg(target_os = "linux")]
-        let channel = own::CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
+        let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(target_os = "linux"))]
         let channel = 0;
         #[cfg(target_os = "linux")]
-        let pair = own::PAIR.load(std::sync::atomic::Ordering::Relaxed);
+        let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
         #[cfg(not(target_os = "linux"))]
-        let pair = false;
-        if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed) {
-            own_mode_entry(m, pair);
+        let mask = 1;
+        let shape = own_shape(mask, channel);
+        if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
+            && shape.supports_processing(own_processing(m))
+        {
+            own_mode_entry(m, shape.is_pair());
         }
         #[cfg(target_os = "linux")]
-        let mut back = own_target_from(
-            m,
-            [crate::board::lock(&own::LIMITS).as_ref(), crate::board::lock(&own::SECOND_LIMITS).as_ref()],
-            last,
-            channel,
-            pair,
-        );
+        let mut back =
+            own_target_shape(m, crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref), last, shape);
         #[cfg(not(target_os = "linux"))]
-        let mut back = own_target_from(m, [None; 2], last, channel, pair);
+        let mut back = own_target_shape(m, [None; 4], last, shape);
         match own_holdoff(m.holdoff as f64) {
             Ok(_) => HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed),
             Err(why) => {
@@ -261,11 +259,12 @@ impl Board for Mho {
         HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
         HELD_ACQ.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
-            format!(
-                "MHO900: own start on {} (1 MOhm, up to 500 MSa/s); not applied: {}",
-                if pair { "CH1+CH4".to_string() } else { format!("CH{} alone", channel + 1) },
-                back.join(", ")
-            )
+            let inputs = if shape.lanes() == 1 {
+                format!("CH{} alone", channel + 1)
+            } else {
+                shape.active().map(|(_, c)| format!("CH{}", c.index() + 1)).collect::<Vec<_>>().join("+")
+            };
+            format!("MHO900: own start on {} (1 MOhm, up to 500 MSa/s); not applied: {}", inputs, back.join(", "))
         })
     }
 
@@ -531,12 +530,34 @@ fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str>
 /// `own_target` with the step `last` the screen's time base held before (`HELD_TSCALE`): a step not covered moves on
 /// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
 /// the nearest covered one.
+#[cfg(test)]
 fn own_target_from(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 2],
     last: Option<usize>,
     channel: usize,
     pair: bool,
+) -> Vec<&'static str> {
+    let mask = if pair { 9 } else { 1 << channel };
+    let mut by_channel = [None; 4];
+    by_channel[channel] = limits[0];
+    if pair {
+        by_channel[3] = limits[1];
+    }
+    own_target_shape(m, by_channel, last, own_shape(mask, channel))
+}
+
+fn own_shape(mask: u32, channel: usize) -> oos_hal::mho::first_frame::AcquisitionShape {
+    use oos_hal::mho::first_frame as ff;
+    ff::AcquisitionShape::from_mask(mask, ff::AnalogChannel::from_index(channel).expect("started channel"))
+        .expect("started mask")
+}
+
+fn own_target_shape(
+    m: &mut Model,
+    limits: [Option<&OffsetLimits>; 4],
+    last: Option<usize>,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
 ) -> Vec<&'static str> {
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
@@ -547,9 +568,10 @@ fn own_target_from(
         }
         differs
     };
-    let active = |c: usize| if pair { c == 0 || c == ff::CHANNEL } else { c == channel };
+    let channel = shape.trigger().index();
+    let active = |c: usize| c < 4 && shape.mask() & (1 << c) != 0;
     if pin(!active(m.trig_src) || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
-        if pair {
+        if shape.lanes() != 1 {
             let source = if active(m.trig_src) { m.trig_src } else { channel };
             m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
         } else {
@@ -564,7 +586,7 @@ fn own_target_from(
             k.on = selected;
         }
         if selected {
-            let (offset, scale, probe) = hold_vertical(k, limits[usize::from(pair && c == ff::CHANNEL)], &mut pin);
+            let (offset, scale, probe) = hold_vertical(k, limits[c], &mut pin);
             if c == m.trig_src {
                 let (lo, hi) = edge_coupling(m.trig_coup).level_limits(offset, scale);
                 let level = screen_nv(m.trig_level as f64 / probe);
@@ -579,16 +601,19 @@ fn own_target_from(
             }
         }
     }
+    if pin(!shape.supports_processing(own_processing(m)), "the acquisition mode") {
+        m.acq = AcqMode::Normal;
+    }
     let depths = crate::model::mdepths();
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
     if m.acq == AcqMode::Average {
-        let max = ff::average_depth_limit(pair, false) as u64;
+        let max = ff::average_depth_limit(shape.is_pair(), false) as u64;
         if pin(points(m.mdepth) > max, "the Average depth") {
             m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
         }
     }
     if pin(
-        m.mdepth != 0 && !ff::supported_depth(points(m.mdepth) as u32, pair),
+        m.mdepth != 0 && !shape.lane_mode().supported_depth(points(m.mdepth) as u32),
         "the memory depth for the active channels",
     ) {
         m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
@@ -597,7 +622,7 @@ fn own_target_from(
     let ts = tscales();
     let at = |i: usize| {
         let timebase_fs = ff::timebase_key(ts[i] as f64)?;
-        ff::view_for(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, pair).ok()
+        shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal).ok()
     };
     if pin(at(m.tscale).is_none(), "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)") {
         let now = ts[m.tscale];
@@ -620,8 +645,8 @@ fn own_target_from(
         }
     }
     let processing = own_processing(m);
-    let covered = processing != ff::Processing::Normal
-        && at(m.tscale).is_some_and(|v| ff::view_for_mode(&v.h, pair, processing).is_ok());
+    let covered =
+        processing != ff::Processing::Normal && at(m.tscale).is_some_and(|v| shape.view(&v.h, processing).is_ok());
     if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
@@ -886,6 +911,35 @@ mod tests {
             assert!(!own_target(&mut m, None).contains(&"the acquisition mode"));
             assert_eq!(own_processing(&m), Processing::HighRes(profile));
         }
+    }
+
+    #[test]
+    fn a_three_input_start_holds_its_mask_but_accepts_any_active_trigger() {
+        let mut m = Model::default();
+        let shape = own_shape(0b1110, 1);
+        m.ch[0].on = true;
+        m.ch[3].on = false;
+        m.trig_src = 3;
+        let held = own_target_shape(&mut m, [None; 4], None, shape);
+        assert!(held.contains(&"CH1"));
+        assert!(held.contains(&"CH4 off"));
+        assert_eq!(m.trig_src, 3);
+        assert_eq!(m.ch.each_ref().map(|c| c.on), [false, true, true, true]);
+        m.trig_src = 0;
+        assert!(own_target_shape(&mut m, [None; 4], None, shape).contains(&"the trigger source"));
+        assert_eq!(m.trig_src, 1);
+    }
+
+    #[test]
+    fn a_four_lane_start_rejects_average_without_reducing_normal_depth() {
+        let mut m = Model::default();
+        let shape = own_shape(15, 0);
+        m.mdepth = crate::model::mdepths().iter().position(|d| d.1 == 25_000_000).unwrap();
+        m.tscale = crate::model::tscales().iter().position(|&s| s == 0.01).unwrap();
+        let before = (m.mdepth, m.tscale);
+        m.acq = AcqMode::Average;
+        assert!(own_target_shape(&mut m, [None; 4], None, shape).contains(&"the acquisition mode"));
+        assert_eq!((m.mdepth, m.tscale, m.acq), (before.0, before.1, AcqMode::Normal));
     }
 
     #[test]

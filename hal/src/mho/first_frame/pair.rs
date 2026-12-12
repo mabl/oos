@@ -1,16 +1,11 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! CH1+CH4's shared setup and the physical-channel to acquisition-lane mappings.
+//! Two-input setup and physical input to wire lane mappings.
 
 use super::*;
-use crate::mho::range::ChannelAdc;
 #[cfg(test)]
-use crate::mho::tpu::Slope;
-
-/// Physical capture mask and payload order of the supported pair.
-pub const PAIR_MASK: u32 = 0b1001;
-pub const PAIR_CHANNELS: [SingleChannel; 2] = [SingleChannel::Ch1, SingleChannel::Ch4];
+use crate::mho::{range::ChannelAdc, tpu::Slope};
 
 /// One input's waveform and filter setting, in physical input order for a pair.
 pub type Wave = (Wpu, Band);
@@ -20,9 +15,9 @@ const CHANNEL_DELAY_POINT_FS: u32 = 250_000;
 const PAIR_CHANNEL_DELAY_BASE: u32 = 240;
 
 impl Frame {
-    /// Ordinary CH1+CH4 payload: LE16 words alternate CH1, CH4 at each sample index.
-    /// This is the stock CPU's association; physical alignment is open (G-ACQ-26).
-    pub fn pair_codes(&self) -> [Vec<u16>; 2] {
+    /// Two-lane payload in wire order.
+    #[cfg(test)]
+    pub(super) fn pair_codes(&self) -> [Vec<u16>; 2] {
         std::array::from_fn(|lane| self.lane_codes(LaneMode::Pair, lane).expect("pair lane"))
     }
 
@@ -174,15 +169,16 @@ impl<I: Io> Seq<'_, I> {
     }
 }
 
-/// Configure the admitted pair with the selected comparator. The two AFE shadows and calibration
+/// Configure CH1+CH4, initially triggered on CH1. The two AFE shadows and calibration
 /// records are in physical channel order. Publish no scope or AFE state on a failure.
+#[cfg(test)]
 pub(super) fn start_pair(
     io: &mut impl Io,
-    (source, channels): (AnalogChannel, [(&Cal, &Settings); 2]),
+    channels: [(&Cal, &Settings); 2],
     h: &Horizontal,
     adc: (&mut Shadows, &mut Fpga),
     afe: &mut [AfeShadow; 2],
-    mode: &PairMode,
+    mode: &start::PairMode,
 ) -> Result<(Scope, View), String> {
     let [(a, sa), (b, sb)] = channels;
     let a = Cal { adc: ChannelAdc::Pair(mode.clone()), ..a.clone() };
@@ -190,7 +186,7 @@ pub(super) fn start_pair(
     let mut shadows = [Some(afe[0]), Some(afe[1]), None, None];
     let result = grouped::start_group(
         io,
-        AcquisitionShape::from_mask(9, source)?,
+        test_shape(true, AnalogChannel::Ch1),
         [Some((&a, sa)), Some((&b, sb)), None, None],
         h,
         adc,

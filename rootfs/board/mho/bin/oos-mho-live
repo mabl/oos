@@ -2,7 +2,7 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 # The MHO900's acquisition start for the screen (docs/mho.md, "First acquisition" and "OOS's own start"), at boot
-# (oos-board early) and by hand. Everything it sets on the acquisition board is gone at power-off.
+# (rcS, after preparing the saved input selection) and by hand. Everything it sets on the board is gone at power-off.
 #
 #   oos-mho-live [FILE]            the start from the unit's own snapshot of the stock system (tools/mho-check.py
 #                                  --snapshot; FILE: /oos/mho-snapshot.txt if not given): runs `oos-fpgad mho-start
@@ -12,14 +12,14 @@
 #                                  the same without the bring-up (supplies, clock chip, FPGA image): the ADCs, the link
 #                                  and the FPGA's configuration are set again on the running board (mho-test.py
 #                                  --restarts)
-#   oos-mho-live --own [--channel 1-4|1,4] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
+#   oos-mho-live --own [--channel LIST] [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
 #                                  OOS's own start, without any recording of the stock system: `oos-fpgad mho-start
 #                                  --own --yes` of the image, from the unit's calibration files in /rigol/data; one
 #                                  channel, CH4 by default (docs/mho.md, "OOS's own start"). Then oos-ui on the board
 #                                  (--hw --mho-own) when the start exited 0 and handed the board over at the setting
 #                                  asked for (its exact RESULT: acquiring ... line); a start that ended without a
 #                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`
-#   oos-mho-live --boot            at boot (rcS): the own start when /oos/mho-own-start is there (its one
+#   oos-mho-live --boot            at boot: the own start when /oos/mho-own-start is there (its one
 #                                  line holds the options of --own, or nothing), else the snapshot's; and only after
 #                                  rcS wrote oos-ui's arguments (at most 60 s), so that rcS cannot write them back to
 #                                  the demo's after this start
@@ -43,7 +43,7 @@ board=${OOS_BOARD_BIN:-/bin/oos-board}
 REPORT=$data/mho-start.txt
 FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
 RUN=$tmp/oos-mho-start.run
-USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--channel 1-4|1,4 --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
+USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--channel LIST --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
 # the own start's RESULT line at the setting it was asked for (own_result MV NS N CH: whole mV/div,
 # ns/div, points and channel number, checked); the time base and depth as the start names them (200 us/div, 10k)
 own_result() {
@@ -76,17 +76,25 @@ result() {
 # own_options WORD...: the own start's options from WORD... (--scale-mv MV, --offset-mv MV, --level-mv MV, MV whole
 # millivolts, the scale's positive; --timebase-ns NS, whole nanoseconds per division, and --depth N, points, both
 # positive; each once) into $own; 1 with the reason in $bad for anything else (a fixed text: no word of the input in it)
+channel_list() {
+	case "$1" in
+	[1-4] | 1,[2-4] | 2,[34] | 3,4 | 1,2,[34] | 1,3,4 | 2,3,4 | 1,2,3,4) return 0;;
+	*) return 1;;
+	esac
+}
+
 own_options() {
 	own=
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--channel | --scale-mv | --offset-mv | --level-mv | --timebase-ns | --depth) ;;
-		*) bad="a word that is not --channel 1-4|1,4, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
+		*) bad="a word that is not --channel LIST, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
 		esac
 		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
 		case "$1 ${2:-}" in
-		"--channel "[1-4] | "--channel 1,4") ;;
-		--channel\ *) bad="--channel takes 1 to 4 or 1,4"; return 1;;
+		--channel\ *) channel_list "${2:-}" || {
+			bad="--channel takes a comma-separated list of unique channels 1 to 4 in ascending order"; return 1;
+		};;
 		"--scale-mv " | --scale-mv\ *[!0-9]* | "--scale-mv 0"*) bad="$1 takes whole millivolts per division"; return 1;;
 		"--timebase-ns " | --timebase-ns\ *[!0-9]* | "--timebase-ns 0"*) bad="$1 takes whole nanoseconds per division"; return 1;;
 		"--depth " | --depth\ *[!0-9]* | "--depth 0"*) bad="$1 takes whole points"; return 1;;
@@ -170,13 +178,13 @@ if [ "$mode" = own ]; then
 	*" --channel "*) channel=${own#*--channel }; channel=${channel%% *}; source=${channel%%,*};;
 	*)
 		if [ -e "$tmp/oos-mho-selection" ]; then
-			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! { case "$channel" in [1-4] | 1,4) true;; *) false;; esac; } ||
+			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! channel_list "$channel" ||
 				[ -n "$rest" ] || ! { case "$source" in [1-4]) true;; *) false;; esac; }; then
 				result "RESULT: refused: the saved setup has no supported analog selection; use --channel LIST; nothing switched on"
 				exit 2
 			fi
-			case "$channel:$source" in
-			1:1 | 2:2 | 3:3 | 4:4 | 1,4:1 | 1,4:4) ;;
+			case ",$channel," in
+			*",$source,"*) ;;
 			*)
 				result "RESULT: refused: the saved trigger input is not enabled; use --channel LIST; nothing switched on"
 				exit 2;;
