@@ -254,8 +254,12 @@ pub fn jump(sync: impl FnOnce(), last: impl FnOnce() -> Result<(), String>, rebo
 
 #[cfg(target_os = "linux")]
 mod sys {
-    // the generic syscall table (arm64): the musl target of the libc crate does not name it
+    // the generic syscall table (arm64): the musl target of the libc crate does not name it there. x86_64 has its own
+    // number (320; 294 is inotify_init1 there), which the libc crate names
+    #[cfg(not(target_arch = "x86_64"))]
     const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
+    #[cfg(target_arch = "x86_64")]
+    use libc::SYS_kexec_file_load as SYS_KEXEC_FILE_LOAD;
     const KEXEC_FILE_UNLOAD: libc::c_ulong = 1;
 
     fn memfd(name: &str, data: &[u8]) -> Result<std::fs::File, String> {
