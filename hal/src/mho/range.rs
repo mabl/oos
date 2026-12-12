@@ -7,7 +7,7 @@
 //! filter flags of the bandwidth. `first_frame` composes the first target and every later change of CH4's vertical
 //! setting from them (and re-exports them). Read from the unit's files only; nothing here touches the board.
 
-use super::adc_start::{self as start, PairMode, SingleMode};
+use super::adc_start::{self as start, PairMode, QuadMode, SingleMode};
 use super::first_frame::{spu, AfeOp, AnalogChannel, Gear, OffsetDac, CHANNEL, SCALE_NV};
 use super::{afe_init, calfiles};
 use crate::dho::afe::Rec;
@@ -113,6 +113,7 @@ pub struct Cal {
 pub(super) enum ChannelAdc {
     Single(SingleMode),
     Pair(PairMode),
+    Quad(QuadMode),
 }
 
 impl Cal {
@@ -123,7 +124,7 @@ impl Cal {
     pub fn pair_adc(&self) -> Result<&PairMode, &'static str> {
         match &self.adc {
             ChannelAdc::Pair(mode) => Ok(mode),
-            ChannelAdc::Single(_) => Err("the calibration is not for the CH1+CH4 ADC mode"),
+            _ => Err("the calibration is not for the CH1+CH4 ADC mode"),
         }
     }
 
@@ -338,6 +339,30 @@ pub fn pair_books(
     let a = vertical_book(vertical, lsb, zero, bandwidth, model, 0, mode.clone())?;
     let b = vertical_book(vertical, lsb, zero, bandwidth, model, CHANNEL, mode)?;
     Ok([a, b])
+}
+
+/// Each enabled input gets its own high-impedance vertical, zero and bandwidth
+/// records, with a checked extent; all share the matching checked ADC mode.
+/// A three-input selection has an empty book at the disabled wire lane.
+pub fn layout_books(
+    payloads: [&[u8]; 5],
+    model: u32,
+    shape: super::first_frame::AcquisitionShape,
+) -> Result<[Option<Book>; 4], String> {
+    let [v, l, z, b, a] = payloads;
+    let mode = match shape.lane_mode() {
+        super::horizontal::LaneMode::Single => ChannelAdc::Single(start::mode_fields(a, shape.trigger())?),
+
+        super::horizontal::LaneMode::Pair => {
+            ChannelAdc::Pair(start::pair_fields(a, shape.pair_inputs().expect("pair inputs"))?)
+        }
+        super::horizontal::LaneMode::Quad => ChannelAdc::Quad(start::quad_fields(a)?),
+    };
+    let mut books = [None, None, None, None];
+    for (lane, channel) in shape.active() {
+        books[lane] = Some(vertical_book(v, l, z, b, model, channel.index(), mode.clone())?);
+    }
+    Ok(books)
 }
 
 fn vertical_book(

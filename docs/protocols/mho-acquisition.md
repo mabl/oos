@@ -381,11 +381,28 @@ selector 10 takes four successive positions from each bank.
 
 At or below 500 MSa/s the preliminary correction call in grouped mode
 application clears `0x1574` bit 0 without a reset, slot write or wait. The
-final call after the rate write does the same for CH1+CH4. For one input both calls set that
+final call after the rate write does the same. For one input both calls set that
 bit and wait 20 ms. The correction-slot reset and retention on the FPGA are
 not established (G-ACQ-25). A failed mode application does not publish an
 applied state. These are software sequences; the new grouped modes have not
 run on hardware.
+
+Grouped Normal configuration uses two wire slots for a pair and four for
+three or four inputs. A pair's payload alternates its two inputs in ascending
+channel order. In four-lane mode, the payload has one slot per physical input;
+the application skips the unselected slot when publishing traces. The ADC
+still gets the four-lane mux and all four timing fields. The disabled input
+keeps its front-end and coarse-gain byte; its waveform gain is zero. This is
+the software association, not a physical lane identification.
+
+Each active input supplies its own 1 MOhm vertical records and comparator
+coordinates. The comparator source is the master of the channel delays.
+Pairs use the two-lane residual rule; the four-lane path uses the relative
+board vector `[0, −500, −250, −750]` ps. Both grouped paths round waveform
+fine codes to the nearest sample, with half-samples away from zero. The
+unextended per-lane depth caps are 50M and 25M. Four-lane screen compression
+also accounts for the byte limit of one DMA read without changing native
+record depth or the requested per-lane window.
 
 ### 1.4 The first acquisition without a recording (hardware code 3)
 

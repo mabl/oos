@@ -69,20 +69,22 @@ pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilt
 mod fir;
 mod gear;
 pub use gear::Gear;
+mod grouped;
 mod mode;
 mod pair;
 mod retained;
-pub use retained::check_retained_page;
+pub use retained::{check_retained_page, check_retained_page_for};
 mod session;
 pub use session::{Armed, Configured, Session};
 mod shape;
 #[cfg(test)]
 use shape::test_shape;
 pub use shape::AnalogChannel as SingleChannel;
-pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
+pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute, QuadRoute};
 mod timing;
 mod words;
-use pair::{pair_filter_mask, pair_filters, start_pair};
+pub use grouped::{GroupWave, GroupWaves};
+use pair::start_pair;
 pub use pair::{Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
 use words::{AcquisitionDelay, ProcessingPulse, ReadoutDelay, ScuControl};
@@ -1176,6 +1178,10 @@ impl<I: Io> Seq<'_, I> {
     /// processing), with the lane filter flags of `band` and the lane inversion flags `inversion` (all four with the
     /// hardware-version word's inverting value).
     fn configuration(&mut self, v: &View, wave: Wave, other: Option<Wave>, inversion: u32) {
+        self.configuration_lanes(v, [Some(wave), other, None, None], inversion);
+    }
+
+    fn configuration_lanes(&mut self, v: &View, waves: [Option<Wave>; 4], inversion: u32) {
         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
@@ -1183,14 +1189,16 @@ impl<I: Io> Seq<'_, I> {
         self.w1004(self.s.s1004 | spu::ADC_ORDERING);
         self.w4008(self.s.s4008 | ANALOG_PROCESSING);
         self.w4008(self.s.s4008 & !LA_PROCESSING);
-        let lane_max = if self.s.pair() { PAIR_LANE_MAX_RATE } else { LANE_MAX_RATE };
+        let lane_max = self.s.shape.lane_mode().max_rate();
         let average_sinc = if v.rate < lane_max / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
         self.w1004((self.s.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
         let residual = self.channel_delays();
         self.processing_pulse(ProcessingPulse::PreprocessingReset, true);
         self.processing_pulse(ProcessingPulse::PreprocessingReset, false);
         self.w1004((self.s.s1004 & !spu::INVERSION) | (inversion << spu::INVERSION_SHIFT & spu::INVERSION));
-        let filters = other.map_or(filter_flags(wave.1), |(_, band)| pair_filters(wave.1, band));
+        let filters = waves.iter().enumerate().fold(0, |flags, (lane, wave)| {
+            flags | wave.map_or(0, |(_, band)| filter_flags(band) & self.s.filter_mask(lane))
+        });
         self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filters);
         let (control, low) = if v.rate > spu::LOW_RATE_BASE {
             (spu::HIGH_RATE_PATH | (lane_max / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
@@ -1200,7 +1208,8 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::RATE, control);
         self.w(spu::RATE_LOW, low);
         self.w(spu::RATE_COMPANION, 0);
-        start::stray_low_rate(self.io, &mut self.s.fpga.adjust, self.s.shape.is_pair());
+        let grouped = self.s.lanes() != 1;
+        start::stray_low_rate(self.io, &mut self.s.fpga.adjust, grouped);
         self.r.fpga_writes += 1;
         self.configure_mode(v, lane_max);
         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
@@ -1243,7 +1252,11 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
         self.s.delay = ReadoutDelay(self.s.delay).clear();
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
-        let coarse_select = if self.s.pair() { &[1, 2][..] } else { &[self.s.mask()][..] };
+        let coarse_select = match self.s.shape.lane_mode() {
+            LaneMode::Single => &[self.s.mask()][..],
+            LaneMode::Pair => &[1, 2],
+            LaneMode::Quad => &[1, 2, 4, 8],
+        };
         for &selector in coarse_select {
             self.delay_word(spu::COARSE_DELAY_MAIN, selector, 0);
         }
@@ -1256,11 +1269,7 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::TRANSMIT_MAIN, tx8(v.points));
         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
         self.w(spu::MULTIPLIER, spu::multipliers(false, 1, 1));
-        if let Some((w, _)) = other {
-            self.pair_wpu([wave.0, w]);
-        } else {
-            self.wpu(&wave.0);
-        }
+        self.configure_wpu(waves);
         // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
         self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
         self.w(SCU_INTERVAL, TimerTicks::from_fs(Femtoseconds(MASK_OFF_RESET_FS)).0 as u32);
@@ -1538,7 +1547,7 @@ impl Scope {
         let checks = [
             (self.fpga.s4004 & SCU_RUN == 0, "the SCU's run request is not clear (the acquisition is not stopped)"),
             (self.s4008 & CHANNEL_MASK == self.mask(), "the capture mask is not of the selected channel(s)"),
-            (!self.pair() || self.fpga.adjust & start::OFFSET_BYPASS == 0, "the pair's correction bypass is set"),
+            (self.lanes() == 1 || self.fpga.adjust & start::OFFSET_BYPASS == 0, "the grouped correction bypass is set"),
             (
                 self.s201c & trig::SOURCE == trig::source(a, trig::BANK_A_QUALIFIER, a + 1, trig::BANK_B_QUALIFIER),
                 "the rising trigger route is not of the selected channel",
@@ -1606,10 +1615,10 @@ impl Scope {
         second: Option<Wave>,
         sweep: Sweep,
     ) -> Result<View, String> {
-        if self.pair() != second.is_some() {
+        if self.lanes() == 4 || self.pair() != second.is_some() {
             return Err("waveform settings do not match the capture mask".into());
         }
-        let v = view_for_mode(h, self.pair(), processing)?;
+        let v = self.shape.view(h, processing)?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
@@ -1748,8 +1757,8 @@ impl Scope {
         self.with(io, |q| {
             q.bracketed_for(channel, &ops)?;
             if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
-                if q.s.pair() {
-                    q.pair_coarse_gain(lane, &w_to);
+                if q.s.lanes() != 1 {
+                    q.grouped_coarse_gain(lane, &w_to);
                     for (regs, word) in [
                         (spu::MAIN_GAINS, w_to.gain_word),
                         (spu::MAIN_OFFSETS, w_to.offset_word),
@@ -1757,14 +1766,16 @@ impl Scope {
                         (spu::ZOOM_OFFSETS, w_to.offset_word),
                     ] {
                         q.w(regs[lane], word);
-                        q.w(regs[lane + 2], word);
+                        if q.s.pair() {
+                            q.w(regs[lane + 2], word);
+                        }
                     }
                 } else {
                     q.wpu(&w_to);
                 }
             }
             if vf.band != vt.band {
-                let mask = if q.s.pair() { pair_filter_mask(lane) } else { spu::FILTER_FLAGS };
+                let mask = q.s.filter_mask(lane);
                 q.w1004((q.s.s1004 & !mask) | (filter_flags(vt.band) & mask));
             }
             if level_words {
@@ -3148,7 +3159,6 @@ mod tests {
         b.record.zero += 100;
         let mut afe = PAIR_CHANNELS.map(|ch| AfeShadow::new(ch, shadows()));
         let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
-        assert_eq!(PairRoute::new(PairInputs::Ch2Ch3, AnalogChannel::Ch2), Err("unsupported pair"));
         let other = PairMode::fixture(PairInputs::Ch2Ch3, test_adc_fields());
         let pair = (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]);
         let (adc0, fpga0, afe0) = (adc.clone(), fpga, afe);
@@ -3218,6 +3228,110 @@ mod tests {
         assert!(writes_to_from(&io, at, 0x2004).is_empty());
         assert_eq!(writes_to_from(&io, at, 0x20c0).len(), 1);
         assert_eq!(scope.mask(), 9);
+    }
+
+    #[test]
+    fn grouped_normal_keeps_active_inputs_at_their_wire_slots() {
+        use crate::mho::{range::ChannelAdc, tpu::Slope};
+        let payload = vec![0; 0x790];
+        let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
+        for mask in [3u32, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15] {
+            let first = AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
+            let shape = AcquisitionShape::from_mask(mask, first).unwrap();
+            let mut io = Board::default();
+            let mut adc = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+            let mut fpga = Fpga { adjust: 0x11, s105c: 0x5555_5555, ..Fpga::default() };
+            let mode = if mask == 9 {
+                ChannelAdc::Pair(start::pair_fields(&payload, PairInputs::Ch1Ch4).unwrap())
+            } else if let Some(inputs) = shape.pair_inputs() {
+                ChannelAdc::Pair(start::pair_fields(&payload, inputs).unwrap())
+            } else {
+                ChannelAdc::Quad(start::quad_fields(&payload).unwrap())
+            };
+            let cal = |lane| {
+                shape.physical_input(lane).map(|ch| {
+                    let mut c = test_cal();
+                    c.selection.channel = ch.index();
+                    c.adc = mode.clone();
+                    c.record.gain = 1.0 + ch.index() as f64 * 0.6;
+                    c
+                })
+            };
+            let cal = [cal(0), cal(1), cal(2), cal(3)];
+            let settings = std::array::from_fn::<_, 4, _>(|lane| Settings {
+                offset_nv: -(lane as i64) * 10_000_000,
+                ..settings()
+            });
+            let channels = std::array::from_fn(|i| cal[i].as_ref().map(|c| (c, &settings[i])));
+            let mut afe = std::array::from_fn(|i| shape.physical_input(i).map(|ch| AfeShadow::new(ch, shadows())));
+            let (mut scope, v) =
+                grouped::start_group(&mut io, shape, channels, &h, (&mut adc, &mut fpga), &mut afe).unwrap();
+            let quad = shape.lanes() == 4;
+            if quad {
+                let at = io.log.len();
+                let old = (wpu(1.0), Band::Full);
+                assert!(scope.horizontal_for(&mut io, &h, old, (!quad).then_some(old), Sweep::Auto).is_err());
+                assert_eq!(io.log.len(), at);
+            }
+            assert_eq!(v.rate, 500_000_000);
+            assert_eq!(writes_to(&io, spu::RATE), [if quad { 0x8002 } else { 0x8004 }]);
+            assert_eq!(writes_to(&io, start::ADJUST), [0x10, 0x10]);
+            assert!(!io.log.iter().any(|e| e == &('s', start::BYPASS_WAIT_US as u32, 0)));
+            assert_eq!(
+                io.gears.iter().map(|g| g.0).collect::<Vec<_>>(),
+                shape.active().map(|(_, ch)| ch.index()).collect::<Vec<_>>()
+            );
+            assert_eq!(scope.s1080, if quad { 0x0078_0078 } else { 0x00f0_00f0 });
+            assert_eq!(scope.s1084, if quad { 0x0078_0078 } else { 0 });
+            let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+            scope.capture(&mut io, range);
+            let mut wire = vec![0xdb; 16];
+            for i in 0..v.points as u16 {
+                for lane in 0..shape.lanes() as u16 {
+                    wire.extend((i + 10_000 * lane).to_le_bytes());
+                }
+            }
+            io.stream = Some(wire);
+            let frames = scope.read(&mut io, range, v.points).unwrap();
+            scope.stop(&mut io);
+            assert_eq!(frames[0].prefix, [0xdb; 16]);
+            assert_eq!(io.reads, [frame_bytes(v.points, shape.lanes())]);
+            let waves = std::array::from_fn(|i| {
+                cal[i]
+                    .as_ref()
+                    .map(|c| GroupWave { settings: settings[i], wave: (wpu(c.record.gain), settings[i].vertical.band) })
+            });
+            for (lane, master) in shape.active() {
+                let words = frames[0].lane_codes(shape.lane_mode(), lane).unwrap();
+                assert_eq!((words[0], words[1]), ((lane * 10_000) as u16, (lane * 10_000 + 1) as u16));
+                let at = io.log.len();
+                scope
+                    .group_trigger(
+                        &mut io,
+                        (master, Slope::Rising, EdgeFilter::default()),
+                        (&h, Processing::Normal),
+                        waves,
+                        Sweep::Auto,
+                    )
+                    .unwrap();
+                scope.check_handover().unwrap();
+                assert_eq!(scope.channel(), master);
+                assert_eq!(scope.mask(), mask);
+                let delay = writes_to_from(&io, at, spu::FINE_DELAY_MAIN);
+                assert_eq!(
+                    &delay[1..],
+                    if quad {
+                        &[0xc001_0007, 0xc002_0007, 0xc004_0007, 0xc008_0007][..]
+                    } else {
+                        &[0xc001_0007, 0xc002_0007]
+                    }
+                );
+                assert!(
+                    writes_to_from(&io, at, start::FINE_GAIN).is_empty(),
+                    "a source switch does not replay the ADC"
+                );
+            }
+        }
     }
 
     #[test]

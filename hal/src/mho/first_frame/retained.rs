@@ -13,8 +13,13 @@ use std::ops::Range;
 /// batch, not the page as a whole. A failed transfer must not be retried on this stream.
 const RAW_WORDS_MAX: u32 = 1_000_000;
 
+/// Validate a page for a single input or two-input layout.
 pub fn check_retained_page(depth: u32, pair: bool, page: &Range<u32>) -> Result<(), &'static str> {
     aligned_window(depth, if pair { PAIR_LANES } else { LANES }, page).map(drop)
+}
+
+pub fn check_retained_page_for(depth: u32, shape: AcquisitionShape, page: &Range<u32>) -> Result<(), &'static str> {
+    aligned_window(depth, shape.lanes(), page).map(drop)
 }
 
 fn aligned_window(depth: u32, lanes: u32, page: &Range<u32>) -> Result<Range<u32>, &'static str> {
@@ -59,7 +64,7 @@ impl Scope {
         if self.fpga.s4004 & SCU_RUN != 0
             || slot >= view.cap.saturating_mul(2)
             || (self.s1004 & spu::PEAK != 0) != view.peak()
-            || view_for_mode(&view.h, self.pair(), view.processing).as_ref() != Ok(view)
+            || self.shape.view(&view.h, view.processing).as_ref() != Ok(view)
         {
             return Err("the retained frame is not in a stopped capture bank".into());
         }
@@ -94,5 +99,8 @@ mod tests {
         assert!(aligned_window(u32::MAX, 1, &(u32::MAX - 1..u32::MAX)).is_err());
         assert!(aligned_window(10_000_000, 2, &(0..0)).is_err());
         assert!(frame_bytes(RAW_WORDS_MAX / 2, 2) <= READ_MAX);
+        let quad = AcquisitionShape::from_mask(0b1101, AnalogChannel::Ch3).unwrap();
+        assert!(check_retained_page_for(10_000_000, quad, &(0..250_000)).is_ok());
+        assert!(check_retained_page_for(10_000_000, quad, &(0..250_001)).is_err());
     }
 }

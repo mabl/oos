@@ -1952,9 +1952,9 @@ mod tests {
         use oos_hal::mho::start_inputs::{text, FALLBACK};
         assert_eq!(mho_start_inputs(None), Some(FALLBACK));
         let (mut m, bad) =
-            store::parse_setup_lenient("ch1.on = true\nch2.on = false\nch3.on = false\nch4.on = true\ntrig_src = 3\n");
+            store::parse_setup_lenient("ch1.on = true\nch2.on = false\nch3.on = true\nch4.on = true\ntrig_src = 3\n");
         assert!(bad.is_empty());
-        assert_eq!(mho_start_inputs(Some(&m)).map(text).as_deref(), Some("1,4 4\n"));
+        assert_eq!(mho_start_inputs(Some(&m)).map(text).as_deref(), Some("1,3,4 4\n"));
         m.ch[3].on = false;
         assert_eq!(mho_start_inputs(Some(&m)), None);
         m.ch[3].on = true;

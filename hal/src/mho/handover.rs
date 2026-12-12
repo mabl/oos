@@ -46,7 +46,7 @@ pub struct State {
     pub selector: u32,
     /// the calibration files the start read
     pub cal: Vec<String>,
-    /// the setting the first target was configured with (CH4's vertical setting among it), and the waveform gain's
+    /// the setting the first target was configured with, and the startup comparator's waveform gain's
     /// effective gain (`first_frame::Wpu`)
     pub settings: Settings,
     /// the horizontal setting the first target was configured with (time base, depth, position)
@@ -66,20 +66,20 @@ pub struct State {
     pub taken: Option<u32>,
 }
 
-/// The RESULT line of a start that handed over the state with serial `serial`, CH4 at `scale_nv` (its whole mV/div;
-/// a scale of the grid that is no whole number of mV/div in decimal mV), at the time base and depth of `h`
-/// (`timebase_text`, `depth_text`; the start's position is 0).
-pub fn result_line(serial: u64, scale_nv: i64, h: &Horizontal) -> String {
+#[cfg(test)]
+pub(super) fn result_line(serial: u64, scale_nv: i64, h: &Horizontal) -> String {
     channel_result_line(serial, scale_nv, h, SingleChannel::Ch4)
 }
 
-pub fn channel_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel) -> String {
-    selected_result_line(serial, scale_nv, h, channel, false)
+#[cfg(test)]
+fn channel_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel) -> String {
+    result_line_for(serial, scale_nv, h, AcquisitionShape::Single(channel))
 }
 
-pub fn selected_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel, pair: bool) -> String {
-    let channels = if pair { "CH1+CH4".to_string() } else { format!("CH{}", channel.index() + 1) };
-    let points = if pair { "points/channel" } else { "points" };
+/// The canonical RESULT line for the acquisition shape and settings handed to the screen.
+pub fn result_line_for(serial: u64, scale_nv: i64, h: &Horizontal, shape: AcquisitionShape) -> String {
+    let channels = shape.active().map(|(_, ch)| format!("CH{}", ch.index() + 1)).collect::<Vec<_>>().join("+");
+    let points = if shape.lanes() != 1 { "points/channel" } else { "points" };
     format!(
         "RESULT: acquiring {} at 1 MOhm, DC, {} mV/div, {}, {} {}, edge trigger on CH{} (own start {:016x})",
         channels,
@@ -87,33 +87,33 @@ pub fn selected_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel:
         timebase_text(h.timebase_fs),
         depth_text(h.depth),
         points,
-        channel.index() + 1,
+        shape.trigger().index() + 1,
         serial
     )
 }
 
-/// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line` of
+/// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line_for` of
 /// it at a scale of the grid and a time base and depth `view` covers; None for any other line.
 pub fn serial_of(line: &str) -> Option<u64> {
     let line = line.trim();
     let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
     let n = hex(s, 16)?;
-    let (ch, rest) = line.strip_prefix("RESULT: acquiring CH")?.split_once(" at 1 MOhm, DC, ")?;
-    let pair = ch == "1+CH4";
+    let (channels, rest) = line.strip_prefix("RESULT: acquiring ")?.split_once(" at 1 MOhm, DC, ")?;
+    let mask = channels.split('+').try_fold(0, |mask, c| {
+        let ch = SingleChannel::from_index(c.strip_prefix("CH")?.parse::<usize>().ok()?.checked_sub(1)?).ok()?;
+        (mask & ch.mask() == 0).then_some(mask | ch.mask())
+    })?;
     let (_, source) = rest.split_once("edge trigger on CH")?;
-    let ch = source.split_once(' ')?.0;
-    let channel = SingleChannel::from_index(ch.parse::<usize>().ok()?.checked_sub(1)?).ok()?;
-    if pair && !matches!(channel, SingleChannel::Ch1 | SingleChannel::Ch4) {
-        return None;
-    }
+    let channel = super::start_inputs::channel(source.split_once(' ')?.0).ok()?;
+    let shape = AcquisitionShape::from_mask(mask, channel).ok()?;
     let (mv, rest) = rest.split_once(" mV/div, ")?;
     let (tb, rest) = rest.split_once(", ")?;
     let depth = rest.split_once(" points")?.0;
     let nv = (mv.parse::<f64>().ok()? * 1e6).round() as i64;
     let h = Horizontal { timebase_fs: timebase_of_text(tb)?, depth: depth_of_text(depth)?, delay_fs: 0 };
     (super::first_frame::on_grid(nv)
-        && super::first_frame::view_for(&h, pair).is_ok()
-        && line == selected_result_line(n, nv, &h, channel, pair))
+        && shape.view(&h, super::first_frame::Processing::Normal).is_ok()
+        && line == result_line_for(n, nv, &h, shape))
     .then_some(n)
 }
 
@@ -291,7 +291,7 @@ pub fn parse(text: &str) -> Result<State, String> {
         };
         let id = match key {
             "adc-logical" | "adc-written" => format!("{} {}", key, index(UNITS)?),
-            "afe" => format!("afe {}", index(4)?),
+            "afe" | "input-cal" => format!("{} {}", key, index(4)?),
             _ => key.to_string(),
         };
         if seen.contains(&id) {
@@ -439,24 +439,34 @@ fn check_keys(seen: &[String]) -> Result<(), String> {
 /// channel's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to the channel at
 /// its offset.
 fn consistent(st: &State) -> Result<(), String> {
-    super::first_frame::view_for(&st.horizontal, st.scope.pair())
+    st.scope
+        .shape
+        .view(&st.horizontal, super::first_frame::Processing::Normal)
         .map_err(|_| "the horizontal setting is not one covered".to_string())?;
     if st.horizontal.delay_fs != 0 {
         return Err("the horizontal position is not the start's 0".into());
     }
     st.scope.check_handover()?;
     check_dac(st, st.scope.channel(), st.dac)?;
-    for (i, cal) in st.extra_cal.iter().enumerate() {
+    check_group_cal(st)?;
+    Ok(())
+}
+
+fn check_group_cal(st: &State) -> Result<(), String> {
+    let shape = st.scope.shape;
+    let master = shape.trigger();
+    for i in 0..4 {
         let ch = SingleChannel::from_index(i)?;
-        let active = st.scope.mask() & (1 << i) != 0;
-        if active != st.gear[i].is_some() {
+        let active = shape.wire_lane(ch).is_some();
+        if st.gear[i].is_some() != active {
             return Err("the gear states do not match the capture mask".into());
         }
-        if cal.is_some() != (active && ch != st.scope.channel()) {
+        let needs_cal = active && ch != master;
+        if st.extra_cal[i].is_some() != needs_cal {
             return Err("the input calibration does not match the capture mask".into());
         }
-        if let Some((_, dac)) = cal {
-            check_dac(st, ch, *dac)?;
+        if let Some((_, dac)) = st.extra_cal[i] {
+            check_dac(st, ch, dac)?;
         }
     }
     Ok(())
@@ -481,7 +491,7 @@ fn check_dac(st: &State, channel: SingleChannel, dac: OffsetDac) -> Result<(), S
     Ok(())
 }
 
-/// The `settings` line's values: the offset and the level in whole nanovolts, the sweep, CH4's scale (a key of the grid,
+/// The `settings` line's values: the offset and the level in whole nanovolts, the sweep, the scale (a key of the grid,
 /// whole nV/div), coupling and bandwidth; the limits are checked with the offset DAC's (`parse`).
 fn settings_of(t: &[&str]) -> Result<Settings, &'static str> {
     let [o, l, w, sc, c, b] = t[..] else { return Err("not offset, level, sweep, scale, coupling and bandwidth") };
@@ -573,13 +583,7 @@ pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
         Some(n)
             if n == s.serial
                 && last.map(str::trim)
-                    == Some(&selected_result_line(
-                        n,
-                        s.settings.vertical.scale_nv,
-                        &s.horizontal,
-                        s.scope.channel(),
-                        s.scope.pair(),
-                    )) => {}
+                    == Some(&result_line_for(n, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape)) => {}
         Some(n) if n == s.serial => {
             return Err("the last start's RESULT line names another scale, time base or depth than the hand-over".into())
         }
@@ -747,6 +751,34 @@ mod tests {
     }
 
     #[test]
+    fn three_inputs_bind_each_gear_and_dac_to_the_started_mask() {
+        let mut s = state();
+        s.scope.shape = AcquisitionShape::from_mask(0b1110, SingleChannel::Ch4).unwrap();
+        s.scope.s4008 = 0b1110;
+        s.scope.s201c = 0x00aa_4706;
+        s.scope.s208c = 0x800c;
+        let dac = s.dac;
+        for c in 1..4 {
+            s.gear[c] = Some(Gear::Released);
+            let dac = OffsetDac { zero: dac.zero + 30 * c as i32, ..dac };
+            if c == 3 {
+                s.dac = dac;
+            } else {
+                s.extra_cal[c] = Some((1.0, dac));
+            }
+            s.afe[c][10] = dac.code(s.settings.offset_nv);
+        }
+        let result = result_line_for(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape);
+        assert_eq!(parse(&text(&s)).unwrap(), s);
+        assert_eq!(serial_of(&result), Some(s.serial));
+        check(&s, BOOT, &result).unwrap();
+        assert!(check(&s, BOOT, &result.replace("CH2+CH3+CH4", "CH1+CH2+CH4")).is_err());
+        assert!(check(&s, BOOT, &result.replace("on CH4", "on CH2")).is_err());
+        s.afe[2][10] ^= 1;
+        assert!(parse(&text(&s)).unwrap_err().contains("CH3's offset DAC word"));
+    }
+
+    #[test]
     fn pair_handover_binds_both_inputs_and_the_requested_route() {
         let mut s = state();
         s.scope.shape = AcquisitionShape::from_mask(9, SingleChannel::Ch1).unwrap();
@@ -758,8 +790,7 @@ mod tests {
         s.extra_cal[3] = Some((1.2, dac4));
         s.afe[0][10] = s.dac.code(s.settings.offset_nv);
         s.gear[0] = Some(Gear::Released);
-        let line =
-            selected_result_line(s.serial, s.settings.vertical.scale_nv, &s.horizontal, SingleChannel::Ch1, true);
+        let line = result_line_for(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape);
         assert_eq!(parse(&text(&s)).unwrap(), s);
         check(&s, BOOT, &line).unwrap();
         assert!(check(&s, BOOT, &line.replace("CH1+CH4", "CH1").replace("points/channel", "points")).is_err());

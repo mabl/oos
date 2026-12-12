@@ -79,7 +79,7 @@ impl Session {
         if horizontal.delay_fs != 0 {
             return Err("the horizontal position is not the start's 0".into());
         }
-        self.view = Some(view_for(horizontal, snapshot.pair())?);
+        self.view = Some(snapshot.shape.view(horizontal, Processing::Normal)?);
         self.scope = snapshot;
         self.phase = Phase::QuiesceRequested;
         Ok(())
@@ -125,6 +125,19 @@ impl Session {
     ) -> Result<View, String> {
         self.check_initial()?;
         self.first_target(start_pair(io, pair, h, adc, afe, mode))
+    }
+
+    pub fn start_group(
+        &mut self,
+        io: &mut impl Io,
+        shape: AcquisitionShape,
+        channels: [Option<(&Cal, &Settings)>; 4],
+        h: &Horizontal,
+        adc: (&mut Shadows, &mut Fpga),
+        afe: &mut [Option<AfeShadow>; 4],
+    ) -> Result<View, String> {
+        self.check_initial()?;
+        self.first_target(grouped::start_group(io, shape, channels, h, adc, afe))
     }
 
     fn first_target(&mut self, result: Result<(Scope, View), String>) -> Result<View, String> {
@@ -308,12 +321,39 @@ impl Configured<'_> {
     pub fn pair_trigger(
         &mut self,
         io: &mut impl Io,
-        edge: (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
+        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
         request: (&Horizontal, Processing),
         waves: [Wave; 2],
         sweep: Sweep,
     ) -> Result<View, String> {
-        let view = self.0.scope.pair_trigger_mode(io, edge, request, waves, sweep)?;
+        if self.0.scope.shape.pair_inputs() != Some(PairInputs::Ch1Ch4) {
+            return Err("this trigger selection requires CH1 and CH4".into());
+        }
+        let wave = |i: usize| Some(GroupWave { settings: *settings[i], wave: waves[i] });
+        self.group_trigger(io, (source, slope, filter), request, [wave(0), wave(1), None, None], sweep)
+    }
+
+    pub fn group_trigger(
+        &mut self,
+        io: &mut impl Io,
+        edge: (AnalogChannel, Slope, EdgeFilter),
+        request: (&Horizontal, Processing),
+        waves: GroupWaves,
+        sweep: Sweep,
+    ) -> Result<View, String> {
+        let view = self.0.scope.group_trigger(io, edge, request, waves, sweep)?;
+        self.0.view = Some(view);
+        Ok(view)
+    }
+
+    pub fn group_horizontal(
+        &mut self,
+        io: &mut impl Io,
+        request: (&Horizontal, Processing),
+        waves: GroupWaves,
+        sweep: Sweep,
+    ) -> Result<View, String> {
+        let view = self.0.scope.group_horizontal(io, request, waves, sweep)?;
         self.0.view = Some(view);
         Ok(view)
     }

@@ -230,13 +230,11 @@ fn run_start(args: &[String]) -> i32 {
         Ok(()) => {
             println!(
                 "{}",
-                handover::selected_result_line(
+                handover::result_line_for(
                     inputs.serial,
                     inputs.settings.vertical.scale_nv,
                     &inputs.horizontal,
-                    channel,
-                    pair
-                )
+                    shape)
             );
             0
         }

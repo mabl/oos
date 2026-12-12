@@ -3,7 +3,7 @@
 
 //! Physical inputs, the wire frame and the comparator source of an acquisition.
 
-use super::{trig, LANES, PAIR_LANES};
+use super::{trig, LaneMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalogChannel {
@@ -100,10 +100,6 @@ pub struct PairRoute(PairInputs, AnalogChannel);
 
 impl PairRoute {
     pub fn new(inputs: PairInputs, trigger: AnalogChannel) -> Result<Self, &'static str> {
-        // The acquisition path configures CH1+CH4 alone until the grouped layouts are in place.
-        if inputs != PairInputs::Ch1Ch4 {
-            return Err("unsupported pair");
-        }
         if inputs.mask() & trigger.mask() == 0 {
             return Err("the trigger source must be in the analog capture mask");
         }
@@ -111,11 +107,16 @@ impl PairRoute {
     }
 }
 
+/// A checked four-lane route: three or four physical inputs and an active comparator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuadRoute(u32, AnalogChannel);
+
 /// The layouts admitted by the own acquisition path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquisitionShape {
     Single(AnalogChannel),
     Pair(PairRoute),
+    Quad(QuadRoute),
 }
 
 impl Default for AcquisitionShape {
@@ -132,10 +133,8 @@ impl AcquisitionShape {
         }
         Ok(match mask.count_ones() {
             1 => Self::Single(trigger),
-            2 if mask == 9 => {
-                Self::Pair(PairRoute::new(PairInputs::from_mask(mask).ok_or("unsupported pair")?, trigger)?)
-            }
-            _ => return Err("unsupported capture mask"),
+            2 => Self::Pair(PairRoute::new(PairInputs::from_mask(mask).expect("two analog inputs"), trigger)?),
+            _ => Self::Quad(QuadRoute(mask, trigger)),
         })
     }
 
@@ -153,7 +152,7 @@ impl AcquisitionShape {
     pub fn trigger(self) -> AnalogChannel {
         match self {
             Self::Single(ch) => ch,
-            Self::Pair(PairRoute(_, ch)) => ch,
+            Self::Pair(PairRoute(_, ch)) | Self::Quad(QuadRoute(_, ch)) => ch,
         }
     }
 
@@ -165,13 +164,19 @@ impl AcquisitionShape {
         match self {
             Self::Single(ch) => ch.mask(),
             Self::Pair(PairRoute(inputs, _)) => inputs.mask(),
+            Self::Quad(QuadRoute(mask, _)) => mask,
         }
     }
 
     pub fn lanes(self) -> u32 {
+        self.lane_mode().lanes()
+    }
+
+    pub fn lane_mode(self) -> LaneMode {
         match self {
-            Self::Single(_) => LANES,
-            Self::Pair(_) => PAIR_LANES,
+            Self::Single(_) => LaneMode::Single,
+            Self::Pair(_) => LaneMode::Pair,
+            Self::Quad(_) => LaneMode::Quad,
         }
     }
 
@@ -179,6 +184,7 @@ impl AcquisitionShape {
         match self {
             Self::Single(ch) => (ch == channel).then_some(0),
             Self::Pair(PairRoute(inputs, _)) => inputs.channels().iter().position(|&ch| ch == channel),
+            Self::Quad(_) => (self.mask() & channel.mask() != 0).then_some(channel.index()),
         }
     }
 
@@ -186,6 +192,7 @@ impl AcquisitionShape {
         match self {
             Self::Single(ch) => (lane == 0).then_some(ch),
             Self::Pair(PairRoute(inputs, _)) => inputs.channels().get(lane).copied(),
+            Self::Quad(_) => AnalogChannel::from_index(lane).ok().filter(|ch| self.mask() & ch.mask() != 0),
         }
     }
 

@@ -24,6 +24,32 @@ pub const LANE_MAX_RATE: u64 = 4_000_000_000;
 pub const LANES: u32 = 1;
 pub const PAIR_LANE_MAX_RATE: u64 = 2_000_000_000;
 pub const PAIR_LANES: u32 = 2;
+
+/// Wire lanes and the unextended memory budget for each layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneMode {
+    Single,
+    Pair,
+    Quad,
+}
+
+impl LaneMode {
+    pub const fn lanes(self) -> u32 {
+        match self {
+            Self::Single => LANES,
+            Self::Pair => PAIR_LANES,
+            Self::Quad => 4,
+        }
+    }
+
+    pub const fn max_rate(self) -> u64 {
+        LANE_MAX_RATE / self.lanes() as u64
+    }
+
+    pub fn supported_depth(self, depth: u32) -> bool {
+        DEPTHS.contains(&depth) && depth <= 100_000_000 / self.lanes()
+    }
+}
 /// The DDR burst-point count and memory budget, as the stock system uses them.
 pub const BURST_POINTS: u32 = 32;
 pub const MEMORY_BUDGET: u32 = 0x0200_0000;
@@ -411,8 +437,8 @@ impl View {
     }
 }
 
-fn compression(pixel_points: i64) -> i64 {
-    ((pixel_points - 1) / PIXEL_POINTS_MAX + 1..=pixel_points)
+fn compression(pixel_points: i64, max_per_pixel: i64) -> i64 {
+    ((pixel_points - 1) / max_per_pixel + 1..=pixel_points)
         .find(|&factor| pixel_points % factor == 0)
         .expect("the whole pixel is an exact divisor")
 }
@@ -431,14 +457,21 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
 /// Prepare the ordinary framed path. Peak window/transport admission is limited to complete
 /// pairs of uncompressed words; the behavior of Peak combined with compression is open.
 pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Result<View, String> {
+    view_for_lanes(h, if pair { LaneMode::Pair } else { LaneMode::Single }, processing)
+}
+
+pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) -> Result<View, String> {
+    let (lane_max, lanes) = (layout.max_rate(), layout.lanes());
+    if layout == LaneMode::Quad && processing != Processing::Normal {
+        return Err("the four-lane configuration covers Normal acquisition only".into());
+    }
     let (s, requested) = (h.timebase_fs, h.depth);
-    if requested != AUTO_DEPTH && !supported_depth(requested, pair) {
+    if requested != AUTO_DEPTH && !layout.supported_depth(requested) {
         return Err(format!("the depth {} points is not covered for this lane count", depth_text(requested)));
     }
     if !timebase_on_grid(s) {
         return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
     }
-    let (lane_max, lanes) = if pair { (PAIR_LANE_MAX_RATE, PAIR_LANES) } else { (LANE_MAX_RATE, LANES) };
     let (d, rate) = if requested == AUTO_DEPTH {
         auto_depth_rate(s, lane_max)
     } else {
@@ -448,7 +481,7 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
         if !(2..=65_536).contains(&count) || !count.is_power_of_two() {
             return Err("Average requires a power-of-two count from 2 through 65536".into());
         }
-        if d > average_depth_limit(pair, false) {
+        if d > average_depth_limit(layout == LaneMode::Pair, false) {
             return Err("the requested depth exceeds the Average limit for this lane count".into());
         }
     }
@@ -500,7 +533,19 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
     };
     let cap = frame_cap(q);
     let frames = run_frames(dt, s, d, lanes, cap);
-    let compression = compression(pixel / dt);
+    // Four lanes can exceed the atomic DMA read limit at the ordinary
+    // density. Select an exact divisor against the aggregate byte budget;
+    // the record depth and window coordinates remain in native points.
+    let pixel_cap = if layout == LaneMode::Quad {
+        let body = (READ_MAX / frames as usize).saturating_sub(16);
+        PIXEL_POINTS_MAX.min((body / (2 * lanes as usize) / PIXELS as usize) as i64)
+    } else {
+        PIXEL_POINTS_MAX
+    };
+    if pixel_cap == 0 {
+        return Err(format!("{}: a capture's frames do not fit one read", what()));
+    }
+    let compression = compression(pixel / dt, pixel_cap);
     let points = (memory_length / compression) as u32;
     if processing == Processing::Peak && (compression != 1 || memory_start % 2 != 0 || !points.is_multiple_of(2)) {
         return Err(format!("{}: Peak requires an uncompressed window of complete pairs", what()));
@@ -567,6 +612,17 @@ mod tests {
     }
 
     #[test]
+    fn quad_depth_and_allocation_use_all_four_wire_lanes() {
+        let h = Horizontal { timebase_fs: 5_000_000_000_000, depth: 25_000_000, delay_fs: 0 };
+        let v = view_for_lanes(&h, LaneMode::Quad, Processing::Normal).unwrap();
+        assert_eq!((v.depth, v.rate, v.q), (25_000_000, 500_000_000, allocation(25_000_000, 4)));
+        assert_eq!((v.points, v.compression), (500_000, 50));
+        assert!(frame_bytes(v.points, 4) <= READ_MAX);
+        assert!(view_for_lanes(&Horizontal { depth: 50_000_000, ..h }, LaneMode::Quad, Processing::Normal).is_err());
+        assert!(view_for_lanes(&h, LaneMode::Quad, Processing::Peak).is_err());
+    }
+
+    #[test]
     fn pair_depth_is_per_lane_and_the_view_keeps_the_same_rate_limit() {
         let maximum = [200_000_000, 2 * US, 20 * US, 200 * US];
         for (d, t) in DEPTHS.into_iter().zip(maximum) {
@@ -597,7 +653,7 @@ mod tests {
             );
             assert_eq!((v.pre + v.post, v.run_frames, tx8(v.points)), (d, 1, v.points));
         }
-        assert_eq!([1000, 1001, 1009, 6250].map(compression), [1, 7, 1009, 10]);
+        assert_eq!([1000, 1001, 1009, 6250].map(|p| compression(p, PIXEL_POINTS_MAX)), [1, 7, 1009, 10]);
     }
 
     #[test]
