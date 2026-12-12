@@ -99,6 +99,12 @@ def install_or_restore(f, a, data):
     cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
     stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
     backup_head = read(f, BACKUP_LBA, BOOT_SECTORS) if a.fallback_stock else None
+    # a card (or image) that ends early reads short: what was not read is neither checked nor saved
+    for name, blob, sectors in (("recovery", cur, RECOVERY_SECTORS), ("boot", stock_boot, BOOT_SECTORS),
+                                ("backup", backup_head, BOOT_SECTORS)):
+        if blob is not None and len(blob) != sectors * SECTOR:
+            sys.exit(f"could read only {len(blob)} of the {sectors * SECTOR} bytes of `{name}`: the card is smaller "
+                     "than the stock layout (a truncated image?); nothing written")
     what = kind(cur[:4096])
     print(f"recovery now: {what or 'UNKNOWN content'}")
     if what is None:

@@ -136,7 +136,9 @@ class Scripts(unittest.TestCase):
                     "--backup-dir", self.tmp.name, "--fallback-stock", "--execute"]
             with self.subTest(area=area), mock.patch.object(sys, "argv", argv), \
                     mock.patch.object(ci, "check_parm"), \
-                    mock.patch.object(ci, "read", side_effect=[bytes(512), b"KRNL" + bytes(508), bytes(512)]), \
+                    mock.patch.object(ci, "read", side_effect=[bytes(ci.RECOVERY_SECTORS * SECTOR),
+                                                               b"KRNL" + bytes(ci.BOOT_SECTORS * SECTOR - 4),
+                                                               bytes(ci.BOOT_SECTORS * SECTOR)]), \
                     mock.patch.object(ci, "write_checked", side_effect=write), \
                     contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
@@ -149,7 +151,10 @@ class Scripts(unittest.TestCase):
         source = os.path.join(self.tmp.name, "recovery.bin")
         with open(source, "wb") as f:
             f.write(b"KRNL" + bytes(508))
-        argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
+        card = self.card(parm())
+        # card-install.py reads all of recovery before it writes (a card that ends early is refused)
+        os.truncate(card, (ci.RECOVERY_LBA + ci.RECOVERY_SECTORS) * SECTOR)
+        argv = ["card-install.py", "restore", card, "--backup", source,
                 "--backup-dir", self.tmp.name, "--arm", "--execute"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(ci, "write_checked") as write, \
                 mock.patch.object(ci.switch, "select_boot", side_effect=SystemExit("selector refused")) as select, \
