@@ -60,7 +60,10 @@ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
+use std::num::NonZeroU32;
 
+mod capture_range;
+pub use capture_range::CaptureRange;
 mod edge;
 pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
 mod fir;
@@ -74,9 +77,11 @@ use shape::test_shape;
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 mod timing;
+mod words;
 use pair::{pair_filter_mask, pair_filters};
 pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
+use words::{AcquisitionDelay, ProcessingPulse, ReadoutDelay, ScuControl};
 
 /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
 /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
@@ -169,12 +174,22 @@ pub fn channel_delay_code(coarse_fs: i64) -> u32 {
 /// The main fine-delay code of CH4 (ordinary configuration: Normal, FIR off, Sinc 1, linear 1:1, fractional start 0):
 /// `(7 * dt + post_fine + residual) / dt`.
 pub fn fine_code(v: &View, residual: i64) -> u32 {
-    let numerator = 7 * v.dt + v.post_fine + residual;
+    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
     // At these rates the bandwidth-specific filter fraction is zero. HighRes
     // still subtracts half the main point period before assigning fine codes.
-    let numerator =
-        if matches!(v.processing, Processing::HighRes(_)) { ((numerator - v.dt / 2) as f32) as i64 } else { numerator };
-    (numerator / v.dt) as u32
+    let numerator = if matches!(v.processing, Processing::HighRes(_)) {
+        ((numerator - period / 2) as f32) as i64
+    } else {
+        numerator
+    };
+    (numerator / period) as u32
+}
+
+struct SamplePeriod(i64);
+struct SignedResidual(i64);
+
+fn fine_numerator(v: &View, residual: SignedResidual) -> (i64, SamplePeriod) {
+    (7 * v.dt + v.post_fine + residual.0, SamplePeriod(v.dt))
 }
 
 // ---- the unit's calibration (S1's reader)
@@ -1039,8 +1054,7 @@ impl<I: Io> Seq<'_, I> {
                     self.r.afe_writes += 1;
                 }
                 AfeOp::Bracket(on) => {
-                    let v = if on { self.s.fpga.s1000 | BRACKET } else { self.s.fpga.s1000 & !BRACKET };
-                    self.w1000(v);
+                    self.processing_pulse(ProcessingPulse::AfeBracket, on);
                 }
                 AfeOp::Gear(code) => self.io.gear(ch, code).map_err(|e| format!("CH{} gear: {}", ch + 1, e))?,
                 AfeOp::WriteChip(chip, reg, v) => {
@@ -1175,8 +1189,8 @@ impl<I: Io> Seq<'_, I> {
         let average_sinc = if v.rate < lane_max / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
         self.w1004((self.s.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
         let residual = self.channel_delays();
-        self.w1000(self.s.fpga.s1000 | PREPROCESSING_RESET);
-        self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
+        self.processing_pulse(ProcessingPulse::PreprocessingReset, true);
+        self.processing_pulse(ProcessingPulse::PreprocessingReset, false);
         self.w1004((self.s.s1004 & !spu::INVERSION) | (inversion << spu::INVERSION_SHIFT & spu::INVERSION));
         let filters = other.map_or(filter_flags(wave.1), |(_, band)| pair_filters(wave.1, band));
         self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filters);
@@ -1227,10 +1241,9 @@ impl<I: Io> Seq<'_, I> {
         // 7: early control (both codes 8), the FIR output count, the main coarse and fine delays
         self.w(spu::EARLY, EARLY_HIGH | spu::early(spu::EARLY_CODE, spu::EARLY_CODE));
         self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
-        let all_lanes = spu::ALL_LANES << spu::DELAY_SELECTOR_SHIFT;
-        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION | all_lanes;
+        self.s.delay = ReadoutDelay(self.s.delay).enable(spu::ALL_LANES);
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
-        self.s.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
+        self.s.delay = ReadoutDelay(self.s.delay).clear();
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
         let coarse_select = if self.s.pair() { &[1, 2][..] } else { &[self.s.mask()][..] };
         for &selector in coarse_select {
@@ -1252,7 +1265,7 @@ impl<I: Io> Seq<'_, I> {
         }
         // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
         self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
-        self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
+        self.w(SCU_INTERVAL, TimerTicks::from_fs(Femtoseconds(MASK_OFF_RESET_FS)).0 as u32);
         self.s.s4020 = (self.s.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
         self.w(spu::SCU_MASK, self.s.s4020);
         self.s.s611c &= !spu::MASK_OUTPUT_SELECT;
@@ -1270,9 +1283,13 @@ impl<I: Io> Seq<'_, I> {
 
     /// The stop operation: bits 31 and 0 cleared, bit 31 to `level`, bits 31 and 2 cleared; a write each.
     fn stop_op(&mut self, level: bool) {
-        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | SCU_RUN));
-        self.w4004(self.s.fpga.s4004 | if level { start::SCU_INIT } else { 0 });
-        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | start::PLAY_LAST));
+        self.w4004(ScuControl(self.s.fpga.s4004).clear_run());
+        self.w4004(ScuControl(self.s.fpga.s4004).init(level));
+        self.w4004(ScuControl(self.s.fpga.s4004).clear_init_and_play_last());
+    }
+
+    fn processing_pulse(&mut self, pulse: ProcessingPulse, on: bool) {
+        self.w1000(pulse.level(self.s.fpga.s1000, on));
     }
 
     /// The full stop sequence.
@@ -1291,12 +1308,12 @@ impl<I: Io> Seq<'_, I> {
             self.s.s4080 = v;
             self.w(PLAY_CONTROL, v);
         }
-        self.w1000(self.s.fpga.s1000 | start::RESET);
-        self.w1000(self.s.fpga.s1000 & !start::RESET);
+        self.processing_pulse(ProcessingPulse::AcquisitionReset, true);
+        self.processing_pulse(ProcessingPulse::AcquisitionReset, false);
         self.io.sleep_us(1);
-        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
-        self.w1000(self.s.fpga.s1000 | start::TX_RESET);
-        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
+        self.processing_pulse(ProcessingPulse::TransmitReset, false);
+        self.processing_pulse(ProcessingPulse::TransmitReset, true);
+        self.processing_pulse(ProcessingPulse::TransmitReset, false);
         self.io.sleep_us(1);
         self.stop_op(false);
         self.io.sleep_us(1);
@@ -1319,19 +1336,19 @@ impl<I: Io> Seq<'_, I> {
         self.w4008(self.s.s4008 & !SCAN);
         op(self);
         self.w4008((self.s.s4008 & !CHANNEL_MASK) | self.s.mask());
-        self.w4004(self.s.fpga.s4004 | SCU_RUN);
+        self.w4004(ScuControl(self.s.fpga.s4004).run());
     }
 
     /// A capture of `frames` from frame index `base` (run code 2 or 3: record sequence, timeout 0, interval 0), after
     /// the status clear and the full stop.
-    fn capture(&mut self, base: u32, frames: u32) {
+    fn capture(&mut self, range: CaptureRange) {
         self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
         self.w(acq::scu::STATUS, self.s.s4034);
         self.stop();
         self.dispatch(|s| {
             s.w(SCU_TIMEOUT, 0);
             s.w(SCU_INTERVAL, 0);
-            s.range(base, base, base.wrapping_add(frames - 1), RECORD_SEQUENCE | RANGE_SELECT, 0);
+            s.range(range.base(), range.base(), range.end(), RECORD_SEQUENCE | RANGE_SELECT, 0);
         });
     }
 
@@ -1339,13 +1356,13 @@ impl<I: Io> Seq<'_, I> {
     /// for the capture armed at `base` with `frames` frames: the frames readable (at most `frames`); Err after
     /// `TRIGGER_LIMIT_US` (checked before the gate is taken), or when the base read is not `base` or the current index
     /// lies outside the armed range (a gate of another capture).
-    fn poll(&mut self, base: u32, frames: u32) -> Result<(u32, u64), String> {
+    fn poll(&mut self, range: CaptureRange) -> Result<(u32, u64), String> {
         let t0 = self.io.now_us();
         loop {
             let g = self.gate_read();
             let us = self.io.now_us().saturating_sub(t0);
             if g.0 && us <= TRIGGER_LIMIT_US {
-                return Ok((self.readable(base, frames, g)?.unwrap_or(0), us));
+                return Ok((Self::readable(range, g)?.unwrap_or(0), us));
             }
             if us > TRIGGER_LIMIT_US {
                 return Err(format!(
@@ -1370,16 +1387,16 @@ impl<I: Io> Seq<'_, I> {
     /// The frames readable for the capture armed at `base` with `frames` from a look at the gate `(gate, current,
     /// base read)`: None while the gate is clear; Err when the base read is not `base` or the current index lies outside
     /// the armed range (a gate of another capture).
-    fn readable(&self, base: u32, frames: u32, (gate, current, seen): (bool, u32, u32)) -> Result<Option<u32>, String> {
+    fn readable(range: CaptureRange, (gate, current, seen): (bool, u32, u32)) -> Result<Option<u32>, String> {
         if !gate {
             return Ok(None);
         }
-        let upper = base.wrapping_add(frames - 1);
-        if seen != base || current < base || current > upper {
+        let base = range.base();
+        if seen != base || !range.contains(current) {
             return Err(format!(
                 "the readable-frame gate is set with indices outside the armed range (base {:#x}, current {:#x}; armed \
                  {:#x} to {:#x})",
-                seen, current, base, upper
+                seen, current, base, range.end()
             ));
         }
         Ok(Some(current - base + 1))
@@ -1387,24 +1404,22 @@ impl<I: Io> Seq<'_, I> {
 
     /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
     /// one read of the n frames.
-    fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
-        let last = n.checked_sub(1).and_then(|n| base.checked_add(n)).ok_or("invalid playback range")?;
+    fn read(&mut self, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
+        let n = range.count();
         let lanes = self.s.lanes();
-        let frame = 16 + 2 * u64::from(points) * u64::from(lanes);
-        if points == 0 || u64::from(n) > READ_MAX as u64 / frame {
-            return Err("playback frames do not fit one read".into());
-        }
+        let frame = PerLanePoints(points).aggregate(lanes).framed_bytes();
+        let bytes = frame.read_len(n).filter(|_| points != 0).ok_or("playback frames do not fit one read")?;
         self.stop();
-        self.play(base, last);
-        let data = self.io.c2h((frame * u64::from(n)) as usize)?;
+        self.play(range);
+        let data = self.io.c2h(bytes)?;
         decode_lanes(&data, n as usize, points, lanes)
     }
 
-    fn play(&mut self, base: u32, last: u32) {
+    fn play(&mut self, range: CaptureRange) {
         self.dispatch(|s| {
             s.w(SCU_INTERVAL, 0);
             s.w(SCU_TIMEOUT, 0);
-            s.range(base, base, last, RANGE_SELECT | PLAYBACK, BIT26);
+            s.range(range.base(), range.base(), range.end(), RANGE_SELECT | PLAYBACK, BIT26);
         });
     }
 }
@@ -1490,29 +1505,26 @@ impl Scope {
 
     /// A capture of `frames` from frame index `base` (the status clear, the full stop, then the record sequence and
     /// run), as each capture of `run`.
-    pub fn capture(&mut self, io: &mut impl Io, base: u32, frames: u32) {
-        self.with(io, |s| s.capture(base, frames))
+    pub fn capture(&mut self, io: &mut impl Io, range: CaptureRange) {
+        self.with(io, |s| s.capture(range))
     }
 
     /// One look at the readable-frame gate for the capture armed at `base` with `frames`: the frames readable (Some,
     /// at most `frames`), None while the gate is clear, Err for a gate with indices outside the armed range (`poll`'s
     /// check, without its wait or limit).
-    pub fn gate(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<Option<u32>, String> {
-        self.with(io, |s| {
-            let g = s.gate_read();
-            s.readable(base, frames, g)
-        })
+    pub fn gate<I: Io>(&mut self, io: &mut I, range: CaptureRange) -> Result<Option<u32>, String> {
+        self.with(io, |s| Seq::<I>::readable(range, s.gate_read()))
     }
 
     /// The poll of `run`: the gate looked at every `POLL_WAIT_US` until frames are readable, Err after
     /// `TRIGGER_LIMIT_US`.
-    pub fn poll(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<(u32, u64), String> {
-        self.with(io, |s| s.poll(base, frames))
+    pub fn poll(&mut self, io: &mut impl Io, range: CaptureRange) -> Result<(u32, u64), String> {
+        self.with(io, |s| s.poll(range))
     }
 
     /// The full stop, the playback of frames `base` to `base + n - 1` and one read of them, as `run` reads.
-    pub fn read(&mut self, io: &mut impl Io, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
-        self.with(io, |s| s.read(base, n, points))
+    pub fn read(&mut self, io: &mut impl Io, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
+        self.with(io, |s| s.read(range, points))
     }
 
     /// Whether these shadows are those of a stopped first target with its rising edge, as the start hands them over
@@ -1869,19 +1881,21 @@ fn acquire<I: Io>(
 ) -> Result<Acquired, String> {
     let v = configure_first_target(seq, cal, settings, &FIRST_HORIZONTAL, shadows, afe, overrides, true)?;
     // Single: one frame from frame 0
-    seq.capture(0, 1);
-    let (n, us) = seq.poll(0, 1)?;
+    let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN)?;
+    seq.capture(range);
+    let (n, us) = seq.poll(range)?;
     seq.r.captures.push((1, n, us));
-    let single = seq.read(0, n, v.points)?;
+    let single = seq.read(range.prefix(n)?, v.points)?;
     // Run: captures of `run_frames` frames, the banks alternating
     let mut run = Vec::new();
     let mut bank = 0;
     while run.len() < run_frames {
         let base = if bank == 0 { 0 } else { v.cap };
-        seq.capture(base, v.run_frames);
-        let (n, us) = seq.poll(base, v.run_frames)?;
+        let range = CaptureRange::new(v.cap, base, NonZeroU32::new(v.run_frames).ok_or("empty capture")?)?;
+        seq.capture(range);
+        let (n, us) = seq.poll(range)?;
         seq.r.captures.push((v.run_frames, n, us));
-        run.extend(seq.read(base, n, v.points)?);
+        run.extend(seq.read(range.prefix(n)?, v.points)?);
         bank ^= 1;
     }
     run.truncate(run_frames);
@@ -2957,21 +2971,23 @@ mod tests {
         let (mut scope, v) = res.unwrap();
         assert!(r.census.is_some() && r.captures.is_empty());
         assert_eq!(scope.fpga, fpga);
-        scope.capture(&mut board, 0, 1);
-        let (n, _) = scope.poll(&mut board, 0, 1).unwrap();
-        assert_eq!(scope.read(&mut board, 0, n, v.points).unwrap().len(), 1);
-        scope.capture(&mut board, 0, v.run_frames);
+        let single = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+        scope.capture(&mut board, single);
+        let (n, _) = scope.poll(&mut board, single).unwrap();
+        assert_eq!(scope.read(&mut board, single.prefix(n).unwrap(), v.points).unwrap().len(), 1);
+        let run = CaptureRange::new(v.cap, 0, NonZeroU32::new(v.run_frames).unwrap()).unwrap();
+        scope.capture(&mut board, run);
         let before = board.log.len();
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), Some(3));
+        assert_eq!(scope.gate(&mut board, run).unwrap(), None);
+        assert_eq!(scope.gate(&mut board, run).unwrap(), None);
+        assert_eq!(scope.gate(&mut board, run).unwrap(), Some(3));
         let looks: Vec<u32> = board.log[before..].iter().map(|x| x.1).collect();
         assert_eq!(looks, [0x4080, 0x4010, 0x4014].repeat(3), "three reads a look, nothing written");
         // the same reads as `run`'s poll makes, with its waits, for the comparison below
         board.log.truncate(before);
         board.polls = 0;
-        scope.poll(&mut board, 0, v.run_frames).unwrap();
-        assert_eq!(scope.read(&mut board, 0, 3, v.points).unwrap().len(), 3);
+        scope.poll(&mut board, run).unwrap();
+        assert_eq!(scope.read(&mut board, run.prefix(3).unwrap(), v.points).unwrap().len(), 3);
         scope.stop(&mut board);
         assert_eq!(board.log, whole.log, "the same bus events as the whole run");
         // without census 4: the whole run's events less the census's bridge transfers
@@ -3063,16 +3079,17 @@ mod tests {
             assert!(scope.check_handover().unwrap_err().contains("capture mask"), "no mask before the first capture");
             // the capture: the status clear, the full stop, the record sequence, the mask, run
             let at = board.log.len();
-            scope.capture(&mut board, 0, 1);
+            let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+            scope.capture(&mut board, range);
             assert_eq!(scope.s4008 & CHANNEL_MASK, 1 << ch);
             assert_eq!(writes_to_from(&board, at, 0x400c).last(), Some(&(RECORD_SEQUENCE | RANGE_SELECT)));
             assert_eq!(writes_to_from(&board, at, acq::scu::CTRL).last().map(|w| w & SCU_RUN), Some(SCU_RUN));
             assert!(scope.check_handover().unwrap_err().contains("run request"), "a running capture is no hand-over");
-            let (n, _) = scope.poll(&mut board, 0, 1).unwrap();
+            let (n, _) = scope.poll(&mut board, range).unwrap();
             assert_eq!(n, 1);
             // the read: the full stop, the playback of the frame, run, one read of its bytes
             let at = board.log.len();
-            assert_eq!(scope.read(&mut board, 0, n, v.points).unwrap().len(), 1);
+            assert_eq!(scope.read(&mut board, range.prefix(n).unwrap(), v.points).unwrap().len(), 1);
             let ctrl = writes_to_from(&board, at, acq::scu::CTRL);
             assert_eq!(ctrl[0] & SCU_RUN, 0, "the stop before the playback");
             assert_eq!(ctrl.last().map(|w| w & SCU_RUN), Some(SCU_RUN));
@@ -3141,15 +3158,16 @@ mod tests {
             [(0, OffsetDac::of(&a).code(s1.offset_nv)), (3, OffsetDac::of(&b).code(s4.offset_nv))],
         );
         assert_ne!(writes_to(&io, 0x2004), writes_to(&io, 0x20c0));
-        scope.capture(&mut io, 0, 1);
-        assert_eq!(scope.poll(&mut io, 0, 1).unwrap().0, 1);
+        let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+        scope.capture(&mut io, range);
+        assert_eq!(scope.poll(&mut io, range).unwrap().0, 1);
         let mut wire = vec![0xdb; 16];
         for i in 0..10_000u16 {
             wire.extend(i.to_le_bytes());
             wire.extend((60_000 - i).to_le_bytes());
         }
         io.stream = Some(wire);
-        let frames = scope.read(&mut io, 0, 1, v.points).unwrap();
+        let frames = scope.read(&mut io, range, v.points).unwrap();
         scope.stop(&mut io);
         scope.check_handover().unwrap();
         assert_eq!(io.reads, [40_016]);

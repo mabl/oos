@@ -547,9 +547,10 @@ fn afe_words(chips: &[afe_init::Chip], selected: &[(u8, u16)], channel: usize) -
 /// One Single from frame 0 on the configured first target: the capture, the poll (AUTO triggers within its timeout,
 /// so a frame must come within the poll's limit whatever the input), the read of exactly one frame of the view's points.
 fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Result<(Vec<ff::Frame>, u64), String> {
-    scope.capture(io, 0, 1);
-    let (n, us) = scope.poll(io, 0, 1)?;
-    let frames = scope.read(io, 0, n, v.points)?;
+    let range = ff::CaptureRange::new(v.cap, 0, std::num::NonZeroU32::MIN)?;
+    scope.capture(io, range);
+    let (n, us) = scope.poll(io, range)?;
+    let frames = scope.read(io, range.prefix(n)?, v.points)?;
     if frames.len() != 1 || frames[0].codes.len() != v.points as usize * scope.lanes() as usize {
         return Err(format!("the Single gave {} frame(s), not one of {} points", frames.len(), v.points));
     }

@@ -14,9 +14,7 @@ impl<I: Io> Seq<'_, I> {
         } else {
             delay_code(v.rate)
         };
-        let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
-        let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
-        self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
+        self.s.s1328 = AcquisitionDelay(self.s.s1328).select(code);
         self.w(spu::ACQUISITION_DELAY, self.s.s1328);
         // The covered ceiling is below both lane maxima; every admitted Peak view sets bit 1.
         let mode = match v.processing {

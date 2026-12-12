@@ -752,16 +752,17 @@ impl Own {
             (false, true, _) | (false, false, 0) => (0, v.run_frames),
             (false, false, _) => (v.cap, v.run_frames),
         };
+        let range = ff::CaptureRange::new(v.cap, base, std::num::NonZeroU32::new(frames).ok_or("empty capture")?)?;
         let after =
             (self.scope, self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
         let stamp = {
             let mut g = lock(out);
-            if before != after || g.mho_raw.record.is_some_and(|r| (base..base + frames).contains(&r.slot)) {
+            if before != after || g.mho_raw.record.is_some_and(|r| range.contains(r.slot)) {
                 g.mho_raw.record = None;
             }
             now.stamp
         };
-        self.scope.capture(io, base, frames);
+        self.scope.capture(io, range);
         self.busy = true;
         let t0 = io.now_us();
         let n = loop {
@@ -780,7 +781,7 @@ impl Own {
             if std::mem::take(&mut lock(out).force) {
                 self.scope.force(io);
             }
-            if let Some(n) = self.scope.gate(io, base, frames)? {
+            if let Some(n) = self.scope.gate(io, range)? {
                 // This gate accepts output records, not input contributors.
                 break n;
             }
@@ -796,7 +797,8 @@ impl Own {
         if std::mem::take(&mut self.waiting) {
             lock(out).status = self.status();
         }
-        let got = self.scope.read(io, base, n, v.points)?;
+        let range = range.prefix(n)?;
+        let got = self.scope.read(io, range, v.points)?;
         if average && self.changed(asked(out, self.scope), &now) {
             self.idle(io);
             return Ok(Pass::Rearm);
@@ -807,7 +809,7 @@ impl Own {
             frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear));
             publish_as(out, frame, self.seq, stamp);
         }
-        self.retain(out, base + n - 1);
+        self.retain(out, range.end());
         if now.single {
             self.single_done = single_arm;
             self.idle(io);

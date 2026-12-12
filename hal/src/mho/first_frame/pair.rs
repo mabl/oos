@@ -66,11 +66,11 @@ fn pair_delays(master: SingleChannel, channel_fs: [i64; 4], probe_fs: [i32; 4]) 
 /// source changed. Playback with bit 30 clear moved each lane by its fine code
 /// in whole samples. Rounding keeps the centred codes equal at these rates.
 fn pair_fine_code(v: &View, residual: i64) -> u32 {
-    let numerator = 7 * v.dt + v.post_fine + residual;
-    let remainder = numerator % v.dt;
+    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
+    let remainder = numerator % period;
     let magnitude = remainder.abs();
-    let adjustment = if magnitude >= v.dt - magnitude { remainder.signum() } else { 0 };
-    (numerator / v.dt + adjustment) as u32
+    let adjustment = if magnitude >= period - magnitude { remainder.signum() } else { 0 };
+    (numerator / period + adjustment) as u32
 }
 
 impl<I: Io> Seq<'_, I> {
@@ -93,14 +93,12 @@ impl<I: Io> Seq<'_, I> {
     }
 
     pub(super) fn delay_word(&mut self, register: u32, selector: u32, code: u32) {
-        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE))
-            | selector << spu::DELAY_SELECTOR_SHIFT
-            | (code & spu::DELAY_CODE);
+        self.s.delay = ReadoutDelay(self.s.delay).select(selector, code);
         self.w(register, self.s.delay);
     }
 
     pub(super) fn fine_delay(&mut self, v: &View, residual: [i64; 2]) {
-        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
+        self.s.delay = ReadoutDelay(self.s.delay).enable(0);
         self.w(spu::FINE_DELAY_MAIN, self.s.delay);
         if self.s.pair() {
             for (i, r) in residual.into_iter().enumerate() {

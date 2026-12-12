@@ -503,6 +503,11 @@ depth). The nominal trigger index on the transfer grid is `(5 S - T) / (dt * c)`
 last point. A compressed transfer describes a view, not native sample timing. The physical selection within each
 compression bin is not established.
 
+In OOS, only horizontal preparation constructs a `View`; its fields are read-only to callers. Capture, gate
+validation and indexed playback use an inclusive range whose count is nonzero and whose end fits in the same bank.
+A readable prefix keeps the original base and cannot extend past the armed end. The gate and the two indices are
+still separate reads, not an atomic sample or an acknowledgment that DMA has drained.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's
