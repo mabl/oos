@@ -28,7 +28,7 @@ use std::path::Path;
 /// The hand-over file.
 pub const STATE: &str = "/run/oos-mho/start.state";
 /// The first line, with the format's number.
-pub const FORMAT: &str = "oos-mho-start-state 7";
+pub const FORMAT: &str = "oos-mho-start-state 8";
 /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
 pub const AFE_REGS: [u8; 26] = [
     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
@@ -43,6 +43,8 @@ pub struct State {
     pub boot: String,
     pub serial: u64,
     pub hw_code: u32,
+    /// the FPGA's version word as the start's first reads after PCIe gave it (`bringup::FPGA_VERSION`)
+    pub fpga_version: u32,
     /// the model of the unit's identity (`identity::Analog::name`) and its full-bandwidth selector
     /// (`identity::Analog::selector`), the one form of the selector here, whatever the setting's effective one
     pub model: String,
@@ -206,6 +208,7 @@ pub fn text(s: &State) -> String {
         format!("boot {}", s.boot),
         format!("serial {:016x}", s.serial),
         format!("hw-code {}", s.hw_code),
+        format!("fpga-version {:08x}", s.fpga_version),
         format!("model {}", s.model),
         format!("selector {}", s.selector),
         format!("cal {}", s.cal.join(" ")),
@@ -270,6 +273,7 @@ pub fn parse(text: &str) -> Result<State, String> {
         boot: String::new(),
         serial: 0,
         hw_code: 0,
+        fpga_version: 0,
         model: String::new(),
         selector: 0,
         cal: Vec::new(),
@@ -324,6 +328,7 @@ pub fn parse(text: &str) -> Result<State, String> {
             }
             "serial" => st.serial = hex(one()?, 16).ok_or_else(|| e("not 16 hexadecimal digits"))?,
             "hw-code" => st.hw_code = one()?.parse().map_err(|_| e("not a number"))?,
+            "fpga-version" => st.fpga_version = hex32(one()?).ok_or_else(|| e("not 8 hexadecimal digits"))?,
             "model" => st.model = one()?.into(),
             "selector" => st.selector = one()?.parse().map_err(|_| e("not a number"))?,
             "cal" => {
@@ -410,6 +415,7 @@ fn check_keys(seen: &[String]) -> Result<(), String> {
         "boot",
         "serial",
         "hw-code",
+        "fpga-version",
         "model",
         "selector",
         "cal",
@@ -698,6 +704,7 @@ mod tests {
             boot: BOOT.into(),
             serial: 0x0123_4567_89ab_cdef,
             hw_code: 3,
+            fpga_version: 0x2026_0110,
             model: "MHO984".into(),
             selector: 17,
             cal: vec!["/rigol/data/cal_vertical.hex".into(), "/rigol/data/cal_adc.hex".into()],
@@ -929,7 +936,7 @@ mod tests {
             (good.clone() + "extra 1\n", "unknown key"),
             (replace("serial", "serial 123"), "16 hexadecimal"),
             (replace("serial", "serial +123456789abcdef"), "16 hexadecimal"),
-            (replace("fpga", "fpga +0000001 00000002 00000003 00000004 00000005 00000006 00000007"), "7 words"),
+            (replace("fpga ", "fpga +0000001 00000002 00000003 00000004 00000005 00000006 00000007"), "7 words"),
             (replace("boot", "boot ../../etc/passwd"), "not a boot ID"),
             (replace("settings", "settings 0 0 single 50000000 dc full"), "auto or normal"),
             (replace("settings", "settings 0.5 0 auto 50000000 dc full"), "nanovolts"),
@@ -967,7 +974,10 @@ mod tests {
             (replace("offset-dac", "offset-dac 50000000 32769 bf10000000000000 0"), "CH4's offset DAC word"),
             (replace("gain", "gain 7ff0000000000000"), "finite positive"),
             (replace("gain", "gain 0000000000000000"), "finite positive"),
-            (replace("fpga", "fpga 1 2 3"), "7 words"),
+            (replace("fpga ", "fpga 1 2 3"), "7 words"),
+            (without("fpga-version"), "missing: fpga-version"),
+            (replace("fpga-version", "fpga-version 2026011"), "8 hexadecimal"),
+            (replace("fpga-version", "fpga-version 0x202601"), "8 hexadecimal"),
             (replace("scope", "scope 00000000"), "21 words"),
             (replace("adc-logical 0", "adc-logical 0 0000"), "128 words"),
             (replace("adc-logical 0", "adc-logical 2 0000"), "valid index"),

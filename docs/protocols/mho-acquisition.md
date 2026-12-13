@@ -550,12 +550,14 @@ available, attempts both ADC and front-end supply requests and reports failures 
 
 **The identity across the hand-over.** The start resolves the unit's analog identity once, before its settings or
 the lock ([mho.md](../mho.md), "Model identity"), and reads every input's calibration with that model's
-full-bandwidth selector: 12, 14, 17 or 18. The hand-over (format 7) names the model and carries this selector,
+full-bandwidth selector: 12, 14, 17 or 18. The hand-over names the model and carries this selector,
 never the setting's effective one: at 1 MΩ an MHO984 or MHO98 acquires with 14, but the 1 GSa/s hold and its
 return need the model's own. Reading the hand-over refuses a model the own start does not take, another selector
 and inputs the model lacks. The screen's owner resolves the identity again, as the start does, and compares the
 model, the selector and the inputs with the hand-over before it reads the calibration or arms anything; a
-difference ends it with the failure cleanup. Host tests only.
+difference ends it with the failure cleanup. The hand-over (format 8) also carries the hardware code and the
+FPGA's version word as the start's first reads after PCIe gave it (`bringup::FPGA_VERSION`, 0x0004, read once).
+The screen does not read either from the board. Host tests only.
 
 **The request and its generation.** The screen publishes its request after the settings are held to what the own
 path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A

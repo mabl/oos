@@ -2952,6 +2952,7 @@ mod tests {
             boot: String::new(),
             serial: 1,
             hw_code: 3,
+            fpga_version: 0x2026_0110,
             model: "MHO984".into(),
             selector: 17,
             cal: Vec::new(),

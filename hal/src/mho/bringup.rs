@@ -239,10 +239,13 @@ pub fn bit_payload(b: &[u8]) -> Result<(String, &[u8]), String> {
     }
 }
 
+/// The FPGA's version word, the first of `FIRST_READS`.
+pub const FPGA_VERSION: u32 = 0x0004;
+
 /// FPGA registers read once PCIe is up, to compare with the stock system's (tools/mho-check.py reads the same):
 /// (offset, name). All lie in the first 32 KiB of the register window and are read by the stock system itself.
 pub const FIRST_READS: [(u32, &str); 9] = [
-    (0x0004, "FPGA version"),
+    (FPGA_VERSION, "FPGA version"),
     (0x401c, "hardware version"),
     (0x1000, "SPU control"),
     (0x2028, "TPU trigger A"),
@@ -1210,6 +1213,7 @@ mod tests {
     #[test]
     fn the_first_reads_stay_in_the_mapped_window() {
         assert!(FIRST_READS.iter().all(|(o, _)| *o < 0x8000 && o % 4 == 0));
+        assert_eq!(FIRST_READS[0].0, FPGA_VERSION);
         // every register the adc step reads makes a read transfer for both ADCs
         assert!(ADC_READ_REGS.clone().all(|r| (0..2).all(|a| crate::mho::acq::adc_read(a, r).is_some())));
         assert_eq!(ADC_CLOCK_COUNT % 4, 0);
