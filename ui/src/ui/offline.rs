@@ -172,17 +172,43 @@ impl Ui {
         }
         let captured = self.last[0].as_ref().and_then(|r| {
             if let Some(raw) = r.raw.as_ref() {
-                return Some((raw.frame.acq.0, raw.frame.acq.1 as u64));
+                return Some((raw.frame.acq.0, raw.frame.acq.1));
             }
             if matches!(self.src, Source::Demo { .. }) {
                 let points = r.ch.iter().map(Vec::len).max().unwrap_or(0);
-                return (points > 0 && r.dt > 0.0).then_some((1.0 / r.dt, points as u64));
+                return (points > 0 && r.dt > 0.0).then_some((1.0 / r.dt, points));
             }
             None
         });
+        let latest = || self.src.hw_rate_depth().or(captured);
         let (sr, depth) =
-            self.src.hw_rate_depth().map(|(r, n)| (r, n as u64)).or(captured).unwrap_or_else(|| self.m.srate_depth());
+            self.held_rate_depth().unwrap_or_else(latest).map_or_else(|| self.m.srate_depth(), |(r, n)| (r, n as u64));
         (format!("{} \u{b7} {}", si_digits(sr, "Sa/s", 3), si_digits(depth as f64, "pts", 3)), true)
+    }
+
+    /// Sample rate and depth the screen states for the live acquisition (the top bar, `:ACQuire:SRATe?` and
+    /// `:ACQuire:MDEPth?`, the system page): in STOP on the MHO's own path those of the record held
+    /// (`held_rate_depth`); else of the current request's latest hardware frame; else the request's preview.
+    pub(crate) fn shown_rate_depth(&self) -> (f64, u64) {
+        self.held_rate_depth()
+            .unwrap_or_else(|| self.src.hw_rate_depth())
+            .map_or_else(|| self.m.srate_depth(), |(r, n)| (r, n as u64))
+    }
+
+    /// In STOP on the MHO's own path, what the screen states is the live record it accepted and holds, as that record
+    /// was taken (from its own frame), or nothing (None inside: the request's preview stands) when it holds none of
+    /// the board's (G-ACQ-69). The own path withdraws the shared frame's numbers with each new generation, so a Single
+    /// cancelled over the held record left it without numbers; and a frame published in the current generation is not
+    /// a record the screen accepted: one in the queue at the STOP, one the zones refused, a counted result left out.
+    /// None (no say) while running, where the latest frame of the request is stated, in a stored-reference or SIM
+    /// session, and on every other path.
+    pub(super) fn held_rate_depth(&self) -> Option<Option<(f64, usize)>> {
+        #[cfg(oos_board = "mho")]
+        if self.m.run == RunState::Stop && !self.record_mode() && self.src.mho_own() {
+            let raw = self.last[0].as_ref().and_then(|r| r.raw.as_ref());
+            return Some(raw.and_then(|raw| crate::wave::frame_rate_depth(&raw.frame)));
+        }
+        None
     }
 
     /// Slot the DVM and the counter read while the mode is on.
@@ -264,6 +290,29 @@ mod tests {
 
     fn ui() -> Ui {
         crate::ui::testkit::demo_ui()
+    }
+
+    // Break it catches: the demo's caption (the top bar's layout) taken from the screen-resampled record (1.8 MSa/s,
+    // 3.60k) instead of the native frame behind it (40 MSa/s, 100k).
+    #[test]
+    fn the_demo_caption_states_the_native_frame() {
+        let mut u = ui();
+        u.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();
+        // full memory is prepared off the event thread (`acquire_display_record`)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let rec = loop {
+            if let Some(rec) = u.acquire_display_record(0.02) {
+                break rec;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(rec.ch[0].len(), 3600);
+        let acq = rec.raw.as_ref().map(|r| r.frame.acq).expect("a native frame");
+        assert_eq!(acq.1, 100_000);
+        u.last[0] = Some(rec);
+        let want = format!("{} \u{b7} {}", si_digits(acq.0, "Sa/s", 3), si_digits(acq.1 as f64, "pts", 3));
+        assert_eq!(u.acq_caption(), (want, true));
     }
 
     #[test]

@@ -584,7 +584,13 @@ generation of its request and checks it again in the lock that publishes each fr
 frame of a batch and the stopped record behind the last; a frame of an older generation is not published, the rest
 of its batch neither, and the owner stops the capture and arms anew. A Single counts as taken only in the generation
 of its frame. The rate and depth of the latest frame count only while its generation is current; the frame itself
-stays, as does the trace drawn last. STOP itself is no new generation: an edge capture read while STOP stays held is
+stays, as does the trace drawn last. In STOP the screen states the record it holds as that record was taken (the top
+bar, `:ACQuire:SRATe?`, `:ACQuire:MDEPth?`, the system page and the depth menu), never a frame of the current generation
+the screen did not take (one queued at the STOP, a zone miss, a counted result left out), and with no record held the
+request's preview. While running the latest frame of the request is stated. An Average Single selected and cancelled
+over a held Normal record at 200 us/div and 10k points showed the preview, 4 MSa/s, for the record taken at 5 MSa/s
+until the next completed Single (a unit, 2026-12-13; G-ACQ-69); it keeps 5 MSa/s now (host test only). STOP itself is no
+new generation: an edge capture read while STOP stays held is
 published for its final request, while a pulse or Average capture read across it is not, as before. A held owner
 answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
 stopped page read are still current after it.

@@ -76,6 +76,17 @@ impl Scpi {
                 }
             }
         }
+        // what the top bar shows (`Ui::shown_rate_depth`): the live hardware record, in STOP the record held, not the
+        // model's stock-system choice for Auto
+        if query && nodes.len() == 2 && kw(nodes[0], "ACQuire") {
+            let (sr, depth) = ui.shown_rate_depth();
+            if kw(nodes[1], "SRATe") {
+                return t(&e(sr));
+            }
+            if kw(nodes[1], "MDEPth") {
+                return t(&e(depth as f64));
+            }
+        }
         // a value `model_cmd` refused queued its error and set nothing, so nothing is marked changed
         let errors = self.error_serial;
         #[cfg(oos_board = "mho")]
@@ -1035,6 +1046,9 @@ impl Scpi {
         arg: &str,
     ) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
+        // only the MHO's High res profile reads the source here
+        #[cfg(not(oos_board = "mho"))]
+        let _ = src;
         #[cfg(oos_board = "mho")]
         if kw(n0, "ACQuire")
             && nodes.len() == 3
@@ -1138,20 +1152,6 @@ impl Scpi {
                 _ => return None,
             }
             return Some(None);
-        }
-        if kw(n0, "ACQuire") && nodes.len() == 2 {
-            let n1 = nodes[1];
-            if query {
-                // what the top bar shows: the live hardware record, not the model's stock-system choice for Auto
-                let (sr, depth) = src.rate_depth(m);
-                if kw(n1, "SRATe") {
-                    return Some(t(&e(sr)));
-                }
-                if kw(n1, "MDEPth") {
-                    return Some(t(&e(depth as f64)));
-                }
-            }
-            return None;
         }
         None
     }

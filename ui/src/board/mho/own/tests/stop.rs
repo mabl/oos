@@ -517,6 +517,192 @@ fn an_empty_stop_withdraws_a_force_given_from_stop() {
     assert_eq!(s.borrow().ui.counts.records, 0);
 }
 
+/// The rate and depth the remote session reads (`:ACQuire:SRATe?`, `:ACQuire:MDEPth?`) and the top bar shows.
+fn stated_rate_depth(s: &mut Screen) -> ((f64, u64), (f64, u64)) {
+    let mut number = |q: &str| String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, q)).unwrap().trim().parse::<f64>();
+    let scpi = (number(":ACQ:SRAT?").unwrap(), number(":ACQ:MDEP?").unwrap() as u64);
+    (scpi, s.ui.shown_rate_depth())
+}
+
+// Break it catches (G-ACQ-69): an Average Single selected and cancelled in STOP over an accepted Normal record, the
+// held record then stated at the model's preview of the request (4 MSa/s at 200 us/div and 10k points) instead of the
+// rate it was taken at (5 MSa/s) until the next completed Single; the cancelled shot's record, or a frame of an older
+// generation, taken or stated instead; CLEAR not dropping the record's numbers.
+#[test]
+fn a_cancelled_counted_single_states_the_held_record_as_taken() {
+    let taken = (5e6, 10_000);
+    for panel in [true, false] {
+        let out: HwShared = Default::default();
+        let s = screen(&out, Kind::Edge, false);
+        let mut o = owner(Kind::Counted);
+        let mut b = Board { ready: 1, counted_gate: true, ..Default::default() };
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let preview = {
+            let mut screen = s.borrow_mut();
+            screen.ui.step(0.02);
+            assert_eq!(screen.ui.counts.records, 1);
+            assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "panel={panel}: running");
+            let _ = stop(&mut screen, panel);
+            screen.ui.step(0.02);
+            screen.ui.m.avg_hw = true;
+            screen.edit(":ACQ:TYPE AVER;:ACQ:AVER 64");
+            assert_eq!(screen.ui.m.run, RunState::Stop);
+            assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "panel={panel}: Average selected in STOP");
+            screen.ui.m.srate_depth()
+        };
+        assert_ne!(preview, taken, "the model's preview differs from the rate the own path takes");
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        let (records, maps) = {
+            let mut screen = s.borrow_mut();
+            for _ in 0..3 {
+                screen.ui.step(0.02);
+            }
+            (screen.ui.counts.records, (screen.ui.ph.map[3].clone(), screen.ui.phz.map[3].clone()))
+        };
+        // Single, cancelled by RUN/STOP or :STOP at its tenth update
+        let fence = {
+            let mut screen = s.borrow_mut();
+            if panel {
+                screen.ui.panel_key(crate::ui::key::SINGLE);
+            } else {
+                screen.scpi_line(":SINGLE");
+            }
+            let fence = screen.ui.scpi_operations();
+            screen.ui.step(0.02);
+            assert!(lock(&out).want.as_ref().unwrap().single, "panel={panel}");
+            fence
+        };
+        let (cancel, mut cancelled) = (s.clone(), false);
+        let mut watch = || {
+            let progress = lock(&out).mho_raw.average_progress;
+            if !cancelled && progress.is_some_and(|(_, done, count)| (done, count) == (10, 64)) {
+                cancelled = true;
+                let mut screen = cancel.borrow_mut();
+                let _ = stop(&mut screen, panel);
+                screen.ui.step(0.02);
+            }
+            Ok(())
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Rearm, "panel={panel}");
+        assert_eq!(b.reads.len(), 1 + 10, "panel={panel}: cancelled at its tenth update");
+        // the held owner acknowledges the STOP
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "panel={panel}");
+        let mut screen = s.borrow_mut();
+        for _ in 0..3 {
+            screen.ui.step(0.02);
+        }
+        assert_eq!(screen.ui.m.run, RunState::Stop, "panel={panel}");
+        assert_eq!(fence.state(&screen.ui), OperationState::Cancelled, "panel={panel}");
+        assert_eq!(screen.ui.counts.records, records, "panel={panel}: no record of the cancelled shot");
+        assert!(lock(&out).queue.is_empty() && lock(&out).mho_raw.record.is_none(), "panel={panel}");
+        let held = (screen.ui.ph.map[3].clone(), screen.ui.phz.map[3].clone());
+        assert!(held == maps, "panel={panel}: the accepted trace held as it was");
+        assert_eq!(screen.ui.src.hw_rate_depth(), None, "panel={panel}: no frame of the cancelled request");
+        assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "panel={panel}: the held record as it was taken");
+        // CLEAR: no record, so only the request's preview is left to state
+        screen.edit(":CLEar");
+        assert_eq!(screen.lit(), (0, 0), "panel={panel}: cleared");
+        assert_eq!(stated_rate_depth(&mut screen), (preview, preview), "panel={panel}: cleared");
+        // a completed Single after it: its own record, as taken
+        screen.edit(":ACQ:TYPE NORM;:SINGLE");
+        drop(screen);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "panel={panel}");
+        let mut screen = s.borrow_mut();
+        screen.ui.step(0.02);
+        screen.ui.step(0.02);
+        assert_eq!((screen.ui.m.run, screen.ui.counts.records), (RunState::Stop, records + 1), "panel={panel}");
+        assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "panel={panel}: recovered");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NotTaken {
+    /// published, then STOP before the screen's step
+    Queued,
+    /// taken by the screen and refused by the zone
+    ZoneMiss,
+    /// a counted Average result published, then STOP before the screen's step
+    Counted,
+}
+
+// Break it catches (G-ACQ-69): in STOP a frame published in the current generation that the screen never accepted (one
+// queued at the STOP, a zone miss, a counted result left out) stated as the record held: 50 MSa/s and 100k from
+// `:ACQuire:SRATe?`, `:ACQuire:MDEPth?` and the top bar, and the depth menu showing 100k as applied, over the record of
+// 5 MSa/s and 10k on the screen; or, with no record held, the refused frame stated instead of the request's preview.
+// While running, the latest frame of the request is still what is stated.
+#[test]
+fn stop_states_the_record_held_not_a_frame_the_screen_did_not_take() {
+    let taken = (5e6, 10_000);
+    for held in [true, false] {
+        for case in [NotTaken::Queued, NotTaken::ZoneMiss, NotTaken::Counted] {
+            let name = format!("{case:?} held={held}");
+            let out: HwShared = Default::default();
+            let s = screen(&out, Kind::Edge, false);
+            let mut o = owner(Kind::Counted);
+            let mut b = Board { ready: 1, counted_gate: true, ..Default::default() };
+            {
+                let mut screen = s.borrow_mut();
+                if held {
+                    drop(screen);
+                    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{name}");
+                    screen = s.borrow_mut();
+                    screen.ui.step(0.02);
+                    assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "{name}: running, its latest frame");
+                }
+                screen.edit(":STOP");
+            }
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "{name}");
+            let mut screen = s.borrow_mut();
+            for _ in 0..3 {
+                screen.ui.step(0.02);
+            }
+            let records = screen.ui.counts.records;
+            assert_eq!(records, u64::from(held), "{name}");
+            let m = &mut screen.ui.m;
+            if matches!(case, NotTaken::Counted) {
+                (m.acq, m.avg_count, m.avg_hw) = (crate::model::AcqMode::Average, 2, true);
+            }
+            if matches!(case, NotTaken::ZoneMiss) {
+                m.zones[0] = crate::zone::Zone {
+                    src: FIXTURE_CHANNEL,
+                    on: true,
+                    inside: true,
+                    pts: vec![(-7e-4, -1e-4), (1e-4, 0.1)],
+                };
+                b.flat_reads = b.reads.len() + 1;
+            }
+            screen.edit(":ACQ:MDEP 100k");
+            let preview = screen.ui.m.srate_depth();
+            screen.edit(":SINGLE");
+            drop(screen);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{name}");
+            let published = s.borrow().ui.src.hw_rate_depth().map(|(r, n)| (r, n as u64));
+            assert_eq!(published, Some((50e6, 100_000)), "{name}: a frame of the current request");
+            assert_ne!(published, Some(preview), "{name}");
+            let mut screen = s.borrow_mut();
+            if matches!(case, NotTaken::ZoneMiss) {
+                screen.ui.step(0.02);
+                assert!(lock(&out).queue.is_empty(), "{name}: taken and refused");
+            }
+            screen.edit(":STOP");
+            drop(screen);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "{name}");
+            let mut screen = s.borrow_mut();
+            for _ in 0..3 {
+                screen.ui.step(0.02);
+            }
+            assert_eq!((screen.ui.m.run, screen.ui.counts.records), (RunState::Stop, records), "{name}");
+            if held {
+                assert!(screen.ui.src.hw_rate_depth().is_some(), "{name}: the publication is still current");
+                assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "{name}: the record held");
+                assert_eq!(screen.ui.depth_shown(), "100k -> 10k", "{name}");
+            } else {
+                assert_eq!(stated_rate_depth(&mut screen), (preview, preview), "{name}: no record held");
+            }
+        }
+    }
+}
+
 // Break it catches: an unseeded wait mistaken for the acknowledgement of a later STOP, or seeding releasing it.
 #[test]
 fn an_empty_stop_before_the_screen_is_seeded_holds_the_owner() {

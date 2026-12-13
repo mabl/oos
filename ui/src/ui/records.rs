@@ -689,7 +689,8 @@ impl Ui {
 
     /// Half the sample rate while it is below the ADC's and the samples are taken one in so many (Normal, Average, High
     /// res): the hardware keeps every n-th sample and filters nothing before, so a signal above it shows at a wrong,
-    /// lower frequency. None at the full rate and in Peak, whose min/max see every sample.
+    /// lower frequency. None at the full rate and in Peak, whose min/max see every sample. A warning about the settings
+    /// for the acquisitions to come (the Acquire menu), from the request's preview, not a readout of a record held.
     pub fn alias_above(&self) -> Option<f64> {
         let (sr, _) = self.m.srate_depth();
         (self.m.acq != AcqMode::Peak && sr < self.m.max_srate() * 0.999).then_some(sr / 2.0)
