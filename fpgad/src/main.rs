@@ -57,6 +57,12 @@ fn print_model() {
     println!("caps      {}", p.caps_line());
     println!("series    {}, bandwidth code {}, EDU {}", p.caps.series, p.caps.bw_code, p.caps.edu);
     println!("mac       {}", p.mac.as_deref().unwrap_or("-"));
+    // the identity an acquisition takes, with the image's limits policy (oos_hal::mho::identity)
+    #[cfg(oos_board = "mho")]
+    match oos_hal::mho::identity::unit(oos_hal::mho::identity::Purpose::Acquire) {
+        Ok(a) => println!("analog    {}", a.line()),
+        Err(e) => println!("analog    no acquisition: {}", e),
+    }
     let l = &p.limits;
     println!("srate     {:?} Sa/s (1 / 2 / 3-4 channels)", l.max_srate);
     println!("mem       {:?} pts, LA on {:?}", l.max_mem, l.max_mem_la);

@@ -77,9 +77,10 @@ pub fn known_names() -> String {
 /// What the identity is resolved for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
-    /// a start of the board or the screen's own path on it: the unit's own identity only
+    /// anything that acquires on the board (the own start and its check, the first-frame diagnostic, the screen's
+    /// own path): the unit's own identity only
     Acquire,
-    /// a diagnostic or a check without the board: the platform's model, a forced one too, but no family name
+    /// an offline plan without the board: the platform's model, a forced one too, but no family name
     Plan,
 }
 
@@ -165,6 +166,9 @@ pub fn resolve(p: &Platform, purpose: Purpose) -> Result<Analog, String> {
     if let Some(m) = &p.foreign {
         return Err(format!("vendor.bin names {:?}, another board", m));
     }
+    if let Some(r) = p.requested.iter().find(|r| profile(r).is_none()) {
+        return Err(format!("the model override {:?} is not a model of the table", r));
+    }
     if purpose == Purpose::Plan {
         let profile = profile(&p.caps.name)
             .ok_or_else(|| format!("{} is not a model: one of {} names the profile", p.caps.name, known_names()))?;
@@ -184,19 +188,23 @@ pub fn resolve(p: &Platform, purpose: Purpose) -> Result<Analog, String> {
     if profile.standing == Standing::Label {
         return Err(format!("{} is a label of the stock firmware only: identified, not started", profile.name));
     }
-    for r in &p.requested {
-        match self::profile(r) {
-            Some(q) if q.name == profile.name => {}
-            Some(q) => {
-                return Err(format!(
-                    "the model override {} is not the unit's {} (vendor.bin): an override never replaces it",
-                    q.name, profile.name
-                ))
-            }
-            None => return Err(format!("the model override {:?} is not a model of the table", r)),
-        }
+    if let Some(q) = p.requested.iter().filter_map(|r| self::profile(r)).find(|q| q.name != profile.name) {
+        return Err(format!(
+            "the model override {} is not the unit's {} (vendor.bin): an override never replaces it",
+            q.name, profile.name
+        ));
     }
     Ok(Analog { profile, channels: p.caps.channels.min(profile.channels), policy, proof: Proof::Vendor })
+}
+
+/// The identity an offline plan takes (`mho-start --own --plan`): the model named or vendor.bin's, a label too, but
+/// never one only assumed. It authorizes nothing on the board.
+pub fn planned(p: &Platform) -> Result<Analog, String> {
+    let a = resolve(p, Purpose::Plan)?;
+    if a.proof == Proof::Assumed {
+        return Err("the model is only assumed (no readable vendor.bin): name it with --model".into());
+    }
+    Ok(a)
 }
 
 /// The process-wide platform's identity (`model::platform`).
@@ -283,9 +291,19 @@ mod tests {
         let p = build(None, None, None, Some("MHO984"));
         assert_eq!(resolve(&p, Purpose::Plan).map(|a| (a.name(), a.proof)), Ok(("MHO984", Proof::Forced)));
         let p = build(None, None, None, Some("MHO900"));
-        assert!(resolve(&p, Purpose::Plan).unwrap_err().contains("MHO900 is not a model"));
+        assert!(resolve(&p, Purpose::Plan).unwrap_err().contains("\"MHO900\" is not a model"));
         let p = build(None, None, None, None);
         assert_eq!(resolve(&p, Purpose::Plan).map(|a| (a.name(), a.proof)), Ok(("MHO954", Proof::Assumed)));
+        // an unknown override is refused for planning too, not dropped for the vendor's model
+        let p = build(Some("MHO984"), None, None, Some("XYZ"));
+        assert!(resolve(&p, Purpose::Plan).unwrap_err().contains("\"XYZ\" is not a model"));
+        // an offline plan: the model named or vendor.bin's, a label too, never an assumed one
+        let d = |p: Platform| planned(&p).map(|a| (a.name(), a.proof, a.channels));
+        assert_eq!(d(build(None, None, None, Some("MHO934"))), Ok(("MHO934", Proof::Forced, 4)));
+        assert_eq!(d(build(Some("MHO984"), None, None, None)), Ok(("MHO984", Proof::Vendor, 4)));
+        assert!(d(build(None, None, None, None)).unwrap_err().contains("only assumed"));
+        assert_eq!(d(build(None, None, None, Some("MHO982"))), Ok(("MHO982", Proof::Forced, 2)));
+        assert_eq!(d(build(Some("MHO994"), None, None, None)), Ok(("MHO994", Proof::Vendor, 4)));
     }
 
     // Break it catches: a label started, given a generator or LA port, or a two-input unit planned on CH3 or CH4.

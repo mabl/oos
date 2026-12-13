@@ -18,8 +18,10 @@
 //! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
 //! that names it, from which `oos-mho-live` restarts the screen on the board.
 //!
-//! It checks the scale, offset, level, time base and depth first (`--check` does only that, with no lock and nothing touched: `oos-mho-live`
-//! runs it before it takes the board from the screen), then takes the board's lock, before any line is requested.
+//! It resolves the unit's analog identity first, once (`identity::resolve`: the model of vendor.bin, which `--model`
+//! may only repeat; its inputs and model selector), then checks the scale, offset, level, time base and depth (`--check`
+//! does only that, with no lock and nothing touched: `oos-mho-live` runs it before it takes the board from the screen),
+//! then takes the board's lock, before any line is requested.
 //! Before anything is switched on it checks: the hardware code (the straps; 3 only, the one code OOS's start covers),
 //! the calibration files, the clock table; then, with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
 //! there with a valid reading, enabled, governed by `step_wise`, with the fan bound and below its hot trip
@@ -38,7 +40,9 @@
 use super::bringup as bu;
 use oos_hal::dho::bus::Bus;
 use oos_hal::dho::gpio::Line;
-use oos_hal::mho::{acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover, start_inputs};
+use oos_hal::mho::{
+    acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover, identity, start_inputs,
+};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -160,7 +164,15 @@ fn dispatch<L>(
 }
 
 fn run_start(args: &[String]) -> i32 {
-    let shape = match selection(args) {
+    let mode = Mode::of(args);
+    let analog = match authority(oos_hal::model::platform(), mode) {
+        Ok(a) => a,
+        Err(e) => {
+            println!("RESULT: refused: {}: {}; nothing switched on", mode.whose(), e);
+            return 2;
+        }
+    };
+    let shape = match selection(args, &analog) {
         Ok(ch) => ch,
         Err(e) => {
             println!("RESULT: refused: {}; nothing switched on", e);
@@ -174,6 +186,7 @@ fn run_start(args: &[String]) -> i32 {
         "mho-start --own: OOS's own start of the acquisition board, without a recording: {} at 1 MOhm, DC, edge trigger \
          on CH{}, sweep AUTO", inputs_name, ch
     );
+    println!("mho-start: the unit: {}", analog.line());
     let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
         Ok((s, h)) => match shape.view(&h, ff::Processing::Normal) {
             Ok(v) => {
@@ -203,11 +216,18 @@ fn run_start(args: &[String]) -> i32 {
         ff::depth_text(h.depth),
         v.rate
     );
-    if args.iter().any(|a| a == "--check") {
-        // the selection this check took, for `oos-mho-live` to start with (`start_inputs::text`)
+    if mode != Mode::Start {
+        // the selection this check took, for `oos-mho-live` to start with (`start_inputs::text`); a plan's, offline
         print!("SELECTION: {}", start_inputs::text(shape));
         if v.rate == ff::SINGLE_HIGH_RATE {
             println!("mho-start: 1 GSa/s uses the analogue 20 MHz limit and refuses an invalid Stray file");
+        }
+        if mode == Mode::Plan {
+            println!(
+                "PLANNED: {}; offline, planning only: no start is authorized by it, nothing taken or touched",
+                analog.line()
+            );
+            return 0;
         }
         println!(
             "mho-start --own --check: within the scale's limits (the offset within the data sheet's range; the record's \
@@ -217,7 +237,7 @@ fn run_start(args: &[String]) -> i32 {
     }
     // the board's lock before the first line is requested (the straps), held for the run
     let Some(lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
-    let inputs = match inputs(args, settings, h, shape) {
+    let inputs = match inputs(args, settings, h, shape, &analog) {
         Ok(i) => i,
         Err(e) => {
             println!("RESULT: refused: {}; nothing switched on", e);
@@ -257,7 +277,48 @@ fn run_start(args: &[String]) -> i32 {
     }
 }
 
-fn selection(args: &[String]) -> Result<ff::AcquisitionShape, String> {
+/// What `mho-start --own` was asked for: an offline plan (`--plan`, `mod::identity_refusal` keeps it apart from
+/// `--check`, `--yes` and the release), the check before a start (`--check`), or the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Plan,
+    Check,
+    Start,
+}
+
+impl Mode {
+    fn of(args: &[String]) -> Mode {
+        if args.iter().any(|a| a == "--plan") {
+            Mode::Plan
+        } else if args.iter().any(|a| a == "--check") {
+            Mode::Check
+        } else {
+            Mode::Start
+        }
+    }
+
+    fn whose(self) -> &'static str {
+        if self == Mode::Plan {
+            "the planned model"
+        } else {
+            "the unit's identity"
+        }
+    }
+}
+
+/// The run's analog identity, resolved once before anything else: for a check and a start the unit's own
+/// (`identity::Purpose::Acquire`, the resolution the screen's own path takes too), so that a check names a selection
+/// only for an identity a start takes; for a plan the model named (`identity::planned`), which authorizes nothing.
+fn authority(p: &oos_hal::model::Platform, mode: Mode) -> Result<identity::Analog, String> {
+    match mode {
+        Mode::Plan => identity::planned(p),
+        Mode::Check | Mode::Start => identity::resolve(p, identity::Purpose::Acquire),
+    }
+}
+
+/// The inputs and trigger source of `--channel` and `--trigger-channel`, else the saved setup's, fitted to the inputs
+/// of `analog`.
+fn selection(args: &[String], analog: &identity::Analog) -> Result<ff::AcquisitionShape, String> {
     for k in ["--channel", "--trigger-channel"] {
         if args.iter().filter(|a| *a == k).count() > 1 {
             return Err(format!("{k} given twice"));
@@ -265,11 +326,11 @@ fn selection(args: &[String]) -> Result<ff::AcquisitionShape, String> {
     }
     let trigger = super::opt(args, "--trigger-channel").map(start_inputs::channel).transpose()?;
     if let Some(list) = super::opt(args, "--channel") {
-        start_inputs::explicit(list, trigger).and_then(start_inputs::on_unit)
+        start_inputs::explicit(list, trigger).and_then(|s| analog.fit(s))
     } else if trigger.is_some() {
         Err("--trigger-channel requires --channel".into())
     } else {
-        start_inputs::read()
+        start_inputs::read_at(Path::new(start_inputs::SAVED_SETUP)).and_then(|s| analog.fit(s))
     }
 }
 
@@ -313,7 +374,13 @@ fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: 
 /// horizontal setting `horizontal`: the hardware
 /// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
 /// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
-fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal, shape: ff::AcquisitionShape) -> Result<Inputs, String> {
+fn inputs(
+    args: &[String],
+    settings: ff::Settings,
+    horizontal: ff::Horizontal,
+    shape: ff::AcquisitionShape,
+    analog: &identity::Analog,
+) -> Result<Inputs, String> {
     let given = match super::opt(args, "--hw-code") {
         Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
         None => None,
@@ -333,7 +400,7 @@ fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal, s
         println!("mho-start: {}", calfiles::STRAY_UNCORRECTED);
     }
     let bu::FirstFrameFiles { channels: cal, description, model, selector: model_selector, paths: mut files } =
-        bu::first_frame_files_for(super::opt(args, "--model"), &dirs, &settings.vertical, shape)?;
+        bu::first_frame_files_for(analog, &dirs, &settings.vertical, shape)?;
     for c in cal.iter().flatten() {
         ff::check_settings(&settings, c.offset_limit_nv())?;
     }
@@ -607,6 +674,34 @@ mod tests {
         }
     }
 
+    // Break it catches: a forced, unknown or label model taken for a start or its check, `--check` and the start
+    // disagreeing on the identity without saying so, a selection fitted to more inputs than the identity has.
+    #[test]
+    fn the_start_and_its_check_take_the_one_identity() {
+        use oos_hal::model::Platform;
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(Mode::of(&a(&["--own", "--plan", "--model", "MHO984"])), Mode::Plan);
+        assert_eq!(Mode::of(&a(&["--own", "--check", "--model", "MHO984"])), Mode::Check);
+        assert_eq!(Mode::of(&a(&["--own", "--yes"])), Mode::Start);
+        let forced = Platform::build(None, None, Some("MHO984"));
+        for mode in [Mode::Start, Mode::Check] {
+            let e = authority(&forced, mode).unwrap_err();
+            assert!(e.contains("not read from the unit's vendor.bin"), "{mode:?}: {e}");
+        }
+        let planned = authority(&forced, Mode::Plan).unwrap();
+        assert_eq!((planned.name(), planned.proof, planned.selector()), ("MHO984", identity::Proof::Forced, 17));
+        let label = authority(&Platform::build(None, None, Some("MHO982")), Mode::Plan).unwrap();
+        assert_eq!((label.name(), label.channels), ("MHO982", 2), "a label is planned on its two inputs");
+        for name in ["MHO900", "XYZ"] {
+            assert!(authority(&Platform::build(None, None, Some(name)), Mode::Plan).is_err(), "{name}");
+        }
+        assert!(authority(&Platform::build(None, None, None), Mode::Plan).unwrap_err().contains("only assumed"));
+        let two = identity::Analog { channels: 2, ..planned };
+        assert!(selection(&a(&["--channel", "1,2"]), &two).is_ok());
+        let e = selection(&a(&["--channel", "2,3"]), &two).unwrap_err();
+        assert_eq!(e, "CH3 is not an input of this model (2 channels)");
+    }
+
     #[test]
     fn malformed_power_off_never_takes_the_lock_or_runs_a_start() {
         for args in [
@@ -640,6 +735,13 @@ mod tests {
     // Break it catches: a channel taken from a value that is not the literal digit ("+1", "04"), the default not CH4.
     #[test]
     fn own_channel_option_is_one_based_and_checks_the_requested_source() {
+        let four = identity::Analog {
+            profile: identity::profile("MHO984").unwrap(),
+            channels: 4,
+            policy: oos_hal::model::LimitsPolicy::Model,
+            proof: identity::Proof::Vendor,
+        };
+        let selection = |args: &[String]| selection(args, &four);
         assert_eq!(selection(&["--channel".into(), "1,4".into()]).unwrap().pair_inputs(), Some(ff::PairInputs::Ch1Ch4));
         for n in 1..=4 {
             let args = ["--channel".to_owned(), n.to_string()];

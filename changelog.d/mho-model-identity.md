@@ -6,3 +6,10 @@ Changed:
 - On the MHO900, a `channels` line in `/etc/oos/limits.conf` or `/oos/limits.conf` only lowers the number of inputs,
   and the image's `/etc/oos/limits.conf` can set `model_limits = model` or `hardware`
   ([models](docs/models.md)).
+- On the MHO900, OOS's own start and its check take the model only from the unit's vendor.bin: `--model` or
+  `model =` in `/oos/limits.conf` that names another model, an unknown one or the family `MHO900` is refused, as is
+  a model that is only forced or assumed, and `--check` then names no input selection; `bringup --until
+  first-frame` takes only the unit's own model too. `oos-fpgad mho-start --own --plan --model NAME` checks a start's
+  options for a model offline. `--model` and `--limits` given twice or as `--model=NAME` are refused.
+  `oos-fpgad model` shows the model a start takes, or why there is none
+  ([MHO900](docs/mho.md#ooss-own-start-without-a-recording-opt-in)).

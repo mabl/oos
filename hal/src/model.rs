@@ -474,6 +474,23 @@ pub fn platform() -> &'static Platform {
     PLATFORM.get_or_init(Platform::default)
 }
 
+/// The value of option `name` (`--model`, `--limits`, `--cal`) in `args`: None when it is absent; refused when it is
+/// given twice, glued on as `name=value` or without its value, rather than one of them taken silently.
+pub fn identity_option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, String> {
+    if args.iter().any(|a| a.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))) {
+        return Err(format!("{} takes its value as the next word, not after =", name));
+    }
+    let at: Vec<usize> = args.iter().enumerate().filter(|(_, a)| *a == name).map(|(i, _)| i).collect();
+    match at[..] {
+        [] => Ok(None),
+        [i] => match args.get(i + 1) {
+            Some(v) if !v.starts_with("--") => Ok(Some(v.as_str())),
+            _ => Err(format!("{} needs a value", name)),
+        },
+        _ => Err(format!("{} given twice", name)),
+    }
+}
+
 /// Default location of the limits file (the OOS data partition).
 pub const LIMITS_CONF: &str = "/oos/limits.conf";
 
@@ -802,6 +819,23 @@ pub(crate) fn encode_vendor_with(items: &[(u32, &str)], k: &Keys) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches: a second `--model` or `--limits` silently dropped, `--model=X` taken as no option.
+    #[test]
+    fn an_identity_option_is_given_once_as_its_own_word() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(identity_option(&a(&["x", "--model", "MHO984"]), "--model"), Ok(Some("MHO984")));
+        assert_eq!(identity_option(&a(&["x", "--check"]), "--model"), Ok(None));
+        assert_eq!(
+            identity_option(&a(&["--model", "A", "--model", "A"]), "--model"),
+            Err("--model given twice".into())
+        );
+        assert!(identity_option(&a(&["--model=MHO984"]), "--model").unwrap_err().contains("not after ="));
+        assert!(identity_option(&a(&["--limits=", "f"]), "--limits").unwrap_err().contains("not after ="));
+        assert_eq!(identity_option(&a(&["--limits"]), "--limits"), Err("--limits needs a value".into()));
+        assert_eq!(identity_option(&a(&["--limits", "--yes"]), "--limits"), Err("--limits needs a value".into()));
+        assert_eq!(identity_option(&a(&["--models", "x"]), "--model"), Ok(None), "another option");
+    }
 
     #[test]
     fn xxtea_round_trip() {
