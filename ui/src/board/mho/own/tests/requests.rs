@@ -255,11 +255,9 @@ fn a_change_between_two_frames_of_a_batch_takes_the_rest_out() {
     let record = |seq| retained::Record {
         seq,
         slot: 0,
-        depth: 10_000,
-        dt: 2e-7,
-        t0: -1e-3,
+        view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
         shape,
-        scale: [None, None, None, Some((0.05, 0.0))],
+        inputs: [None, None, None, Some((own().settings, 1.0))],
     };
     let mut seq = 0;
     let changed = out.clone();
@@ -318,11 +316,9 @@ fn a_page_read_does_not_answer_a_newer_request() {
             g.mho_raw.record = Some(retained::Record {
                 seq: o.seq,
                 slot: 0,
-                depth: o.view.depth,
-                dt: 2e-7,
-                t0: -1e-3,
+                view: o.view,
                 shape: o.scope().shape,
-                scale: [None, None, None, Some((0.05, 0.0))],
+                inputs: [None, None, None, Some((o.settings, 1.0))],
             });
             let expires = std::time::Instant::now() + std::time::Duration::from_secs(3600);
             g.mho_raw.page = Some(retained::Page { seq: o.seq, channel: 3, range: 0..8, expires, reply });

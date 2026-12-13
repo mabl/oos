@@ -343,6 +343,10 @@ pub struct Frame {
     /// (trigger.md 7), so the software edge trigger looks only near it (`wave::trig_near_only`). False on a decimated
     /// read and wherever no record of the ADC stands behind the frame (roll, scan, demo, replay, capture memory)
     pub full_rate: bool,
+    /// Scale and offset at the probe tip when the own path converted each input to volts. A frame can outlive
+    /// both its capture slot and the settings it was taken with.
+    #[cfg(oos_board = "mho")]
+    pub own_scale: [Option<(f64, f64)>; NCH],
 }
 
 impl Frame {

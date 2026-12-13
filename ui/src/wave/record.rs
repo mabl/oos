@@ -572,9 +572,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
-            own_average: None,
-            hw_peak: None,
-            basic: Default::default(),
+            ..Default::default()
         };
         let window = n as f64 * dt;
         let at = |m: &Model| trigger_point(&f, m, 3600, window, -((n - 3001) as f64) * dt);
@@ -658,9 +656,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
-            own_average: None,
-            hw_peak: None,
-            basic: Default::default(),
+            ..Default::default()
         });
         let rms = |v: &[f32]| (v.iter().map(|y| (y - 1.0) * (y - 1.0)).sum::<f32>() / v.len() as f32).sqrt();
         // nothing to trigger on: the window stays at the hardware point
@@ -708,9 +704,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
-            own_average: None,
-            hw_peak: None,
-            basic: Default::default(),
+            ..Default::default()
         };
         let r = to_record(&Arc::new(f), &m, 3600, window, -window / 2.0);
         assert!(r.triggered);
@@ -748,9 +742,7 @@ mod peak_detect {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
-            own_average: None,
-            hw_peak: None,
-            basic: Default::default(),
+            ..Default::default()
         });
         let window = m.time_per_div() as f64 * 10.0; // 2 ms > record: whole record on screen
         let t = std::time::Instant::now();
@@ -959,9 +951,7 @@ mod bench {
                 fixed_ti: None,
                 nominal_ti: None,
                 hw_avg: false,
-                own_average: None,
-                hw_peak: None,
-                basic: Default::default(),
+                ..Default::default()
             });
             let window = tdiv * 10.0;
             let mut ph = crate::wave::Phosphor::new(970, 448);

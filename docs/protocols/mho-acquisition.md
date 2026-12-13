@@ -608,6 +608,12 @@ to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us
 points, as the stock system writes them for that setting.
 
 **Stopped deep pages** use the ordinary framed reader, not the stock headerless export with separate delay programming.
+A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the
+depth, compression 1) and holds samples, not Peak pairs. Each frame carries its capture scale and offset at the probe
+tip, so a whole record stays readable after another arm reuses its slot. For every other Normal view and every Peak
+view the owner keeps the accepted slot, view and input settings (G-ACQ-56). Average and HighRes keep no slot:
+playback of their windows is not covered. The session checks the capture's view before playback. The owner converts
+the codes with the capture's settings and clears the busy flag before replying, so the next page can follow at once.
 The acquisition thread replays only the accepted slot and only when it still backs the stopped picture. It sets an
 eight-point-aligned main window inside the record, disables compression and requests exactly one framed read with at
 most one million aggregate words (2,000,016 bytes including the prefix). It then stops playback and restores the

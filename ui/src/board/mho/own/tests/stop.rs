@@ -122,11 +122,9 @@ fn a_stop_with_nothing_shown_takes_no_capture_and_waits_for_the_owner() {
                         g.mho_raw.record = Some(retained::Record {
                             seq: o.seq,
                             slot: 0,
-                            depth: o.view.depth,
-                            dt: 2e-7,
-                            t0: -1e-3,
+                            view: o.view,
                             shape: o.scope().shape,
-                            scale: [None, None, None, Some((0.05, 0.0))],
+                            inputs: o.frame_settings(),
                         });
                         drop(g);
                         stopping();

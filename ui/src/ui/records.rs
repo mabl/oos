@@ -279,7 +279,9 @@ impl Ui {
         self.channel_view(c, memory).map(|(_, dt, t0)| (dt, t0))
     }
 
-    /// The MHO own path's deep or Peak record cannot fall back to the screen in a RAW read.
+    /// A native read (RAW, or MAXimum while stopped) of a channel on the MHO own path, by the record shown. Its whole
+    /// native record (`retained::whole`) is read from the frame. Any other frame is read from the stopped retained record
+    /// behind it, if there still is one, and never falls back to the screen, whatever the depth or the menu says now.
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_raw(
         &self,
@@ -287,22 +289,38 @@ impl Ui {
     ) -> Option<(&crate::board::HwShared, Option<crate::board::mho::retained::Record>)> {
         let crate::wave::Source::Hw { shared, .. } = &self.src else { return None };
         let g = crate::board::lock(shared);
-        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &r.frame);
-        if !g.mho_raw.own
-            || (g.mho_raw.record.is_none()
-                && !frame.is_some_and(|f| f.hw_peak == Some(true))
-                && g.frame.acq.1 <= 1_000_000
-                && mdepths()[self.m.mdepth].1 <= 1_000_000)
-        {
+        if !g.mho_raw.own {
             return None;
         }
-        let shown = frame.map(|f| f.seq);
-        Some((
-            shared,
-            g.mho_raw
-                .record
-                .filter(|r| g.hold && self.m.run == RunState::Stop && r.scale[c].is_some() && shown == Some(r.seq)),
-        ))
+        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &r.frame);
+        if frame.is_some_and(|f| crate::board::mho::retained::whole(f)) {
+            return None;
+        }
+        let record = g.mho_raw.record.filter(|r| {
+            g.mho_raw.live
+                && g.hold
+                && self.m.run == RunState::Stop
+                && r.inputs[c].is_some()
+                && frame.is_some_and(|f| f.seq == r.seq)
+        });
+        Some((shared, record))
+    }
+
+    /// Volts per division and offset for the frame shown, even if the owner has since armed over its slot.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_raw_scale(&self, c: usize) -> Option<(f64, f64)> {
+        self.last[0].as_ref()?.raw.as_ref()?.frame.own_scale[c]
+    }
+
+    /// The time of the first sample of `r`, the retained record behind the record shown: where the screen's trigger
+    /// was accepted in the frame, that trigger carried from the frame's first sample (the view's window start) to the
+    /// record's; else the capture's nominal position.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_raw_t0(&self, r: &crate::board::mho::retained::Record) -> f64 {
+        let shown = self.last[0].as_ref().filter(|rec| rec.triggered).and_then(|rec| rec.raw.as_ref());
+        shown
+            .filter(|raw| raw.frame.seq == r.seq)
+            .map_or(r.t0(), |raw| raw.t0 - raw.i0 as f64 * raw.frame.dt - f64::from(r.view.memory_start) * r.dt())
     }
 
     /// One page of a channel, 1-based inclusive, the same numbering as `:WAVeform:STARt` and `:WAVeform:STOP`.

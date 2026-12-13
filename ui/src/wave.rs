@@ -1377,8 +1377,7 @@ fn acquire_replay(
         fixed_ti: None,
         nominal_ti: None,
         hw_avg: false,
-        own_average: None,
-        hw_peak: None,
+        ..Default::default()
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });
     Some(Record {

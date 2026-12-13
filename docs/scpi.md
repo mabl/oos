@@ -232,10 +232,23 @@ BYTE uses unsigned 8-bit samples. WORD uses unsigned **little-endian** 16-bit sa
 
 A block is `#<N><N decimal length digits><payload>`, followed by the response newline. Read the announced byte length; never use newline splitting inside a binary payload. Use `:WAV:STARt`/`:WAV:STOP` for smaller pages; preamble origin is the time of the page's first point. Metadata borrows the record without copying samples. Before copying DATA, the server rejects pages whose worst-case encoded size exceeds 64 MiB with -223; ASCII uses a conservative 14 bytes per sample bound. Long pages still encode on the main-loop path and slow receivers can stall it within existing send timeouts. WORD generally uses less memory than ASCII.
 
-On the MHO900 own path, RAW pages of a deep record require STOP and a still-retained frame matching the stopped
-picture. Send explicit page bounds; use up to 1,000,000 points for one channel or 500,000 per source for the pair
-when the page is already eight-point-aligned. The page origin includes the requested start. An unavailable or
-out-of-record page is refused instead of returning part of the screen trace. Keep the scope stopped between pages.
+On the MHO900 own path, RAW (and MAX while stopped) of a channel reads the native record behind the record shown,
+decided by what the acquisition transferred, not by the depth or the current menu. A frame that is the whole record
+(its window starts at the first sample, spans the depth and is uncompressed, Normal, Average or HighRes) is read as it
+is, also while running. Its preamble and BYTE or WORD codes use the capture's scale, probe ratio and offset even
+after a setting changes in STOP or another arm reuses the slot. Any other Normal frame (a centred
+window, as 5k of a 10k record at 10 us/div, or a compressed transfer, as four inputs of 1M at 200 us/div) and every
+Peak frame is read from the stopped capture's retained record: this requires STOP and a still-retained frame matching
+the stopped picture, and the preamble gives the record's depth, sample interval and the capture's scale, also after a
+setting is changed in STOP. Its origin places the trigger where the screen accepted it in the frame shown (the software
+trigger's sub-sample position, carried from the window's start to the record's), else at the capture's nominal
+position. After `:SINGle`, wait for `*OPC?` to answer `1`. You can then query `:WAVeform:POINts?` for the
+page length immediately. Average and HighRes have no native playback of a window or a compressed transfer,
+so RAW reports 0 points and `DATA?` is refused with -230.
+Send explicit page bounds; use up to 1,000,000 points for one channel, 500,000 per source for two inputs or 250,000
+for four when the page is already eight-point-aligned. The page origin includes the requested start. An unavailable,
+stale (dropped, of another frame, the acquisition stopped, RUN) or out-of-record page is refused instead of returning
+part of the screen trace. Keep the scope stopped between pages.
 
 Minimal standard-library Python reader for a host build started as above:
 

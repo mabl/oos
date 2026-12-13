@@ -812,24 +812,19 @@ impl Own {
         Ok(())
     }
 
-    /// The stopped record that can back pages of the capture whose last frame is `seq`, ending at `slot`.
+    /// The native record of the capture whose last frame is `seq`, ending at `slot`, with the capture's view and input
+    /// settings. A whole frame needs no playback; other Normal frames and every Peak frame need this slot for RAW
+    /// pages while stopped. Average and HighRes have no covered playback
+    /// (`Scope::read_retained`), so a window or compression of theirs has no native record to read.
     fn retained(&self, seq: u64, slot: u32) -> Option<retained::Record> {
         let v = self.view;
-        let scale =
-            |s: ff::Settings, probe: f64| (s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9);
-        let mut scales = [None; crate::model::NCH];
-        for (_, ch) in self.scope().shape.active() {
-            let (settings, probe) = self.channel_state(ch.index());
-            scales[ch.index()] = Some(scale(settings, probe));
-        }
-        (v.peak() || (v.processing == ff::Processing::Normal && v.depth > 1_000_000)).then_some(retained::Record {
+        let playback = !whole_record(&v) && matches!(v.processing, ff::Processing::Normal | ff::Processing::Peak);
+        playback.then(|| retained::Record {
             seq,
             slot,
-            depth: v.depth,
-            dt: v.dt as f64 / 1e15,
-            t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
+            view: v,
             shape: self.scope().shape,
-            scale: scales,
+            inputs: self.frame_settings(),
         })
     }
 
@@ -849,6 +844,8 @@ impl Own {
         Ok(Pass::Held)
     }
 
+    /// A requested page of the stopped record, if one is waiting. The transfer is no longer pending when its reply
+    /// arrives: a client may ask for the next page at once. A failed transfer is replied to and stops the thread.
     fn serve_page(&mut self, io: &mut impl ff::Io, out: &HwShared) -> Result<(), String> {
         let (page, record) = {
             let mut g = lock(out);
@@ -856,39 +853,40 @@ impl Own {
             g.mho_raw.inflight = page.is_some();
             (page, g.mho_raw.record.filter(|_| g.hold))
         };
-        let result = page.filter(|p| std::time::Instant::now() < p.expires).map(|p| self.reply_page(io, p, record));
+        let page = page.filter(|p| std::time::Instant::now() < p.expires);
+        let reply = page.as_ref().map(|p| self.page_reply(io, p, record));
         lock(out).mho_raw.inflight = false;
-        result.unwrap_or(Ok(()))
+        let (Some(p), Some(reply)) = (page, reply) else { return Ok(()) };
+        let (sent, fault) = match reply {
+            Ok(sent) => (sent, Ok(())),
+            Err(why) => (Err(why.clone()), Err(why)),
+        };
+        let _ = p.reply.send(sent);
+        fault
     }
 
-    fn reply_page(
+    /// The page `p` of `record`, or why it is refused; Err for a failed transfer.
+    fn page_reply(
         &mut self,
         io: &mut impl ff::Io,
-        p: retained::Page,
+        p: &retained::Page,
         record: Option<retained::Record>,
-    ) -> Result<(), String> {
-        let Some(r) = record.filter(|r| r.seq == p.seq && r.scale.get(p.channel).is_some_and(Option::is_some)) else {
-            let _ = p.reply.send(Err("the stopped record has changed".into()));
-            return Ok(());
-        };
-        let scope = self.scope();
-        let lanes = scope.lanes() as usize;
-        let lane = scope.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
-        if let Err(why) = ff::check_retained_page_for(r.depth, r.shape, &p.range) {
-            let _ = p.reply.send(Err(why.into()));
-            return Ok(());
+    ) -> Result<Result<Vec<f32>, String>, String> {
+        let shape = self.scope().shape;
+        let record = record.filter(|r| r.seq == p.seq && r.shape == shape);
+        let input = record.and_then(|r| Some((r, r.inputs.get(p.channel).copied()??)));
+        let Some((r, (s, probe))) = input else { return Ok(Err("the stopped record has changed".into())) };
+        let lanes = r.shape.lanes() as usize;
+        let lane = r.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
+        if let Err(why) = ff::check_retained_page_for(r.depth(), r.shape, &p.range) {
+            return Ok(Err(why.into()));
         }
-        let result = self.session.read_retained(io, &self.view, r.slot, p.range).map(|f| {
-            let (s, probe) = self.channel_state(p.channel);
-            let codes: Vec<_> = f.codes.into_iter().skip(lane).step_by(lanes).collect();
-            let mut volts =
-                ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
-            volts.iter_mut().for_each(|x| *x *= probe as f32);
-            volts
-        });
-        let fault = result.as_ref().err().cloned();
-        let _ = p.reply.send(result);
-        fault.map_or(Ok(()), Err)
+        let f = self.session.read_retained(io, &r.view, r.slot, p.range.clone())?;
+        let codes: Vec<_> = f.codes.into_iter().skip(lane).step_by(lanes).collect();
+        let mut volts =
+            ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
+        volts.iter_mut().for_each(|x| *x *= probe as f32);
+        Ok(Ok(volts))
     }
 
     fn check_request(&self, now: &Asked) -> Result<(), String> {
@@ -1119,7 +1117,15 @@ fn empty_frame(v: &ff::View) -> Frame {
     }
 }
 
+/// Whether a frame of `v` is the whole native record: the view's window starts at the record's first sample, spans
+/// its depth and is uncompressed, and holds samples rather than Peak pairs. The screen tells it from the frame
+/// (`retained::whole`).
+fn whole_record(v: &ff::View) -> bool {
+    !v.peak() && v.memory_start == 0 && v.memory_length == v.depth && v.compression == 1
+}
+
 fn frame_channel(out: &mut Frame, codes: &[u16], s: ff::Settings, probe: f64, channel: usize) {
+    out.own_scale[channel] = Some((s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9));
     let (ground, inc) = (ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
     store_channel(out, codes, ground, inc, probe, channel);
 }
@@ -1455,6 +1461,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod candidates;
+    mod native_record;
     mod requests;
     mod stop;
 
@@ -1516,6 +1523,8 @@ mod tests {
         after_read: Option<Box<dyn FnOnce()>>,
         /// the first reads that answer every sample at code 12000 (a level far below the trigger) instead of the ramp
         flat_reads: usize,
+        /// the first lane's code at each frame index, instead of the ramp
+        wave: Option<fn(u16) -> u16>,
     }
 
     impl Board {
@@ -1590,7 +1599,8 @@ mod tests {
             let flat = self.reads.len() <= self.flat_reads;
             let mut frame = vec![0u8; 16];
             for i in 0..10_000u16 {
-                frame.extend((if flat { 12000 } else { 32768 + i % 7500 }).to_le_bytes());
+                let code = if flat { 12000 } else { self.wave.map_or(32768 + i % 7500, |wave| wave(i)) };
+                frame.extend(code.to_le_bytes());
                 if self.pair {
                     frame.extend((32768 - i % 5000).to_le_bytes());
                 }

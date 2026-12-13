@@ -2,20 +2,46 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The stopped own path's retained-page request. Only the acquisition thread accesses the FPGA.
-use crate::board::{lock, HwShared};
+use crate::board::{lock, Frame, HwShared};
+use oos_hal::mho::first_frame as ff;
 use std::ops::Range;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
 
+/// A stopped capture's native record, as it was taken: its pages and their metadata come from these, never from the
+/// screen's settings at the time of the read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Record {
     pub seq: u64,
     pub slot: u32,
-    pub depth: u32,
-    pub dt: f64,
-    pub t0: f64,
-    pub shape: oos_hal::mho::first_frame::AcquisitionShape,
-    pub scale: [Option<(f64, f64)>; crate::model::NCH],
+    /// The view of the capture, as the HAL validated it: the record's depth, sample interval and position.
+    pub view: ff::View,
+    pub shape: ff::AcquisitionShape,
+    /// Each captured input's settings and probe ratio at the capture, which turn its codes into volts.
+    pub inputs: [Option<(ff::Settings, f64)>; crate::model::NCH],
+}
+
+impl Record {
+    pub fn depth(&self) -> u32 {
+        self.view.depth
+    }
+
+    pub fn dt(&self) -> f64 {
+        self.view.dt as f64 / 1e15
+    }
+
+    /// The time of the record's first sample from the trigger point.
+    pub fn t0(&self) -> f64 {
+        (self.view.h.delay_fs - i64::from(self.view.depth) * self.view.dt / 2) as f64 / 1e15
+    }
+}
+
+/// Whether an own-path frame is its acquisition's whole native record, which a RAW read may return as it is: samples,
+/// not Peak pairs, and as many of each input as the record is deep (`Frame::acq`). A view's frame holds that many only
+/// when its window is the whole record, uncompressed (`own::whole_record`).
+pub(crate) fn whole(f: &Frame) -> bool {
+    let mut inputs = f.ch.iter().filter(|v| !v.is_empty()).peekable();
+    f.hw_peak == Some(false) && !f.envelope && inputs.peek().is_some() && inputs.all(|v| v.len() == f.acq.1)
 }
 
 pub(crate) struct Page {
