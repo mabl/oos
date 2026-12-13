@@ -137,7 +137,7 @@ pub(crate) fn withdraw(g: &mut crate::board::Shared) {
         let _ = p.reply.send(Err(ENDED.into()));
     }
     g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
-    crate::wave::withdraw_hw(g);
+    crate::board::request::withdraw_hw(g);
     g.force = false;
 }
 
