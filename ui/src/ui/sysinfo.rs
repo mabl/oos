@@ -132,14 +132,16 @@ fn card_asked_row(
     }
 }
 
-/// The rows of the last start of the acquisition board: a failure's reason (`Board::start_failure`) and its warnings
-/// (`Board::start_warnings`), under their own heading; none when it neither failed nor warned.
-fn start_rows(failure: Option<String>, warnings: Vec<String>) -> Vec<Row> {
-    if failure.is_none() && warnings.is_empty() {
+/// The rows of the last start of the acquisition board: a failure's reason (`Board::start_failure`), or what an
+/// orderly release left (`Board::start_release`: not a failure, but the supplies it left on), and its warnings
+/// (`Board::start_warnings`), under their own heading; none when it neither failed, was released nor warned.
+fn start_rows(failure: Option<String>, release: Option<String>, warnings: Vec<String>) -> Vec<Row> {
+    if failure.is_none() && release.is_none() && warnings.is_empty() {
         return Vec::new();
     }
     let mut rows = vec![Row::Head("Acquisition start".into())];
     rows.extend(failure.map(|why| Row::Note(format!("failed: {}", why), RED)));
+    rows.extend(release.map(|what| Row::Note(format!("released: {}", what), AMBER)));
     rows.extend(warnings.into_iter().map(|w| Row::Note(w, AMBER)));
     rows
 }
@@ -315,7 +317,7 @@ impl Ui {
             d.push(Row::Head("Warnings".into()));
             d.extend(p.warnings.iter().map(|w| Row::Note(w.clone(), AMBER)));
         }
-        d.extend(start_rows(board().start_failure(), board().start_warnings()));
+        d.extend(start_rows(board().start_failure(), board().start_release(), board().start_warnings()));
         if let Some(warning) = board().acquisition_warning() {
             d.push(Row::Note(warning.into(), AMBER));
         }
@@ -560,19 +562,26 @@ mod tests {
         assert!(ui.dialog.is_none() && ui.sysinfo.rows.is_none());
     }
 
-    // Break it catches: a failed start of the board left out of System info, or a start that did not fail shown there.
+    // Break it catches: a failed start of the board left out of System info, a start that did not fail shown there, an
+    // orderly release shown as a failure.
     #[test]
     fn a_failed_start_of_the_board_shows_its_reason() {
-        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()), Vec::new());
+        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()), None, Vec::new());
         assert!(matches!(&rows[..], [Row::Head(h), Row::Note(n, c)]
             if h == "Acquisition start" && n == "failed: the bring-up stopped at clock: PLL2 not locked" && *c == RED));
-        assert!(start_rows(None, Vec::new()).is_empty());
+        assert!(start_rows(None, None, Vec::new()).is_empty());
+        // an orderly release: no failure, but the supplies it left on
+        let rows = start_rows(None, Some("the stop sequence was requested; the supplies stay on".into()), Vec::new());
+        assert!(matches!(&rows[..], [Row::Head(_), Row::Note(n, c)]
+            if n == "released: the stop sequence was requested; the supplies stay on" && *c == AMBER));
         // a start that handed the board over with a warning of its margin report
-        let rows = start_rows(None, vec!["WARNING: ADC 1 data line(s) 7 (8 taps)".into()]);
+        let rows = start_rows(None, None, vec!["WARNING: ADC 1 data line(s) 7 (8 taps)".into()]);
         assert!(matches!(&rows[..], [Row::Head(_), Row::Note(n, c)] if n.starts_with("WARNING: ADC 1") && *c == AMBER));
         // the DHO800/DHO900 have no such start
         #[cfg(oos_board = "dho")]
-        assert!(board().start_failure().is_none() && board().start_warnings().is_empty());
+        assert!(board().start_failure().is_none() && board().start_release().is_none());
+        #[cfg(oos_board = "dho")]
+        assert!(board().start_warnings().is_empty());
     }
 
     #[cfg(oos_board = "dho")]

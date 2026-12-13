@@ -289,6 +289,13 @@ impl Board for Mho {
         })
     }
 
+    /// The own path's owner, asked to end in order and joined (`own::retire`); the snapshot's thread is left as it was.
+    #[cfg(target_os = "linux")]
+    fn retire(&self, shared: &super::HwShared) -> Option<Result<String, String>> {
+        let own = crate::board::lock(shared).mho_raw.own;
+        own.then(|| own::retire(shared))
+    }
+
     #[cfg(target_os = "linux")]
     fn live(&self, args: &[String]) -> Option<super::LiveShared> {
         // the first acquisition, by hand (oos-mho-live, docs/mho.md "First acquisition"): only with a snapshot
@@ -412,6 +419,12 @@ impl Board for Mho {
     fn start_failure(&self) -> Option<String> {
         let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).ok()?;
         oos_hal::mho::acq::start_failure(&text)
+    }
+
+    /// What oos-ui's orderly release of the own start's board left (`acq::start_release`).
+    fn start_release(&self) -> Option<String> {
+        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).ok()?;
+        oos_hal::mho::acq::start_release(&text)
     }
 
     /// The warnings `oos-mho-live` left beside the start's result line (`acq::start_warnings`).

@@ -122,6 +122,13 @@ pub trait Board: Sync + 'static {
     /// starts the acquisition thread
     #[cfg(target_os = "linux")]
     fn spawn(&self, o: Spawn) -> HwShared;
+    /// The orderly end of the acquisition thread `spawn` started, before oos-ui exits or the panel's MCU powers off or
+    /// restarts: asked, acknowledged and joined. None where the board's thread needs none; Err where the release
+    /// failed or could not be confirmed.
+    #[cfg(target_os = "linux")]
+    fn retire(&self, _: &HwShared) -> Option<Result<String, String>> {
+        None
+    }
     /// the read-out-only debug source (`--fpga-live`), if the board has one
     #[cfg(target_os = "linux")]
     fn live(&self, args: &[String]) -> Option<LiveShared>;
@@ -201,6 +208,11 @@ pub trait Board: Sync + 'static {
     /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System
     /// info); None when it did not fail, ran in no start, or the board has no such start
     fn start_failure(&self) -> Option<String> {
+        None
+    }
+    /// what the last orderly release of the acquisition board left (System info): not a failure; None when the last
+    /// result is no such release
+    fn start_release(&self) -> Option<String> {
         None
     }
     /// the warnings of the last start of the acquisition board (System info), whether or not it failed

@@ -182,6 +182,10 @@ impl Bench {
             let pages = &mut pages;
             let done = &done;
             s.spawn(move || {
+                if lock(out).mho_raw.owner.ended() {
+                    assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::End);
+                    return;
+                }
                 while !done.load(Ordering::Acquire) {
                     assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::Held);
                     std::thread::yield_now();

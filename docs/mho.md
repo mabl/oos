@@ -500,6 +500,13 @@ After an own start dies without a result, `oos-mho-live` calls `oos-fpgad mho-st
 This command requires the board lock but not a saved input selection. It accepts no acquisition options
 and performs no release without `--yes`.
 
+`oos-mho-live off`, like any other orderly exit of oos-ui, stops the own acquisition and releases its hand-over, but
+leaves the ADCs' and front ends' supplies on: System info says so under "released". An oos-ui started again after it
+with `--mho-own` takes nothing and switches nothing. A power-off or restart from the menu
+does the same before the command to the panel's MCU. Switch the supplies off with
+`oos-fpgad mho-start --own --power-off --yes` or a power-off
+([protocols/mho-acquisition.md](protocols/mho-acquisition.md), "An orderly exit"). Not yet verified on hardware.
+
 The diagnostic `oos-fpgad bringup --until first-frame` tests one input with the probe compensation signal.
 Use `--channel N` to select an input the model has; otherwise it uses the saved setup's trigger input, as the own
 start takes it, or the CH1 fallback.

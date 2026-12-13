@@ -146,7 +146,9 @@ fn pages_and_the_final_stop_fail_once_the_owner_ends() {
         } else {
             retained::withdraw(&mut lock(&out));
         }
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        // an owner that ended before the pass ends there, one that ends in the read finishes its held pass
+        let pass = if in_flight { Pass::Held } else { Pass::End };
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), pass);
         assert_eq!(result.try_recv().unwrap().unwrap_err(), retained::ENDED, "in_flight={in_flight}");
         let mut g = lock(&out);
         assert_eq!(g.final_ack, 0, "in_flight={in_flight}: no final frame confirmed");
@@ -272,4 +274,153 @@ fn a_failure_reports_a_result_file_it_could_not_write() {
     fail(&mut o.session, Some(&mut b), &out, "mock failure", &path, || Ok(()), || Ok("off".into()));
     let g = lock(&out);
     assert!(matches!(&g.mho_raw.owner, Owner::Ended(Err(why)) if why.contains("System info's result file")));
+}
+
+/// An owner on its own thread, as `spawn` starts it, on the test board from `board`: until it ends, then its board's
+/// log. The thread is the owner's (`Retained::thread`), for `retire` to join.
+fn owner_thread(
+    out: &HwShared,
+    name: &'static str,
+    board: fn() -> Board,
+) -> std::sync::mpsc::Receiver<Vec<(char, u32, u32)>> {
+    let (log, logged) = std::sync::mpsc::channel();
+    let owned = out.clone();
+    let thread = std::thread::spawn(move || {
+        let (mut o, mut b) = (own(), board());
+        let path = result_file(name);
+        loop {
+            match o.pass(&mut b, &owned, &mut ok) {
+                Ok(Pass::End) => break release(&mut o.session, &mut b, &owned, &path, || Ok(())),
+                Ok(_) => {}
+                Err(e) => break fail(&mut o.session, Some(&mut b), &owned, &e, &path, || Ok(()), || Ok("off".into())),
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        log.send(b.log).unwrap();
+    });
+    lock(out).mho_raw.thread = Some(thread);
+    logged
+}
+
+// Break it catches: an exit that leaves the owner armed or waiting at the gate, a release that requests a supply or
+// reports none of what it left on, a join without the owner's acknowledgement, the queued frames, rate and depth
+// still there after the release, a board whose thread needs no release asked for one.
+#[test]
+fn an_orderly_exit_ends_a_waiting_owner_and_joins_its_thread() {
+    let out = shared(want_at(false, 0.0, 0.0));
+    {
+        let mut g = lock(&out);
+        (g.mho_raw.own, g.mho_raw.owner) = (true, Owner::Ready);
+    }
+    use crate::board::{board, Board as _};
+    let logged = owner_thread(&out, "exit", || Board { never: true, ..Default::default() });
+    while !lock(&out).status.contains("waiting for the trigger") {
+        std::thread::yield_now();
+    }
+    let report = board().retire(&out).unwrap().unwrap();
+    for part in ["the stop sequence was requested", "the hand-over released", SUPPLIES_ON] {
+        assert!(report.contains(part), "{report}");
+    }
+    let log = logged.try_recv().expect("joined: the thread had ended");
+    let arm = log.iter().rposition(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN != 0).unwrap();
+    assert!(log[arm..].iter().any(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN == 0), "stopped");
+    assert!(!log.iter().any(|x| x.0 == 'c'), "nothing read");
+    let g = lock(&out);
+    assert!(g.mho_raw.thread.is_none() && g.queue.is_empty() && g.want.is_none());
+    assert_eq!(g.mho_raw.owner, Owner::Ended(Ok(report.clone())));
+    drop(g);
+    assert_eq!(board().retire(&out), Some(Ok(report)), "a second exit reports the same release");
+    lock(&out).mho_raw.own = false;
+    assert_eq!(board().retire(&out), None, "the snapshot's thread is left as it was");
+}
+
+// Break it catches: an owner asked to end while it starts reported ready (or acquiring), a failure before the exit
+// reported as an orderly release, a cleanup error or a stop the session refused reported as a success, a thread that
+// ended without an acknowledgement or panicked reported as released.
+#[test]
+fn an_exit_reports_success_only_for_an_acknowledged_orderly_release() {
+    // asked to end while it starts: never ready, released in order
+    let out = shared(want_at(false, 0.0, 0.0));
+    let (go, started) = std::sync::mpsc::channel::<()>();
+    let owned = out.clone();
+    let thread = std::thread::spawn(move || {
+        started.recv().unwrap();
+        let (mut o, mut b) = (own(), Board::default());
+        assert!(!ready(&owned));
+        release(&mut o.session, &mut b, &owned, &result_file("starting"), || Ok(()));
+        let _ = std::fs::remove_file(result_file("starting"));
+    });
+    lock(&out).mho_raw.thread = Some(thread);
+    retained::withdraw(&mut lock(&out));
+    go.send(()).unwrap();
+    assert!(retire(&out).unwrap().contains(SUPPLIES_ON));
+    // failed before the exit: the failure, with its cleanup
+    let out = shared(want(true, false));
+    lock(&out).mho_raw.owner = Owner::Ready;
+    let logged = owner_thread(&out, "failed", || Board { gate_after: 1, ready: 1, short: 2, ..Default::default() });
+    logged.recv().unwrap();
+    let why = retire(&out).unwrap_err();
+    assert!(why.contains("returned 20014 bytes") && why.ends_with("; off"), "{why}");
+    // a cleanup error: the hand-over not removed, or the session already disposed
+    for disposed in [false, true] {
+        let out = shared(want(true, false));
+        let (mut o, mut b) = (own(), Board::default());
+        if disposed {
+            o.session.shutdown(None::<&mut Board>, || Ok("off".into())).unwrap();
+        }
+        retained::withdraw(&mut lock(&out));
+        let path = result_file("cleanup");
+        release(&mut o.session, &mut b, &out, &path, || {
+            assert!(!disposed, "a refused stop must not leave a successful release record");
+            Err("read-only".into())
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(text.starts_with("RESULT: the screen's acquisition ended with errors: "), "{text}");
+        let why = retire(&out).unwrap_err();
+        assert!(why.contains(if disposed { "the stop: " } else { "read-only" }), "{why}");
+        assert_eq!(why.contains(SUPPLIES_ON), !disposed, "{why}");
+    }
+    // no acknowledgement, or a panic
+    for panics in [false, true] {
+        let out = shared(want(true, false));
+        lock(&out).mho_raw.thread = Some(std::thread::spawn(move || assert!(!panics, "synthetic owner panic")));
+        let why = retire(&out).unwrap_err();
+        assert!(why.contains(if panics { "panicked" } else { "without acknowledging" }), "{why}");
+    }
+}
+
+// Break it catches: an orderly release shown as a failed start in System info, a release whose RESULT line could not
+// be written reported as a success, an oos-ui that rcS starts again after an orderly exit taking anything, touching
+// the board or reporting a failure (and with it, a failed exit status).
+#[test]
+fn an_orderly_release_is_no_failure_and_a_restart_after_it_takes_nothing() {
+    use oos_hal::mho::acq;
+    let out = shared(want(true, false));
+    let (mut o, mut b) = (own(), Board::default());
+    retained::withdraw(&mut lock(&out));
+    let path = result_file("released");
+    std::fs::write(&path, "WARNING: ADC 1 data line(s) 7 (8 taps)\nRESULT: acquiring CH4 (own start 1)\n").unwrap();
+    release(&mut o.session, &mut b, &out, &path, || Ok(()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(acq::start_failure(&text), None, "{text}");
+    assert!(acq::start_release(&text).is_some_and(|r| r.contains(SUPPLIES_ON)), "{text}");
+    assert_eq!(acq::start_warnings(&text).len(), 1, "the start's warning kept");
+    assert!(retire(&out).is_ok());
+    // the result file not written
+    let out = shared(want(true, false));
+    let (mut o, mut b) = (own(), Board::default());
+    retained::withdraw(&mut lock(&out));
+    release(&mut o.session, &mut b, &out, &result_file("no-dir").join("result"), || Ok(()));
+    assert!(retire(&out).unwrap_err().contains("System info's result file"));
+    // started again after it
+    let out = shared(want(true, false));
+    lock(&out).mho_raw.own = true;
+    released_before(&out);
+    let g = lock(&out);
+    assert!(g.want.is_none() && g.queue.is_empty());
+    drop(g);
+    let report = retire(&out).unwrap();
+    assert!(report.starts_with("nothing taken") && report.contains(SUPPLIES_ON), "{report}");
 }

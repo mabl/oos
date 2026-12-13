@@ -3941,6 +3941,39 @@ mod tests {
         }
     }
 
+    // Break it catches: an orderly retirement that requests a supply, skips the stop of a configured acquisition,
+    // releases the lock, leaves the session usable, or lets a hand-over, a second disposition or a shutdown follow it.
+    #[test]
+    fn retirement_stops_without_a_supply_request_and_closes_the_session() {
+        use crate::mho::lock;
+        with_lock("retire", |board_lock, path| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let mut board = Board::default();
+            let mut scope = configured(&mut board, &settings());
+            stop_for_handover(&mut scope, &mut board, &view(&FIRST_HORIZONTAL).unwrap());
+            session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+            let mut board = Board::default();
+            assert_eq!(session.retire(&mut board), Ok("the stop sequence was requested"));
+            assert_eq!(writes_to(&board, acq::scu::CTRL).last(), Some(&0));
+            assert!(lock::take(path, "another writer").is_err(), "the lock stays with the session");
+            assert!(session.configured().is_err());
+            assert!(session.arm(&mut board, CaptureRange::new(1, 0, NonZeroU32::MIN).unwrap()).is_err());
+            assert!(session.publish(|_| panic!("no hand-over after a retirement")).is_err());
+            assert!(session.retire(&mut board).is_err());
+            let off = session.shutdown(Some(&mut board), || panic!("no supply request after a retirement"));
+            assert!(off.unwrap_err().contains("left on"));
+        });
+        with_lock("retire-unconfigured", |board_lock, _| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let mut board = Board::default();
+            assert_eq!(session.retire(&mut board), Ok("no acquisition was configured"));
+            assert!(board.log.is_empty());
+            assert!(session.shutdown(None::<&mut Board>, || panic!("no supply request")).is_err());
+        });
+    }
+
     #[test]
     fn an_afe_or_gear_error_retires_the_session_before_cleanup() {
         use crate::mho::bringup;

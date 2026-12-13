@@ -77,6 +77,9 @@ impl Owner {
 pub(crate) struct Retained {
     pub own: bool,
     pub owner: Owner,
+    /// The owner's thread, for the screen's orderly end to join (`own::retire`).
+    #[cfg(target_os = "linux")]
+    pub(super) thread: Option<std::thread::JoinHandle<()>>,
     pub inflight: bool,
     pub record: Option<Record>,
     pub page: Option<Page>,

@@ -42,6 +42,7 @@ mod pacing;
 mod perfguard;
 mod platform;
 mod protocols;
+mod retirement;
 mod scanout;
 mod scpi;
 mod shots;
@@ -175,6 +176,10 @@ fn main() {
         placement::pin_to_big_cores();
         placement::place(placement::Role::Ui);
     }
+    // SIGTERM and SIGINT end every loop below in order, the acquisition released (`release_acquisition`): taken
+    // before the source starts its thread
+    #[cfg(target_os = "linux")]
+    input::install_signal_handlers();
     let mut ui = Ui::new(source(&args));
     if args.iter().any(|a| a == "--offline") {
         ui.set_offline(true);
@@ -208,7 +213,7 @@ fn main() {
                 Some(scr) => ui.scr = scr,
                 None => {
                     eprintln!("oos-ui: --size {}: give WIDTHxHEIGHT, at least {}x{}", s, ui::PANEL_W, ui::PANEL_H);
-                    std::process::exit(2);
+                    exit_released(&ui, 2);
                 }
             }
         }
@@ -216,15 +221,18 @@ fn main() {
         let gpu = arg(&args, "--gpu").map(|h| {
             let mut g = gpu::Gpu::start(&h).unwrap_or_else(|e| {
                 eprintln!("oos-ui: --gpu: {}", e);
-                std::process::exit(2)
+                exit_released(&ui, 2)
             });
             g.target_memory(0, ui.scr.w, ui.scr.h).unwrap_or_else(|e| {
                 eprintln!("oos-ui: --gpu: {}", e);
-                std::process::exit(2)
+                exit_released(&ui, 2)
             });
             g
         });
         run_script(&mut ui, &script, gpu);
+        if !release_acquisition(&ui) {
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(d) = arg(&args, "--store-dir") {
@@ -252,7 +260,7 @@ fn serve(mut ui: Ui, args: &[String]) {
     ui.computer_listeners(vxi.service_port().is_some(), hislip.port());
     let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
     let live = shots::Live::default();
-    while !ui.asks.quit {
+    while !ui.asks.quit && !stop_signalled() {
         ui.step(0.04);
         ui.render(&mut cv);
         scpi.poll(&mut ui, &cv);
@@ -264,6 +272,60 @@ fn serve(mut ui: Ui, args: &[String]) {
         ann.poll();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    if !release_acquisition(&ui) {
+        std::process::exit(1);
+    }
+}
+
+/// SIGTERM or SIGINT came (`input::install_signal_handlers`): the loop ends in order.
+fn stop_signalled() -> bool {
+    #[cfg(target_os = "linux")]
+    return input::stop_requested();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// The argument that names this run's acquisition thread as one released in order (`Board::retire`): the MHO900's own
+/// path, chosen by it for the whole run (`board::mho::OWN_ARG`, as `Mho::spawn` reads it). None where the board's
+/// thread needs no release: the DHO's; and without the argument the MHO900 snapshot's.
+#[cfg(oos_board = "mho")]
+const RELEASED_BY_ARG: Option<&str> = Some(board::mho::OWN_ARG);
+#[cfg(not(oos_board = "mho"))]
+const RELEASED_BY_ARG: Option<&str> = None;
+
+/// Whether the run with `args` has an acquisition thread to release: `released_by` (`RELEASED_BY_ARG`) among them.
+fn releases(released_by: Option<&str>, mut args: impl Iterator<Item = String>) -> bool {
+    released_by.is_some_and(|own| args.any(|a| a == own))
+}
+
+/// The acquisition thread's orderly end (`Board::retire`: asked, acknowledged, joined), started on a worker of its own
+/// with a clone of the source's shared state, so that no exit path waits for the join past its deadline
+/// (`retirement`). None where nothing needs a release (`releases`); no lock of the shared state is taken here.
+fn retire_acquisition(ui: &Ui) -> Option<retirement::Retirement> {
+    #[cfg(target_os = "linux")]
+    if let Source::Hw { shared, .. } = &ui.src {
+        if !releases(RELEASED_BY_ARG, std::env::args()) {
+            return None;
+        }
+        use board::Board;
+        let shared = shared.clone();
+        return Some(retirement::Retirement::start(move || board::board().retire(&shared)));
+    }
+    let _ = ui;
+    None
+}
+
+/// The acquisition released before oos-ui exits other than through the device's close, waited for at most
+/// `retirement::WAIT`: what it left, or why its release is not confirmed. Whether it was released in order, or needed
+/// no release.
+fn release_acquisition(ui: &Ui) -> bool {
+    retire_acquisition(ui).is_none_or(|r| r.wait(std::time::Instant::now() + retirement::WAIT).log())
+}
+
+/// `release_acquisition`, then the exit with `code`, never 0 when the release is not confirmed.
+fn exit_released(ui: &Ui, code: i32) -> ! {
+    let released = release_acquisition(ui);
+    std::process::exit(retirement::exit_status(code, released))
 }
 
 /// The scope, where port 111 is free for VXI-11: the acquisition device is present, or the boot identity was read.
@@ -516,7 +578,10 @@ fn gpu_targets(mut g: gpu::Gpu, disp: &drm::Display) -> Result<gpu::Gpu, String>
 }
 
 fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
-    let text = std::fs::read_to_string(path).expect("script");
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("oos-ui: --script {}: {}", path, e);
+        exit_released(ui, 2)
+    });
     let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
     let mut gl = GpuLayers::new(ui.scr.w, ui.scr.h);
     // with --gpu, `OOS_GPU_HDMI=1920x1080 OOS_GPU_HDMI_MODE=Mirror|Waveform|Layout`: each shot also writes the
@@ -530,7 +595,10 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
     }
     let (mut gl_view, mut gl_head, mut hdmi_cv) = (GpuLayers::new(1, 1), None, hdmi.map(|s| Canvas::new(s.w, s.h)));
     if let (Some(g), Some(s)) = (gpu.as_mut(), hdmi) {
-        g.target_memory(2, s.w, s.h).expect("HDMI target");
+        if let Err(e) = g.target_memory(2, s.w, s.h) {
+            eprintln!("oos-ui: GPU HDMI target: {}", e);
+            exit_released(ui, 3);
+        }
     }
     ui.info = "host test run".into();
     let mut shot_n = 0;
@@ -544,7 +612,7 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
             Some(g) => {
                 if let Err(e) = gl.compose(ui, g, cv, 0, true) {
                     eprintln!("oos-ui: GPU frame: {}", e);
-                    std::process::exit(3);
+                    exit_released(ui, 3);
                 }
             }
             None => ui.render(cv),
@@ -557,16 +625,26 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
         }
     }
     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
-    for line in text.lines() {
+    // SIGTERM or SIGINT ends the script before its next command or frame; the caller releases the acquisition
+    'script: for line in text.lines() {
+        if ui.asks.quit || stop_signalled() {
+            break;
+        }
         match cmd::run(ui, line) {
             cmd::Out::Frames(n) => {
                 for _ in 0..n {
+                    if stop_signalled() {
+                        break 'script;
+                    }
                     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
                 }
             }
             cmd::Out::Shot(p) => {
                 frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
-                cmd::write_ppm(&cv, &p).expect("write shot");
+                if let Err(e) = cmd::write_ppm(&cv, &p) {
+                    eprintln!("oos-ui: shot {}: {}", p, e);
+                    exit_released(ui, 3);
+                }
                 println!("shot {}", p);
                 if let (Some(g), Some(hc)) = (gpu.as_mut(), hdmi_cv.as_mut()) {
                     let (w, h) = (hc.w, hc.h);
@@ -574,9 +652,13 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                         .and_then(|t| g.collect(t, Some(hc)))
                     {
                         eprintln!("oos-ui: GPU HDMI: {}", e);
-                        std::process::exit(3);
+                        exit_released(ui, 3);
                     }
-                    cmd::write_ppm(hc, &p.replace(".ppm", "-hdmi.ppm")).expect("write shot");
+                    let hdmi_shot = p.replace(".ppm", "-hdmi.ppm");
+                    if let Err(e) = cmd::write_ppm(hc, &hdmi_shot) {
+                        eprintln!("oos-ui: shot {}: {}", hdmi_shot, e);
+                        exit_released(ui, 3);
+                    }
                     // OOS_GPU_TIMES=<file>: the helper's time of the last panel frame and of this monitor frame, a
                     // line per shot (gpu/test-host.sh: the monitor's cost per pixel against the panel's)
                     if let Some(f) = std::env::var_os("OOS_GPU_TIMES") {
@@ -599,6 +681,9 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                     if answer.is_some() {
                         break;
                     }
+                    if stop_signalled() {
+                        break 'script;
+                    }
                     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
                     answer = scpi.poll_program(ui, &cv, &mut program);
                 }
@@ -611,12 +696,12 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                     out.push(b'\n');
                 }
                 let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-                file.and_then(|mut f| f.write_all(&out)).expect("write scpi answers");
+                if let Err(e) = file.and_then(|mut f| f.write_all(&out)) {
+                    eprintln!("oos-ui: scpi answers {}: {}", path, e);
+                    exit_released(ui, 3);
+                }
             }
             cmd::Out::None => {}
-        }
-        if ui.asks.quit {
-            break;
         }
     }
 }
@@ -740,8 +825,8 @@ fn device_main(mut ui: Ui, args: &[String]) -> i32 {
         d.pass();
     }
     let code = d.exit_code;
-    d.close();
-    code
+    let released = d.close();
+    retirement::exit_status(code, released)
 }
 
 /// The panel: the first DRM card node that drives a display (the GPU's card node has no display and is skipped,
@@ -767,7 +852,7 @@ fn open_display(ui: &mut Ui) -> drm::Display {
     }
     let Some(disp) = found else {
         eprintln!("oos-ui: display: no DRM card drives a display ({})", errors.join("; "));
-        std::process::exit(1);
+        exit_released(ui, 1);
     };
     eprintln!("oos-ui: display {}x{}", disp.width, disp.height);
     // the layout follows the panel of the unit (the DHO800/DHO900: 1024 x 600); a smaller one keeps the panel layout
@@ -917,6 +1002,8 @@ struct Device {
     memory_t: std::time::Instant,
     memory_latch: oos_system::memory::RunLatch,
     exit_code: i32,
+    /// the acquisition's release, once asked (a power action, the close): asked once, its verdict kept
+    retirement: Option<retirement::Retirement>,
     start_up_t: std::time::Instant,
     gpu_pending: Option<GpuPending>,
     hdmi_gpu: Option<bool>,
@@ -997,7 +1084,6 @@ impl Device {
         let net_t: Option<Instant> = None;
         let eth_t0 = Instant::now();
         let eth_t: Option<Instant> = None;
-        input::install_signal_handlers();
         // the scope accepts VXI-11, a computer HiSLIP instead (the scope too with its switch); the scope announces
         // itself by name (mdns.rs below)
         let scope = on_scope();
@@ -1060,6 +1146,7 @@ impl Device {
             memory_t: Instant::now(),
             memory_latch,
             exit_code: 0,
+            retirement: None,
             start_up_t,
             gpu_pending,
             hdmi_gpu,
@@ -1686,7 +1773,21 @@ impl Device {
         }
         if let Some(a) = self.ui.power.action.take() {
             self.flush_setup();
-            if power(&mut self.inp, a) {
+            let released = self.release_before_power();
+            if released != Some(true) {
+                // no power command: the panel's MCU would cut an acquisition that may still be running, or oos-ui
+                // is ending (SIGTERM, SIGINT) and leaves the release to its close. No close of the card ran.
+                match released {
+                    None => eprintln!("oos-ui: power {:?} not sent: oos-ui is ending", a),
+                    _ => {
+                        eprintln!("oos-ui: power {:?} refused: the acquisition's release is not confirmed", a);
+                        self.ui.toast("Power action refused: the acquisition's release is not confirmed");
+                    }
+                }
+                self.ui.close_cancel();
+                let card = sysconf::data_partition().then(|| "/oos/oos-ui.setup".into());
+                self.startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);
+            } else if power(&mut self.inp, a) {
                 // The MCU did not cut power; storage is available again.
                 let card = sysconf::data_partition().then(|| "/oos/oos-ui.setup".into());
                 self.startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);
@@ -1732,10 +1833,32 @@ impl Device {
         self.startup_store.flush(store::setup_text(self.ui.setup_model()));
     }
 
+    /// The acquisition released before the panel's MCU powers off or restarts, waited for at most `retirement::WAIT`
+    /// (`ask_release`): whether the release is confirmed, true where nothing needs one; None when SIGTERM or SIGINT
+    /// comes during the wait (it ends at once, the release is left to the close).
+    fn release_before_power(&mut self) -> Option<bool> {
+        self.ask_release();
+        let Some(r) = &self.retirement else {
+            return Some(true);
+        };
+        let deadline = std::time::Instant::now() + retirement::WAIT;
+        let verdict = r.wait_unless(deadline, input::stop_requested).filter(|_| !input::stop_requested())?;
+        Some(verdict.log())
+    }
+
+    /// The acquisition's release asked, once (`retire_acquisition`): one asked before is kept, to be waited for
+    /// again, unless its worker did not start.
+    fn ask_release(&mut self) {
+        if self.retirement.as_ref().is_none_or(|r| !r.started()) {
+            self.retirement = retire_acquisition(&self.ui);
+        }
+    }
+
     /// The end of oos-ui (quit, SIGTERM, the memory exit) within one deadline (`shutdown::close`, docs/boot.md
-    /// "Closing oos-ui"): the setup flushed, goodbyes on the network, LEDs off, every worker asked to stop and waited
-    /// for, then the monitor closed and the panel restored, once the GPU helper that draws into them is gone.
-    fn close(self) {
+    /// "Closing oos-ui"): the acquisition's release asked first, the setup flushed, goodbyes on the network, LEDs off,
+    /// every worker and the release waited for, then the monitor closed and the panel restored, once the GPU helper
+    /// that draws into them is gone. Whether the acquisition's release is confirmed by then.
+    fn close(self) -> bool {
         let Device {
             mut startup_store,
             mut mdns,
@@ -1751,10 +1874,12 @@ impl Device {
             scpi,
             vxi,
             hislip,
+            retirement,
             ..
         } = self;
+        let retirement = retirement.filter(retirement::Retirement::started).or_else(|| retire_acquisition(&ui));
         let text = store::setup_text(ui.setup_model());
-        shutdown::close(
+        let report = shutdown::close(
             &shutdown::DEVICE,
             // the writer is dropped with its flush, so a writer that has nothing left to do is not waited for
             move |until| startup_store.flush_until(text, until),
@@ -1770,6 +1895,7 @@ impl Device {
                 pending.extend(shutdown::workers());
                 pending.extend(gpu.map(gpu::Gpu::stopping));
                 pending.extend(gpu_starting.map(gpu::Starting::stopping));
+                pending.extend(retirement.as_ref().map(retirement::Retirement::pending));
                 pending
             },
             disp,
@@ -1777,6 +1903,7 @@ impl Device {
         );
         // the inputs' descriptors are closed by the kernel when the process ends, after the other parts are dropped
         inp.keep_open();
+        retirement.is_none_or(|r| r.after_close(&report.left).log())
     }
 }
 
@@ -1969,6 +2096,18 @@ mod tests {
         observe_setup(&mut startup, &ui, std::time::Duration::from_secs(10));
         assert!(!startup.pending());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Break it catches: a release worker started for a thread that needs none (the DHO's, the MHO900 snapshot's), or
+    // none for the MHO900's own path.
+    #[test]
+    fn only_a_run_named_as_released_in_order_starts_a_release() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        assert!(releases(Some("--mho-own"), args(&["oos-ui", "--hw", "--mho-own"])));
+        assert!(!releases(Some("--mho-own"), args(&["oos-ui", "--hw"])), "the snapshot's thread");
+        assert!(!releases(None, args(&["oos-ui", "--hw", "--mho-own"])), "a board whose thread needs none");
+        #[cfg(oos_board = "dho")]
+        assert_eq!(RELEASED_BY_ARG, None);
     }
 
     #[test]

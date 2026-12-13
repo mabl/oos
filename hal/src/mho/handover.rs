@@ -15,7 +15,8 @@
 //! self-test passed; it names the boot it was made in and a serial that the start's RESULT line names too. oos-ui takes
 //! it (`take`) only in the same boot, with the serial of the last RESULT line, and only once: taking marks it taken,
 //! since from then on the screen's own writes move the board away from it. A file that is malformed in any way, of
-//! another boot or start, or taken already is refused, never guessed at.
+//! another boot or start, or taken already is refused, never guessed at. An oos-ui that ends in order replaces it with
+//! the record of that release (`release`), which is never taken and which the next start removes.
 
 use super::adc_start::{Fpga, Shadows, UNITS};
 use super::first_frame::{
@@ -547,6 +548,10 @@ fn offset_dac_of(t: &[&str]) -> Result<OffsetDac, &'static str> {
 /// Writes the state to `path` whole: a new file beside it (0600), then a rename over `path`; its folder made first
 /// (`lock::run_dir`, 0700).
 pub fn write(path: &Path, s: &State) -> Result<(), String> {
+    write_text(path, &text(s))
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or("the state's path has no folder")?;
@@ -558,9 +563,35 @@ pub fn write(path: &Path, s: &State) -> Result<(), String> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(text(s).as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// The first line of a hand-over its taker released in order (`release`).
+pub const RELEASED: &str = "oos-mho-start-released 1";
+
+/// Replaces the state at `path` with the record that the process `pid` released the board in order in the boot
+/// `boot`, its supplies left on: no oos-ui takes it again (`take` refuses it), and one started again with the same
+/// arguments finds it (`released`) and leaves the board alone. A new start or the power-off removes it (`remove`).
+pub fn release(path: &Path, boot: &str, pid: u32) -> Result<(), String> {
+    write_text(path, &format!("{RELEASED}\nboot {boot}\npid {pid}\n"))
+}
+
+/// Whether `path` holds the record of an orderly release (`release`) in the boot `boot`. Not there, another file, a
+/// malformed record or one of another boot: false, and `take` decides as before.
+pub fn released(path: &Path, boot: &str) -> Result<bool, String> {
+    let t = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {}", path.display(), e)),
+    };
+    let mut lines = t.lines();
+    let pid = |l: Option<&str>| l.and_then(|l| l.strip_prefix("pid ")).is_some_and(|p| p.parse::<u32>().is_ok());
+    Ok(lines.next() == Some(RELEASED)
+        && lines.next().and_then(|l| l.strip_prefix("boot ")) == Some(boot)
+        && pid(lines.next())
+        && lines.next().is_none())
 }
 
 /// Deletes the state at `path`; one that is not there is no error.
@@ -960,6 +991,34 @@ mod tests {
         remove(&path).unwrap();
         remove(&path).unwrap();
         assert!(take(&path, BOOT, &result, 9).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Break it catches: a released hand-over taken again, a release of another boot or a malformed record (or the
+    // state itself, or none) taken for one, a release record others can read, one a removal leaves behind.
+    #[test]
+    fn a_release_record_is_found_in_its_boot_and_never_taken() {
+        let d = std::env::temp_dir().join(format!("oos-mho-handover-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let path = d.join("run/start.state");
+        let s = state();
+        assert!(!released(&path, BOOT).unwrap(), "none");
+        write(&path, &s).unwrap();
+        assert!(!released(&path, BOOT).unwrap(), "the state");
+        let result = format!("{}\n", result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL));
+        take(&path, BOOT, &result, 9).unwrap();
+        release(&path, BOOT, 9).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(released(&path, BOOT).unwrap());
+        assert!(!released(&path, "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap(), "another boot");
+        assert!(take(&path, BOOT, &result, 10).is_err(), "never taken again");
+        for bad in ["oos-mho-start-released 1\nboot x\n", "oos-mho-start-released 2\nboot x\npid 9\n"] {
+            std::fs::write(&path, bad.replace('x', BOOT)).unwrap();
+            assert!(!released(&path, BOOT).unwrap(), "{bad}");
+        }
+        release(&path, BOOT, 9).unwrap();
+        remove(&path).unwrap();
+        assert!(!released(&path, BOOT).unwrap(), "a new start removes it");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

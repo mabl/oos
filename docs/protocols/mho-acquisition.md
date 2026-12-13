@@ -608,6 +608,28 @@ owner: a pending Single, including a counted Average Single, and a STOP waiting 
 cancelled to `*OPC?`, an auto set-up ends cancelled with the set-up from before it, and a later live RUN or Single
 arms nothing. The records the screen accepted before stay; a stored-reference or SIM session runs on.
 
+**An orderly exit.** oos-ui takes SIGTERM (as `oos-mho-live off` sends it) and SIGINT before it starts the owner's
+thread, and every loop of it ends on them. Before oos-ui exits (such a signal, a quit, the memory recovery's exit, the
+end of a script or of `--serve`, a display or GPU error) and before it sends the panel's MCU a power-off or restart,
+it ends the owner in order: under the shared lock it withdraws as above and asks the owner to end, which also ends a
+wait at the gate. With no shared lock held it joins the owner's thread, and only then reads the owner's
+acknowledgement. The owner, still holding the board lock, requests the stop sequence when an acquisition is configured
+and replaces the hand-over with the record of its release. It makes no supply request: the ADCs' and front ends'
+supplies stay on until `oos-fpgad mho-start --own --power-off --yes` or a power-off, both of which remove the record,
+as a new start does. The board lock goes with the thread. The stop is requested; nothing here shows that the board
+has drained. The outcome is the RESULT line in `/tmp/oos-mho-start.result`, which System info shows as released, not
+failed, and oos-ui's log line. A release is reported, and oos-ui exits with success, only when the stop, the record
+and the RESULT line succeeded. An owner that failed before reports that failure; a refused stop, a record or RESULT
+line not written, and a thread that ended without acknowledging or that panicked are reported as not confirmed, and
+oos-ui then never exits with status 0. A failure the owner meets before it sees the request keeps the failure cleanup
+with both supply requests.
+
+**Started again after an orderly exit.** rcS starts oos-ui again with the same arguments, also `--mho-own` after a
+quit, the memory recovery's exit or a SIGTERM sent to oos-ui itself. That owner takes the board lock, finds the record
+of this boot's release and ends at once: nothing taken, no board I/O, the record left as it is, no supply request.
+The board is not reused automatically; the live screen stays in STOP. An oos-ui started again after a crash finds the
+hand-over taken, not released, and ends with the failure cleanup as before.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's

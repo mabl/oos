@@ -146,9 +146,22 @@ pub const START_RESULT: &str = "/tmp/oos-mho-start.result";
 /// board over (`acquiring`, OOS's own start, `handover::result_line`) or read a frame (`IT MEASURES`, `a frame was
 /// read`, the start from a snapshot): then oos-ui takes the board; None for a start that did not fail or no line.
 pub fn start_failure(text: &str) -> Option<String> {
-    let last = text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim();
-    let taken = ["acquiring ", "IT MEASURES", "a frame was read"].iter().any(|t| last.starts_with(t));
+    let last = last_result(text)?;
+    let taken = ["acquiring ", "IT MEASURES", "a frame was read", RELEASED].iter().any(|t| last.starts_with(t));
     (!taken).then(|| last.to_string())
+}
+
+/// How oos-ui's RESULT line after an orderly release of the own start's board begins (`start_release`).
+pub const RELEASED: &str = "the screen's acquisition was released in order: ";
+
+/// What the last orderly release of the own start's board left, from the text of `START_RESULT`: its last `RESULT:`
+/// line after `RELEASED`; not a failure (`start_failure`), but the supplies it left on.
+pub fn start_release(text: &str) -> Option<String> {
+    last_result(text)?.strip_prefix(RELEASED).map(str::to_string)
+}
+
+fn last_result(text: &str) -> Option<&str> {
+    Some(text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim())
 }
 
 /// The warnings of the last start, from the text of `START_RESULT`: its `WARNING:` lines (the margin report of the
@@ -338,6 +351,11 @@ mod tests {
         assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
         assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
         assert_eq!(start_failure("no result\n"), None);
+        let released = format!("RESULT: {RELEASED}the stop sequence was requested; the supplies stay on");
+        assert_eq!(start_failure(&format!("{failed}{released}\n")), None, "an orderly release is no failure");
+        assert_eq!(start_release(&released).as_deref(), Some("the stop sequence was requested; the supplies stay on"));
+        assert_eq!(start_release(&format!("{released}\n{failed}")), None, "only the last line counts");
+        assert_eq!(start_release(failed), None);
         assert!(start_failure("RESULT: no acquisition was read; the lines above say how far it got").is_some());
         let warned = "WARNING: ADC 1 data line(s) 7 (8 taps) hold ...\nRESULT: a frame was read\n";
         assert_eq!(start_warnings(warned), ["WARNING: ADC 1 data line(s) 7 (8 taps) hold ..."]);

@@ -35,11 +35,13 @@
 //! write or gear line that fails, or a hand-over that cannot be taken (another boot or start, taken before: an oos-ui
 //! started again after a crash, or calibration files that no longer give the start's inputs) end with the acquisition
 //! stopped and the ADCs' and front ends' supplies switched off, as after a failed start, the reason in the status line
-//! and in System info. oos-ui runs this thread only when started with `--mho-own` (`oos-mho-live` after the own
-//! start). At the first target's 200 us/div and 10k points the capture cycle ran on an MHO984 (hardware code 3) with
-//! the sweeps AUTO, NORMAL and SINGLE, STOP, the offset and level, and the scales from 5 mV/div to 5 V/div, AC, GND and
-//! the 20 MHz limit from the screen; the other time bases, depths and positions and the failure paths are not yet
-//! verified on hardware.
+//! and in System info. An orderly exit of oos-ui ends the thread in order instead (`retire`, `release`): the stop
+//! requested and the hand-over released, the supplies left on for the separate power-off; one started again after it
+//! takes nothing (`released_before`). oos-ui runs this thread only when started with `--mho-own` (`oos-mho-live` after
+//! the own start). At the first target's 200 us/div and 10k
+//! points the capture cycle ran on an MHO984 (hardware code 3) with the sweeps AUTO, NORMAL and SINGLE, STOP, the
+//! offset and level, and the scales from 5 mV/div to 5 V/div, AC, GND and the 20 MHz limit from the screen; the other
+//! time bases, depths and positions and the failure paths are not yet verified on hardware.
 
 use super::retained;
 use crate::board::{lock, BasicStats, Frame, HwShared};
@@ -392,6 +394,8 @@ enum Pass {
     Published(u32),
     /// the screen changed what it asks while a capture waited: stopped, armed anew in the next pass
     Rearm,
+    /// the owner is ending (`retained::withdraw`): nothing armed, no further pass
+    End,
 }
 
 /// A scale for the status line: mV/div below 1 V/div, else V/div.
@@ -926,6 +930,9 @@ impl Own {
         out: &HwShared,
         watch: &mut impl FnMut() -> Result<(), String>,
     ) -> Result<Pass, String> {
+        if lock(out).mho_raw.owner.ended() {
+            return Ok(Pass::End);
+        }
         watch()?;
         let Some(now) = asked(out, self.scope(), self.primary) else {
             self.idle(io);
@@ -1217,8 +1224,30 @@ pub(super) fn spawn() -> crate::board::HwShared {
         g.mho_raw.own = true;
     }
     let shared = out.clone();
-    std::thread::spawn(move || run(&shared, super::take_board_lock));
+    let thread = std::thread::spawn(move || run(&shared, super::take_board_lock));
+    lock(&out).mho_raw.thread = Some(thread);
     out
+}
+
+/// The screen ends the owner in order (`Board::retire`): under the shared lock everything it published is withdrawn
+/// and it is asked to end (`retained::withdraw`, which also ends a gate wait), then its thread is joined with no lock
+/// held, then its acknowledgement read (`release`). Ok only with the disposition of an orderly release; an owner that
+/// failed before, a cleanup error, or a thread that ended without an acknowledgement is an Err.
+pub(super) fn retire(out: &HwShared) -> Result<String, String> {
+    let thread = {
+        let mut g = lock(out);
+        if !g.mho_raw.owner.ended() {
+            retained::withdraw(&mut g);
+        }
+        g.mho_raw.thread.take()
+    };
+    if thread.map(std::thread::JoinHandle::join).is_some_and(|joined| joined.is_err()) {
+        return Err("the acquisition thread panicked: its board lock is released, its cleanup unknown".into());
+    }
+    match &lock(out).mho_raw.owner {
+        retained::Owner::Ended(outcome) => outcome.clone(),
+        _ => Err("the acquisition thread ended without acknowledging its release".into()),
+    }
 }
 
 /// Board access for the loop: register window, monotonic clock, selected front ends and gear lines, and C2H stream.
@@ -1361,10 +1390,17 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         Ok(l) => l,
         Err(e) => return refused_lock(out, e),
     };
+    let state_path = Path::new(handover::STATE);
+    // rcS starts oos-ui again with the same arguments after an orderly exit: the board was released, nothing to take
+    if handover::boot_id().and_then(|boot| handover::released(state_path, &boot)) == Ok(true) {
+        return released_before(out);
+    }
     let mut session = ff::Session::new(board_lock);
     session.require_power_cleanup().expect("new session");
     let result = Path::new(acq::START_RESULT);
-    let invalidate = || handover::remove(Path::new(handover::STATE));
+    let invalidate = || handover::remove(state_path);
+    let mark_released =
+        || handover::boot_id().and_then(|boot| handover::release(state_path, &boot, std::process::id()));
     let refused = |session: &mut ff::Session, e: &str| {
         fail(session, None::<&mut OwnIo>, out, e, result, invalidate, supplies_off)
     };
@@ -1451,8 +1487,10 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
     *lock(&STRAY_FAULT) = own.stray.as_ref().err().cloned();
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
+    if !ready(out) {
+        return release(&mut own.session, &mut io, out, result, mark_released);
+    }
     ACTIVE.store(true, Ordering::Release);
-    lock(out).mho_raw.owner = retained::Owner::Ready;
     status(own.status());
     let mut watch = zone_watch();
     loop {
@@ -1460,10 +1498,74 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
         match pass {
             Ok(Pass::Held) => io_sleep(PERIOD_US),
+            Ok(Pass::End) => return release(&mut own.session, &mut io, out, result, mark_released),
             Ok(_) => {}
             Err(e) => return fail(&mut own.session, Some(&mut io), out, &e, result, invalidate, supplies_off),
         }
     }
+}
+
+/// The owner ready (`Owner::Ready`), unless the screen asked it to end while it started.
+fn ready(out: &HwShared) -> bool {
+    let mut g = lock(out);
+    if g.mho_raw.owner.ended() {
+        return false;
+    }
+    g.mho_raw.owner = retained::Owner::Ready;
+    true
+}
+
+/// What an orderly release leaves on, and what switches it off.
+const SUPPLIES_ON: &str =
+    "the ADCs' and front ends' supplies stay on until `oos-fpgad mho-start --own --power-off --yes` or a power-off";
+
+/// The screen asked the owner to end (`retire`): with the board lock still held, the stop sequence when an
+/// acquisition is configured (`Session::retire`, no supply request) and the hand-over replaced by the record of the
+/// release (`handover::release`, `released`). The outcome goes to System info's result file, then, as the owner's
+/// acknowledgement, to the shared state (`Owner::Ended`); a result file it could not write makes it an error. The
+/// board lock goes with the session when the thread ends. The stop is requested, not a drained board.
+fn release<I: ff::Io>(
+    session: &mut ff::Session,
+    io: &mut I,
+    out: &HwShared,
+    result: &std::path::Path,
+    mark_released: impl FnOnce() -> Result<(), String>,
+) {
+    // A session that already handed off or disposed of its supplies cannot certify an orderly release.
+    let outcome = match session.retire(io) {
+        Err(e) => Err(format!("the stop: {e}; supply state not confirmed")),
+        Ok(stop) => match mark_released() {
+            Ok(()) => Ok(format!("{stop}; the hand-over released; {SUPPLIES_ON}")),
+            Err(e) => Err(format!("the hand-over could not be released: {e}; {SUPPLIES_ON}")),
+        },
+    };
+    ACTIVE.store(false, Ordering::Relaxed);
+    let line = match &outcome {
+        Ok(report) => format!("RESULT: {}{report}", oos_hal::mho::acq::RELEASED),
+        Err(errors) => format!("RESULT: the screen's acquisition ended with errors: {errors}"),
+    };
+    eprintln!("oos-ui mho: {}", line);
+    let outcome = match (outcome, write_result(result, &line)) {
+        (outcome, Ok(())) => outcome,
+        (Ok(report), Err(e)) | (Err(report), Err(e)) => {
+            eprintln!("oos-ui mho: {}", e);
+            Err(format!("{report}; {e}"))
+        }
+    };
+    let mut g = lock(out);
+    g.status = format!("MHO900: the acquisition ended: {}", outcome.as_ref().unwrap_or_else(|e| e));
+    g.mho_raw.owner = retained::Owner::Ended(outcome);
+}
+
+/// rcS started oos-ui again after an orderly release (`handover::released`): the owner ends with nothing taken, no
+/// board I/O, no change to the record and no supply request; no automatic reuse of the board.
+fn released_before(out: &HwShared) {
+    let report = format!("nothing taken: an earlier oos-ui released the board in order; {SUPPLIES_ON}");
+    eprintln!("oos-ui mho: {}", report);
+    let mut g = lock(out);
+    retained::withdraw(&mut g);
+    g.status = format!("MHO900: {report}");
+    g.mho_raw.owner = retained::Owner::Ended(Ok(report));
 }
 
 /// The board's lock refused: the owner ends without having touched the board, its hand-over or its supplies, which
