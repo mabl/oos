@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::*;
+#[cfg(oos_board = "dho")]
 use crate::board::dho::profile::PROFILE;
 
 /// A sysfs tree under a fresh folder: per core (capacity, L1d, L2, line), as the RK3399's kernel writes them.
@@ -40,6 +41,7 @@ fn rk3399() -> Vec<(Option<u32>, &'static str, &'static str, &'static str)> {
     c
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn the_rk3399_kernel_agrees_with_the_documented_profile() {
     let seen = read(&fake(&rk3399()));
@@ -48,6 +50,7 @@ fn the_rk3399_kernel_agrees_with_the_documented_profile() {
     assert_eq!(PROFILE.check(&seen), Agreement::Agrees { complete: true });
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn the_unit_kernel_reports_the_cores_without_cache_sizes() {
     // what the DHO924S's kernel reports (unit, 2026-12-01): capacities 381 and 1024, caches named without sizes
@@ -60,6 +63,7 @@ fn the_unit_kernel_reports_the_cores_without_cache_sizes() {
     assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(want));
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn a_kernel_view_that_differs_or_lacks_a_value_does_not_agree() {
     // a little core with another L2
@@ -82,6 +86,7 @@ fn a_kernel_view_that_differs_or_lacks_a_value_does_not_agree() {
     assert_eq!(PROFILE.check(&read(Path::new("/nonexistent/oos"))), Agreement::Unread);
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn workers_get_the_little_cluster_and_its_share() {
     assert_eq!(PROFILE.workers().cores, 4);
@@ -98,6 +103,7 @@ fn workers_get_the_little_cluster_and_its_share() {
     assert_eq!(SAFE.check(&read(&fake(&rk3399()))), Agreement::Differs(Mismatch::Kinds { seen: 2, profile: 1 }));
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn a_family_without_a_profile_knows_no_service_term() {
     assert_eq!(SAFE.service, Service::UNKNOWN);

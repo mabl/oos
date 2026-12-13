@@ -2,6 +2,9 @@
 
 //! Stock batch ring-fill waits against the simulated FPGA and its virtual clock (ADR 0053).
 
+// the DHO800/DHO900's rates and record sizes
+#![cfg(oos_board = "dho")]
+
 use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::DmaBuf;
 use oos_hal::dho::hz;

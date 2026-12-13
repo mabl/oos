@@ -178,7 +178,9 @@ mod tests {
         let key = key_id(&rk[0]);
         assert_eq!(provenance(&m, &rk), Ok(Provenance::Release { tag: "v0.3.0".into(), attestation: ATT, key }));
         assert!(provenance(&m, &rk).unwrap().line().contains("release v0.3.0 of dekajoule/oos"));
-        assert!(text(&m).starts_with("OOS-RELEASE 1\ntarget dho900-recovery\n"));
+        assert!(text(&m).starts_with(&format!("OOS-RELEASE 1\ntarget {}\n", crate::update::pkg::TARGET)));
+        #[cfg(oos_board = "dho")]
+        assert_eq!(crate::update::pkg::TARGET, "dho900-recovery");
         assert!(text(&m).ends_with(&format!("trial kexec\nrelease v0.3.0\nattestation {}\n", hex(&ATT))));
         let plain = manifest(&build_with(&SEED, "20261207-120000", "6.12.115+", b"image", &[]).unwrap());
         assert_eq!(provenance(&plain, &rk), Ok(Provenance::None));

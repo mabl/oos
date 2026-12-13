@@ -8,6 +8,7 @@ use super::*;
 
 /// A batch on the codes route: `frames` frames of channels `mask`, `n` points each, a sine with a per-frame shift; each
 /// channel swings further than the one before, so its rows are its own (a band keeping another channel's rows shows).
+#[cfg(oos_board = "dho")]
 fn codes_batch(mask: u32, n: u32, frames: usize) -> (Vec<u8>, usize, Settings, hz::Params, CodesInto) {
     let sig = |k: usize, c: usize, i: usize| {
         (0.3 + 0.2 * c as f64)
@@ -28,6 +29,7 @@ fn codes_batch(mask: u32, n: u32, frames: usize) -> (Vec<u8>, usize, Settings, h
 // wrong columns, statistics counted per band instead of per frame, the drawers' own full pictures still taken on the
 // codes route (memory growing with the drawers), Dots left out of the bands or drawn into them at band-local columns
 // (step 7), a band keeping the rows of another channel, for one, two and four channels and none to four workers.
+#[cfg(oos_board = "dho")]
 #[test]
 fn a_batch_in_bands_is_one_picture_whoever_draws_it() {
     let (w, h) = (970, 448);

@@ -671,6 +671,7 @@ fn a_held_history_key_stops_for_good() {
 
 /// Hardware segments: a held history key asks the thread for one segment after the other, after the same delay, and
 /// asks for none past either end.
+#[cfg(oos_board = "dho")]
 #[test]
 fn a_held_history_key_steps_through_hardware_segments() {
     use super::*;

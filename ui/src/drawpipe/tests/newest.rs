@@ -242,3 +242,83 @@ fn a_picture_merged_after_its_batch_step_counts_its_records_but_not_on_time() {
     }
     assert_eq!(pipe.pool.ledger().lateness(), (1, 1), "the merge in step 12 is the ledger's late one too");
 }
+
+// Break it catches (draw-pipeline plan, steps 2a and 3c): a newest record admitted to be drawn inside its batch without
+// a view, under a view newer than its settings or in the software Average; or one left to the screen's early route in
+// a view the workers draw maps in: a second channel in the view or in the record, a sparse view, Dots.
+#[test]
+fn the_newest_is_admitted_in_every_view_the_workers_draw() {
+    let (w, h) = (970, 448);
+    let record = |two: bool, stamp: u64| {
+        let (bytes, fb, s, p) = batch(1, 100_000, two);
+        let mut f = Frame::default();
+        crate::board::dho::hw::decode_into(&bytes[..fb], &s, &p, 0, &mut f);
+        Frame { stamp, ..f }
+    };
+    let pipe = Pipe::start(0, false, fresh());
+    assert_eq!(pipe.admits_newest(&record(false, 0)), None, "no view");
+    let mut m = model(1e-5, false, false);
+    m.hw_stamp = 2;
+    pipe.set_view(Some(&m), w, h);
+    let gen = lock(&pipe.view).gen;
+    assert_eq!(pipe.admits_newest(&record(false, 2)), Some(gen), "under the generation of the view");
+    assert_eq!(
+        pipe.admits_newest(&record(false, 3)),
+        Some(gen),
+        "settings newer than the view, as the workers take one"
+    );
+    assert_eq!(pipe.admits_newest(&record(false, 1)), None, "settings the view has left");
+    assert_eq!(pipe.admits_newest(&record(true, 2)), Some(gen), "two channels in the record");
+    // two channels, Dots, a sparse view: each admits it under its own generation
+    let views =
+        [model(1e-5, true, false), model(1e-5, false, true), model(1e-8, false, false), model(1e-8, true, true)];
+    for (k, v) in views.iter().enumerate() {
+        pipe.set_view(Some(&Model { hw_stamp: 2, ..v.clone() }), w, h);
+        let gen = lock(&pipe.view).gen;
+        assert_eq!(pipe.admits_newest(&record(k % 2 == 1, 2)), Some(gen), "view {}", k);
+    }
+    pipe.set_view(Some(&Model { acq: AcqMode::Average, ..m.clone() }), w, h);
+    assert_eq!(pipe.admits_newest(&record(false, 2)), None, "the software Average");
+    pipe.set_view(None, 0, 0);
+    assert_eq!(pipe.admits_newest(&record(false, 2)), None, "the fast path off");
+}
+
+// Break it catches (draw-pipeline plan, step 2a; review of #854): the newest record of a batch drawn under a view
+// other than the one that admitted it (the screen does not draw it, so that view's picture would hold a contribution
+// the admission never named), left uncounted or counted twice when it leaves, or the other frames of the batch held
+// back with it. The view moves between the admission and the drawing without a new settings stamp (a new picture size).
+// Step 3c: the same in views beyond a dense channel 1 (two channels with Dots, a sparse view), the batch's picture with
+// its newest that of each frame drawn.
+#[test]
+fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
+    let (w, h) = (970, 448);
+    let views = [(1e-6, 12_512, false, false), (1e-6, 12_512, true, true), (2e-8, 400, true, false)];
+    for ((tdiv, memsel, two, dots), moved) in views.into_iter().flat_map(|v| [(v, false), (v, true)]) {
+        let m = model(tdiv, two, dots);
+        let (bytes, fb, s, p) = batch(6, memsel, two);
+        let c = fresh();
+        let pipe = Pipe::start(0, false, c);
+        pipe.set_view(Some(&m), w, h);
+        let gen = lock(&pipe.view).gen;
+        // the newest frame of the six admitted under the view's generation (`Pipe::admits_newest`)
+        pipe.declare_pool(TEST_POOL);
+        Counters::add(&c.intake, 6);
+        let raw = Box::new(Bytes(bytes.clone()));
+        let b = pipe.feed_batch(raw, (fb, 0, 6, 0, 0), Some((5, gen)), dec(&s, &p), None).expect("room");
+        if moved {
+            pipe.set_view(Some(&m), w, h + 2);
+        }
+        let mut hp = Helper::default();
+        while pipe.help(&mut hp) {}
+        pipe.help_done(&mut hp);
+        drop(b);
+        let mut got = Phosphor::new(w, if moved { h + 2 } else { h });
+        let n = pipe.merge(&mut got, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+        // the newest (frame 5) drawn under its own view, else left out once as an obsolete view, the others drawn
+        let left = c.by_cause().0[Cause::ObsoleteView as usize];
+        let at = format!("{} s/div, two {}, dots {}, moved {}", tdiv, two, dots, moved);
+        assert_eq!((n.frames, left, c.by_cause().1), if moved { (5, 1, 1) } else { (6, 0, 0) }, "{}", at);
+        let (want, ..) = reference(&bytes[..if moved { 5 * fb } else { 6 * fb }], fb, &s, &p, &m, w, got.h);
+        assert!((0..NCH).all(|c| got.map[c] == want.map[c]), "{}", at);
+    }
+}

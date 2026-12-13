@@ -648,6 +648,8 @@ mod tests {
     }
 }
 
+// they read the made-up set of the DHO800/DHO900 (`madeup::file`)
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod set_tests;
 

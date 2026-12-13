@@ -1968,6 +1968,7 @@ fn spectrum_panes_request_native_and_deep_raw_samples() {
 
 // Break it catches: Auto memory offered where it does nothing (a fixed depth, the demo) or missing on the hardware with
 // Auto depth, and a menu step that does not reach the settings of the acquisition thread.
+#[cfg(oos_board = "dho")]
 #[test]
 fn auto_memory_shows_with_auto_depth_on_the_hardware_and_reaches_the_acquisition() {
     use super::*;

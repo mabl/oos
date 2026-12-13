@@ -572,6 +572,7 @@ mod tests {
         assert!(board().start_failure().is_none() && board().start_warnings().is_empty());
     }
 
+    #[cfg(oos_board = "dho")]
     #[test]
     fn the_profile_is_on_the_page() {
         use crate::board::profile::{Agreement, SAFE};
@@ -591,6 +592,7 @@ mod tests {
     }
 
     /// Every value the profile block can show fits its cell at every text size, with the font the page picks.
+    #[cfg(oos_board = "dho")]
     #[test]
     fn every_profile_value_fits_its_cell() {
         use crate::board::profile::{Agreement, Mismatch, SAFE};

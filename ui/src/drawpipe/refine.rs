@@ -80,6 +80,7 @@ pub fn refine_edge(
     Trigger { ti: edge.unwrap_or(f.pre as f64), class, triggered: triggered && !wrong, wrong }
 }
 
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod tests;
 

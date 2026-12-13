@@ -1146,6 +1146,7 @@ fn a_frame_folded_into_an_average_run_is_its_screen_record_folded() {
 }
 
 // A new acquisition can have the same drawing geometry. Its predecessor's deposits must still be rejected.
+#[cfg(oos_board = "dho")]
 #[test]
 fn an_identity_change_discards_deposits_with_the_same_geometry() {
     let (w, h) = (970, 448);
@@ -1167,6 +1168,7 @@ fn an_identity_change_discards_deposits_with_the_same_geometry() {
 // Break it catches: `Pipe::busy` false while a fed batch is not yet drawn and handed on, or a merge of two batches
 // carrying a later feed time than its oldest batch's. How a step turns these into late or no batch is
 // `StepTake::picture`'s test (ui/src/ui/acquire.rs).
+#[cfg(oos_board = "dho")]
 #[test]
 fn a_merge_carries_when_its_oldest_batch_was_fed() {
     let (w, h) = (970, 448);
@@ -1225,6 +1227,7 @@ impl Cut {
 // under a cause, or one that sits in a place that does not count it: the balance fails at a cut, or frames stay in
 // flight once the pipe is quiet. The acquisition thread's part is played as hw/batch.rs does it (its `queue` keeps
 // its own test); the screen's step as `Ui::step_fast_frames` and `Ui::step_rates` count it.
+#[cfg(oos_board = "dho")]
 #[test]
 fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     use crate::board::pipe::InFlight;
@@ -1384,6 +1387,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
 // Break it catches: a mode switch of the screen that leaves the drawers' deposits in flight because its step no
 // longer drops them: off the fast path, Normal to Average, Average to Normal, each through `Ui::step` (and so
 // `Ui::average_runs`) with a pipe and counters of its own.
+#[cfg(oos_board = "dho")]
 #[test]
 fn the_screens_mode_switches_leave_no_deposit_in_flight() {
     use crate::wave::Source;
@@ -1446,6 +1450,7 @@ fn the_screens_mode_switches_leave_no_deposit_in_flight() {
 // Break it catches (unit 2026-12-02: one frame in flight 3 s after :STOP): the newest frame of the batch that ends
 // after a STOP, queued by the thread, and the drawers' set of it staying in flight at rest. Through `Ui::step` in
 // STOP; the queue counts into the process's counters, the pipe into its own.
+#[cfg(oos_board = "dho")]
 #[test]
 fn nothing_stays_in_flight_at_rest_after_stop() {
     use crate::wave::Source;
@@ -1585,6 +1590,7 @@ fn a_failed_release_stays_charged_and_keeps_start_refused() {
     assert!(l.charge(Owner::Samples).is_none(), "the failed ones still take the pool's room");
 }
 
+#[cfg(oos_board = "dho")]
 #[test]
 fn the_pipe_charges_its_buffers_against_the_boards_pool() {
     let (bytes, fb, s, p) = batch(4, 1408, false);
@@ -1728,6 +1734,7 @@ fn a_refused_stop_record_keeps_the_one_before_it() {
 
 // Break it catches: a drawn set or the Average's runs uncharged while the screen has not taken them, or still charged
 // once merged, taken, or left out at a switch of the screen's mode; a set the ledger refuses drawn anyway.
+#[cfg(oos_board = "dho")]
 #[test]
 fn contributions_are_charged_until_merged_taken_or_left_out() {
     let (bytes, fb, s, p) = batch(6, 1408, false);
@@ -1790,6 +1797,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
 // Break it catches (review of #812): the software Average's runs piling up without a limit over batches while the
 // screen takes none (the buffers back with the source meanwhile), a run folded without a charge, or its frames left out
 // uncounted.
+#[cfg(oos_board = "dho")]
 #[test]
 fn the_average_runs_stay_bounded_over_batches_the_screen_does_not_take() {
     let (bytes, fb, s, p) = batch(AVG_CLAIM, 1408, false);
@@ -1850,87 +1858,8 @@ fn teardown_waits_for_the_readers_and_reports_every_charge() {
     assert!(Owner::ALL.iter().all(|o| o.blocks_start() == (*o == Owner::Samples)));
 }
 
-// Break it catches (draw-pipeline plan, steps 2a and 3c): a newest record admitted to be drawn inside its batch without
-// a view, under a view newer than its settings or in the software Average; or one left to the screen's early route in
-// a view the workers draw maps in: a second channel in the view or in the record, a sparse view, Dots.
-#[test]
-fn the_newest_is_admitted_in_every_view_the_workers_draw() {
-    let (w, h) = (970, 448);
-    let record = |two: bool, stamp: u64| {
-        let (bytes, fb, s, p) = batch(1, 100_000, two);
-        let mut f = Frame::default();
-        crate::board::dho::hw::decode_into(&bytes[..fb], &s, &p, 0, &mut f);
-        Frame { stamp, ..f }
-    };
-    let pipe = Pipe::start(0, false, fresh());
-    assert_eq!(pipe.admits_newest(&record(false, 0)), None, "no view");
-    let mut m = model(1e-5, false, false);
-    m.hw_stamp = 2;
-    pipe.set_view(Some(&m), w, h);
-    let gen = lock(&pipe.view).gen;
-    assert_eq!(pipe.admits_newest(&record(false, 2)), Some(gen), "under the generation of the view");
-    assert_eq!(
-        pipe.admits_newest(&record(false, 3)),
-        Some(gen),
-        "settings newer than the view, as the workers take one"
-    );
-    assert_eq!(pipe.admits_newest(&record(false, 1)), None, "settings the view has left");
-    assert_eq!(pipe.admits_newest(&record(true, 2)), Some(gen), "two channels in the record");
-    // two channels, Dots, a sparse view: each admits it under its own generation
-    let views =
-        [model(1e-5, true, false), model(1e-5, false, true), model(1e-8, false, false), model(1e-8, true, true)];
-    for (k, v) in views.iter().enumerate() {
-        pipe.set_view(Some(&Model { hw_stamp: 2, ..v.clone() }), w, h);
-        let gen = lock(&pipe.view).gen;
-        assert_eq!(pipe.admits_newest(&record(k % 2 == 1, 2)), Some(gen), "view {}", k);
-    }
-    pipe.set_view(Some(&Model { acq: AcqMode::Average, ..m.clone() }), w, h);
-    assert_eq!(pipe.admits_newest(&record(false, 2)), None, "the software Average");
-    pipe.set_view(None, 0, 0);
-    assert_eq!(pipe.admits_newest(&record(false, 2)), None, "the fast path off");
-}
-
-// Break it catches (draw-pipeline plan, step 2a; review of #854): the newest record of a batch drawn under a view
-// other than the one that admitted it (the screen does not draw it, so that view's picture would hold a contribution
-// the admission never named), left uncounted or counted twice when it leaves, or the other frames of the batch held
-// back with it. The view moves between the admission and the drawing without a new settings stamp (a new picture size).
-// Step 3c: the same in views beyond a dense channel 1 (two channels with Dots, a sparse view), the batch's picture with
-// its newest that of each frame drawn.
-#[test]
-fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
-    let (w, h) = (970, 448);
-    let views = [(1e-6, 12_512, false, false), (1e-6, 12_512, true, true), (2e-8, 400, true, false)];
-    for ((tdiv, memsel, two, dots), moved) in views.into_iter().flat_map(|v| [(v, false), (v, true)]) {
-        let m = model(tdiv, two, dots);
-        let (bytes, fb, s, p) = batch(6, memsel, two);
-        let c = fresh();
-        let pipe = Pipe::start(0, false, c);
-        pipe.set_view(Some(&m), w, h);
-        let gen = lock(&pipe.view).gen;
-        // the newest frame of the six admitted under the view's generation (`Pipe::admits_newest`)
-        pipe.declare_pool(TEST_POOL);
-        Counters::add(&c.intake, 6);
-        let raw = Box::new(Bytes(bytes.clone()));
-        let b = pipe.feed_batch(raw, (fb, 0, 6, 0, 0), Some((5, gen)), dec(&s, &p), None).expect("room");
-        if moved {
-            pipe.set_view(Some(&m), w, h + 2);
-        }
-        let mut hp = Helper::default();
-        while pipe.help(&mut hp) {}
-        pipe.help_done(&mut hp);
-        drop(b);
-        let mut got = Phosphor::new(w, if moved { h + 2 } else { h });
-        let n = pipe.merge(&mut got, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
-        // the newest (frame 5) drawn under its own view, else left out once as an obsolete view, the others drawn
-        let left = c.by_cause().0[Cause::ObsoleteView as usize];
-        let at = format!("{} s/div, two {}, dots {}, moved {}", tdiv, two, dots, moved);
-        assert_eq!((n.frames, left, c.by_cause().1), if moved { (5, 1, 1) } else { (6, 0, 0) }, "{}", at);
-        let (want, ..) = reference(&bytes[..if moved { 5 * fb } else { 6 * fb }], fb, &s, &p, &m, w, got.h);
-        assert!((0..NCH).all(|c| got.map[c] == want.map[c]), "{}", at);
-    }
-}
-
 // A claimed frame lost by a drawer must not contribute either of its Peak detect bounds.
+#[cfg(oos_board = "dho")]
 #[test]
 fn peak_pairs_with_a_dropped_frame_equal_the_surviving_records() {
     let (w, h) = (970, 448);
@@ -1983,12 +1912,17 @@ fn peak_pairs_with_a_dropped_frame_equal_the_surviving_records() {
     }
 }
 
-// The frame-loop tests of the newest record inside its batch (step 2a) and of the whole-batch barrier (step 3c).
+// The frame-loop tests of the newest record inside its batch (step 2a) and of the whole-batch barrier (step 3c). Test-only
+// for `board::boundary`: the newest's admission reads frames through the board's decode.
+#[cfg(oos_board = "dho")]
 mod barrier;
+#[cfg(oos_board = "dho")]
+#[cfg(test)]
 mod newest;
 
 // The workers' trigger and the record path's on one frame (step 4: one refinement provenance). Test-only for
 // `board::boundary`: it reads frames through the board's decode, as the tests of this file do.
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod near;
 
@@ -1996,22 +1930,28 @@ mod near;
 // marked for the board boundary check, which reads the codes view they take (and the board's decode).
 #[cfg(test)]
 mod bands;
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod dots;
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod zoom;
 
 // The dirty fold (step 5): the rows the drawing reports, and sets reused without counts of the batches before.
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod dirty;
 
 // The software Average folded from the read-out words (step 10); test-only for the board boundary check.
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod average_codes;
 
 // The statistics epoch of the drawers' statistics (step 8b).
+#[cfg(oos_board = "dho")]
 mod epoch;
 
 // The per-frame measurements of frames drawn from their codes (step 8); it reads frames as the board does.
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod codes_measure;

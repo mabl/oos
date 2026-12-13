@@ -2,6 +2,9 @@
 
 //! Register and host-read budget for the stock raw batch path.
 
+// the DHO800/DHO900's rates and record sizes
+#![cfg(oos_board = "dho")]
+
 use std::{cell::Cell, io};
 
 use oos_hal::dho::boot::Clock;
