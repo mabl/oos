@@ -8,7 +8,7 @@
 
 /// Parameters of xdma.ko without `xdma.params`: DMA completion by polling the write-back word, what OOS was verified
 /// with. The stock system loads it with interrupts.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 const XDMA_DEFAULT: &str = "poll_mode=1";
 
 /// The xdma.ko parameters of `xdma.params` in the system settings (`oos-conf`; None or empty = `XDMA_DEFAULT`), with
@@ -17,7 +17,7 @@ const XDMA_DEFAULT: &str = "poll_mode=1";
 /// of oos-ui); the MHO900 passes false, its acquisition has not run with it. Only `poll_mode=0|1`,
 /// `interrupt_mode=0..3` (0 auto, 1 MSI, 2 legacy INTx, 3 MSI-X), `c2h_timeout=1..10` and `h2c_timeout=1..10`
 /// (seconds), each at most once: the line goes to `insmod` through a shell.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn xdma_params(v: Option<&str>, c2h_timeout: bool) -> Result<String, String> {
     let v = v.map(str::trim).unwrap_or("");
     let mut words: Vec<&str> = if v.is_empty() { vec![XDMA_DEFAULT] } else { v.split_whitespace().collect() };
