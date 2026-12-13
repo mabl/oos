@@ -75,6 +75,32 @@ class Tools(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         self.assertIn("OOS_BOARD='nope'", r.stderr)
 
+    def test_mho_matrix_requires_the_clock_program_and_a_refused_dho_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "oos-fpgad"
+            f.write_text("""#!/bin/sh
+case "$1" in
+help) echo help ;;
+plan) exit "$PLAN" ;;
+clock-table) cat "$WORDS" ;;
+*) exit 2 ;;
+esac
+""")
+            f.chmod(0o755)
+            table = Path(d) / "clock"
+            words = [f"R{i}\t0x{i:04x}00\n" for i in [*range(124), 8189, 8190, 8191]]
+
+            def run(lines, plan=3):
+                table.write_text("".join(lines))
+                return tool(["sh", str(ROOT / "tools/plan-matrix.sh"), str(f)], "mho", WORDS=str(table), PLAN=str(plan))
+
+            result = run(words)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.endswith("".join(words)))
+            self.assertNotEqual(run(words[1:]).returncode, 0)
+            self.assertNotEqual(run([*words[:-1], words[-2]]).returncode, 0)
+            self.assertNotEqual(run(words, plan=0).returncode, 0)
+
     def test_compare_base(self):
         r = tool(["sh", str(ROOT / "tools/compare-base.sh"), "HEAD"], "nope")
         self.assertEqual(r.returncode, 2, r.stderr)

@@ -32,7 +32,8 @@
 # change reaches); the base's tree is the same. A base without the family has nothing to compare it with: everything
 # of the family is new, and that counts as a difference.
 #
-# The register sequences are printed with the calibration files in OOS_CAL_DIR, else in local/cal of this tree, else
+# The MHO900 compares the clock program, which needs no calibration. The DHO800/DHO900 register sequences
+# are printed with the calibration files in OOS_CAL_DIR, else in local/cal of this tree, else
 # with a made-up calibration set: `oos-fpgad made-up-cal` of this tree writes it once into the work folder, and both
 # sides read it. Its values are invented (docs/protocols/self-cal.md 16), so the comparison sees every register value
 # that calibration changes, but not the values of a real unit. CI has no files of a unit and takes this way. Only an
@@ -111,7 +112,10 @@ if [ ! -f "$tree/rootfs/board/$board/etc/oos-board" ]; then
 	exit 1
 fi
 
-if [ -n "${OOS_CAL_DIR:-}" ]; then
+if [ "$board" = mho ]; then
+	cal=/dev/null
+	cal_note="MHO900 clock program and commands, no calibration"
+elif [ -n "${OOS_CAL_DIR:-}" ]; then
 	cal=$(cd "$OOS_CAL_DIR" 2>/dev/null && pwd) || stop "OOS_CAL_DIR is not a folder: $OOS_CAL_DIR"
 	cal_note="with the calibration files in OOS_CAL_DIR"
 elif [ -f "$root/local/cal/cal_adc.hex" ]; then
@@ -187,10 +191,14 @@ if [ -z "$cal" ]; then
 	cal_note="with the made-up calibration set"
 fi
 echo "== register sequences, $cal_note"
-OOS_CAL_DIR=$cal "$tree/tools/plan-matrix.sh" "$base_fpgad" >"$work/registers-base.txt"
-OOS_CAL_DIR=$cal tools/plan-matrix.sh fpgad/target/release/oos-fpgad >"$work/registers-new.txt"
+OOS_CAL_DIR=$cal "$tree/tools/plan-matrix.sh" "$base_fpgad" >"$work/registers-base.txt" || stop "base plan matrix failed"
+OOS_CAL_DIR=$cal tools/plan-matrix.sh fpgad/target/release/oos-fpgad >"$work/registers-new.txt" || stop "plan matrix failed"
 lines=$(wc -l <"$work/registers-new.txt" | tr -d ' ')
-[ "$lines" -gt 1000 ] || stop "tools/plan-matrix.sh printed only $lines lines"
+if [ "$board" = mho ]; then
+	[ "$(grep -c '^R[0-9]' "$work/registers-new.txt")" -eq 127 ] || stop "incomplete MHO900 clock program"
+else
+	[ "$lines" -gt 1000 ] || stop "tools/plan-matrix.sh printed only $lines lines"
+fi
 registers=0
 diff -u "$work/registers-base.txt" "$work/registers-new.txt" >"$work/registers.diff" || registers=1
 if [ "$registers" = 0 ]; then
