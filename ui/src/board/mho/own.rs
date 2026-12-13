@@ -350,21 +350,22 @@ pub(super) fn preview(
 /// outside the lock (`frames`) and published under the lock in which its generation is checked (`sync`), so a request
 /// changed during the read or between two frames of a batch takes that frame and the rest of the batch out. The last
 /// frame's lock also sets the stopped record behind it (`Own::retained`, for its number). Whether every frame was
-/// published.
+/// published; Err when a frame cannot be converted, with the frames before it published.
 fn commit(
     out: &HwShared,
     seq: &mut u64,
     (revision, stamp): (u64, u64),
-    frames: impl ExactSizeIterator<Item = Frame>,
+    frames: impl ExactSizeIterator<Item = Result<Frame, String>>,
     record: Option<retained::Record>,
-) -> bool {
+) -> Result<bool, String> {
     let last = *seq + frames.len() as u64;
     let mut record = Some(record);
     for frame in frames {
+        let frame = frame?;
         let mut g = lock(out);
         sync(&mut g);
         if g.mho_raw.revision != revision || g.mho_raw.owner.ended() {
-            return false;
+            return Ok(false);
         }
         *seq += 1;
         super::frames::publish_locked(&mut g, frame, *seq, stamp);
@@ -372,7 +373,7 @@ fn commit(
             g.mho_raw.record = record.take().flatten();
         }
     }
-    true
+    Ok(true)
 }
 
 /// Advances the generation of the request (`Retained::revision`, `advance`) when what the owner would acquire changed
@@ -742,6 +743,12 @@ impl Own {
         self.others[ch].as_ref().map_or((self.settings, self.probe), |o| (o.settings, o.probe))
     }
 
+    /// The present path's conversion of a capture of the current shape and view: every input read directly with its
+    /// own settings and probe ratio. A pass builds it once for its frames and the stopped record behind them.
+    fn conversion(&self) -> ff::Conversion {
+        ff::Conversion::direct(self.scope().shape, self.view, |ch| self.channel_state(ch.index()))
+    }
+
     fn frame_settings(&self) -> [Option<(ff::Settings, f64)>; 4] {
         let mut settings = [None; 4];
         for (_, ch) in self.scope().shape.active() {
@@ -874,16 +881,10 @@ impl Own {
     /// settings. A whole frame needs no playback; other Normal frames and every Peak frame need this slot for RAW
     /// pages while stopped. Average and HighRes have no covered playback
     /// (`Scope::read_retained`), so a window or compression of theirs has no native record to read.
-    fn retained(&self, seq: u64, slot: u32) -> Option<retained::Record> {
-        let v = self.view;
+    fn retained(&self, seq: u64, slot: u32, conversion: ff::Conversion) -> Option<retained::Record> {
+        let v = conversion.view();
         let playback = !whole_record(&v) && matches!(v.processing, ff::Processing::Normal | ff::Processing::Peak);
-        playback.then(|| retained::Record {
-            seq,
-            slot,
-            view: v,
-            shape: self.scope().shape,
-            inputs: self.frame_settings(),
-        })
+        playback.then_some(retained::Record { seq, slot, conversion })
     }
 
     /// STOP: nothing armed, a stopped page served, the final request answered and the request withdrawn. A page read
@@ -937,20 +938,14 @@ impl Own {
         record: Option<retained::Record>,
     ) -> Result<Result<Vec<f32>, String>, String> {
         let shape = self.scope().shape;
-        let record = record.filter(|r| r.seq == p.seq && r.shape == shape);
-        let input = record.and_then(|r| Some((r, r.inputs.get(p.channel).copied()??)));
-        let Some((r, (s, probe))) = input else { return Ok(Err("the stopped record has changed".into())) };
-        let lanes = r.shape.lanes() as usize;
-        let lane = r.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
-        if let Err(why) = ff::check_retained_page_for(r.depth(), r.shape, &p.range) {
+        let record = record.filter(|r| r.seq == p.seq && r.shape() == shape && r.input(p.channel).is_some());
+        let Some(r) = record else { return Ok(Err("the stopped record has changed".into())) };
+        let ch = ff::AnalogChannel::from_index(p.channel)?;
+        if let Err(why) = ff::check_retained_page_for(r.depth(), r.shape(), &p.range) {
             return Ok(Err(why.into()));
         }
-        let f = self.session.read_retained(io, &r.view, r.slot, p.range.clone())?;
-        let codes: Vec<_> = f.codes.into_iter().skip(lane).step_by(lanes).collect();
-        let mut volts =
-            ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
-        volts.iter_mut().for_each(|x| *x *= probe as f32);
-        Ok(Ok(volts))
+        let f = self.session.read_retained(io, &r.view(), r.slot, p.range.clone())?;
+        Ok(r.conversion.volts(ch, &f.codes).map_err(|e| e.to_string()))
     }
 
     fn check_request(&self, now: &Asked) -> Result<(), String> {
@@ -1093,13 +1088,14 @@ impl Own {
             return Ok(Pass::Rearm);
         }
         let mut seq = self.seq;
-        let record = self.retained(seq + got.len() as u64, range.end());
+        let conversion = self.conversion();
+        let record = self.retained(seq + got.len() as u64, range.end(), conversion);
         let frames = got.iter().map(|f| {
-            let mut frame = self.screen_frame(f);
+            let mut frame = self.frame_of(f, &conversion).map_err(|e| e.to_string())?;
             frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear, None));
-            frame
+            Ok(frame)
         });
-        let published = commit(out, &mut seq, (now.revision, stamp), frames, record);
+        let published = commit(out, &mut seq, (now.revision, stamp), frames, record)?;
         self.seq = seq;
         if !published {
             self.idle(io);
@@ -1129,20 +1125,20 @@ impl Own {
         current.then_some(g.stamp)
     }
 
-    fn screen_frame(&self, f: &ff::Frame) -> Frame {
+    /// The present path's frame of one capture (a counted Average's result): every input read directly.
+    fn screen_frame(&self, f: &ff::Frame) -> Result<Frame, String> {
+        self.frame_of(f, &self.conversion()).map_err(|e| e.to_string())
+    }
+
+    /// The frame of `f` through `conversion`, which must be the current capture's (its shape and view); no frame when
+    /// it refuses a word of any input.
+    fn frame_of(&self, f: &ff::Frame, conversion: &ff::Conversion) -> Result<Frame, ff::ConversionError> {
+        conversion.check(self.scope().shape, &self.view)?;
         let mut out = empty_frame(&self.view);
-        let shape = self.scope().shape;
-        for (lane, ch) in shape.active() {
-            let c = ch.index();
-            let (settings, probe) = self.channel_state(c);
-            if shape.lanes() == 1 {
-                frame_channel(&mut out, &f.codes, settings, probe, c);
-            } else {
-                let codes = f.lane_codes(shape.lane_mode(), lane).expect("prepared lane");
-                frame_channel(&mut out, &codes, settings, probe, c);
-            }
+        for (_, ch) in conversion.shape().active() {
+            store_channel(&mut out, conversion, ch, &f.codes)?;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1189,18 +1185,21 @@ fn whole_record(v: &ff::View) -> bool {
     !v.peak() && v.memory_start == 0 && v.memory_length == v.depth && v.compression == 1
 }
 
-fn frame_channel(out: &mut Frame, codes: &[u16], s: ff::Settings, probe: f64, channel: usize) {
-    out.own_scale[channel] = Some((s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9));
-    let (ground, inc) = (ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
-    store_channel(out, codes, ground, inc, probe, channel);
-}
-
-fn store_channel(out: &mut Frame, codes: &[u16], ground: i64, inc: f32, probe: f64, channel: usize) {
-    let p = probe as f32;
-    out.ch[channel] = ff::volts(codes, ground, inc).into_iter().map(|x| x * p).collect();
-    let lim = ff::volts(&[0, u16::MAX], ground, inc);
-    out.range[channel] = Some((lim[0] * p, lim[1] * p));
-    out.basic[channel] = BasicStats::of(&out.ch[channel]);
+/// Input `ch` of the wire words `wire` into `out`: its volts, its scale and offset at the probe tip, the volts of the
+/// output word's ends and the basic statistics, all from `conversion`.
+fn store_channel(
+    out: &mut Frame,
+    conversion: &ff::Conversion,
+    ch: ff::AnalogChannel,
+    wire: &[u16],
+) -> Result<(), ff::ConversionError> {
+    let c = ch.index();
+    let (s, probe) = conversion.input(c).ok_or(ff::ConversionError::NotSampled(ch))?;
+    out.own_scale[c] = Some((s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9));
+    out.ch[c] = conversion.volts(ch, wire)?;
+    out.range[c] = conversion.limits(ch);
+    out.basic[c] = BasicStats::of(&out.ch[c]);
+    Ok(())
 }
 
 /// Retire the board under its lock: withdraw what the screen could still take (`retained::withdraw`), discard the
@@ -1702,7 +1701,8 @@ mod tests {
             assert_eq!(model.trig_src, ch);
             assert!(model.ch.iter().enumerate().all(|(i, c)| c.on == (i == ch)));
             let mut f = empty_frame(&v);
-            store_channel(&mut f, &[0, u16::MAX], 0, 1.0, 1.0, ch);
+            let direct = ff::Conversion::direct(ff::AcquisitionShape::Single(channel), v, |_| (own().settings, 1.0));
+            store_channel(&mut f, &direct, channel, &[0, u16::MAX]).unwrap();
             for i in 0..4 {
                 assert_eq!(!f.ch[i].is_empty(), i == ch);
                 assert_eq!(f.range[i].is_some(), i == ch);
@@ -2054,7 +2054,7 @@ mod tests {
             });
         }
         let wire = ff::Frame { prefix: [0; 16], codes: vec![32768, 0, 32769, 32770, 32768, 0, 32769, 32770] };
-        let frame = o.screen_frame(&wire);
+        let frame = o.screen_frame(&wire).unwrap();
         assert!(frame.ch[1].is_empty());
         for (c, code) in [(0, 32768), (2, 32769), (3, 32770)] {
             let (s, probe) = o.channel_state(c);

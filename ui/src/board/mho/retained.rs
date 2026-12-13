@@ -14,25 +14,37 @@ use std::time::{Duration, Instant};
 pub(crate) struct Record {
     pub seq: u64,
     pub slot: u32,
-    /// The view of the capture, as the HAL validated it: the record's depth, sample interval and position.
-    pub view: ff::View,
-    pub shape: ff::AcquisitionShape,
-    /// Each captured input's settings and probe ratio at the capture, which turn its codes into volts.
-    pub inputs: [Option<(ff::Settings, f64)>; crate::model::NCH],
+    /// The capture's conversion: its shape, its view as the HAL validated it (the record's depth, sample interval and
+    /// position), and each captured input's settings and probe ratio, which turn its codes into volts.
+    pub conversion: ff::Conversion,
 }
 
 impl Record {
+    pub fn view(&self) -> ff::View {
+        self.conversion.view()
+    }
+
+    pub fn shape(&self) -> ff::AcquisitionShape {
+        self.conversion.shape()
+    }
+
+    /// Input `c`'s settings and probe ratio at the capture; `None` when it was not captured.
+    pub fn input(&self, c: usize) -> Option<(ff::Settings, f64)> {
+        self.conversion.input(c)
+    }
+
     pub fn depth(&self) -> u32 {
-        self.view.depth
+        self.view().depth
     }
 
     pub fn dt(&self) -> f64 {
-        self.view.dt as f64 / 1e15
+        self.view().dt as f64 / 1e15
     }
 
     /// The time of the record's first sample from the trigger point.
     pub fn t0(&self) -> f64 {
-        (self.view.h.delay_fs - i64::from(self.view.depth) * self.view.dt / 2) as f64 / 1e15
+        let v = self.view();
+        (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15
     }
 }
 

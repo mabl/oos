@@ -119,13 +119,7 @@ fn a_stop_with_nothing_shown_takes_no_capture_and_waits_for_the_owner() {
                         let mut g = lock(&out);
                         assert_eq!(g.queue.len(), 1, "{case}");
                         // the stopped record a deep capture leaves behind its last frame
-                        g.mho_raw.record = Some(retained::Record {
-                            seq: o.seq,
-                            slot: 0,
-                            view: o.view,
-                            shape: o.scope().shape,
-                            inputs: o.frame_settings(),
-                        });
+                        g.mho_raw.record = Some(retained::Record { seq: o.seq, slot: 0, conversion: o.conversion() });
                         drop(g);
                         stopping();
                         assert_eq!(lock(&out).dropped, 1, "{case}: the queued capture left out");

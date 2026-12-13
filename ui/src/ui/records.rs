@@ -300,7 +300,7 @@ impl Ui {
             g.mho_raw.owner == crate::board::mho::retained::Owner::Ready
                 && g.hold
                 && self.m.run == RunState::Stop
-                && r.inputs[c].is_some()
+                && r.input(c).is_some()
                 && frame.is_some_and(|f| f.seq == r.seq)
         });
         Some((shared, record))
@@ -320,7 +320,7 @@ impl Ui {
         let shown = self.last[0].as_ref().filter(|rec| rec.triggered).and_then(|rec| rec.raw.as_ref());
         shown
             .filter(|raw| raw.frame.seq == r.seq)
-            .map_or(r.t0(), |raw| raw.t0 - raw.i0 as f64 * raw.frame.dt - f64::from(r.view.memory_start) * r.dt())
+            .map_or(r.t0(), |raw| raw.t0 - raw.i0 as f64 * raw.frame.dt - f64::from(r.view().memory_start) * r.dt())
     }
 
     /// One page of a channel, 1-based inclusive, the same numbering as `:WAVeform:STARt` and `:WAVeform:STOP`.

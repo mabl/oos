@@ -342,7 +342,7 @@ impl Own {
             watch()?;
             // Convert outside the request lock. Compare the key again under the lock at commit.
             let final_frame = if gate.0.completed + 1 == admission.count.get() {
-                frames.first().map(|f| self.screen_frame(f))
+                frames.first().map(|f| self.screen_frame(f)).transpose()?
             } else {
                 None
             };

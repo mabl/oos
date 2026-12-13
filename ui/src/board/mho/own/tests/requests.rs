@@ -254,9 +254,7 @@ fn a_change_between_two_frames_of_a_batch_takes_the_rest_out() {
     let record = |seq| retained::Record {
         seq,
         slot: 0,
-        view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
-        shape,
-        inputs: [None, None, None, Some((own().settings, 1.0))],
+        conversion: ff::Conversion::direct(shape, ff::view(&ff::FIRST_HORIZONTAL).unwrap(), |_| (own().settings, 1.0)),
     };
     let mut seq = 0;
     let changed = out.clone();
@@ -264,17 +262,17 @@ fn a_change_between_two_frames_of_a_batch_takes_the_rest_out() {
         if i == 1 {
             lock(&changed).want.as_mut().unwrap().tdiv = 1e-4;
         }
-        Frame { dt: 2e-7, ..Frame::default() }
+        Ok(Frame { dt: 2e-7, ..Frame::default() })
     });
-    assert!(!commit(&out, &mut seq, (revision, 0), frames, Some(record(3))));
+    assert!(!commit(&out, &mut seq, (revision, 0), frames, Some(record(3))).unwrap());
     let g = lock(&out);
     assert_eq!((seq, g.decoded, g.frame.seq), (1, 1, 1), "the first frame only");
     assert!(g.queue.is_empty() && g.mho_raw.record.is_none(), "the published frame left out with the change");
     assert_eq!(g.mho_raw.revision, revision + 1);
     drop(g);
-    let frames = (0..3).map(|_| Frame { dt: 1e-7, ..Frame::default() });
+    let frames = (0..3).map(|_| Ok(Frame { dt: 1e-7, ..Frame::default() }));
     let revision = revision + 1;
-    assert!(commit(&out, &mut seq, (revision, 0), frames, Some(record(4))));
+    assert!(commit(&out, &mut seq, (revision, 0), frames, Some(record(4))).unwrap());
     let g = lock(&out);
     assert_eq!(g.queue.iter().map(|f| f.seq).collect::<Vec<_>>(), [2, 3, 4]);
     assert_eq!(g.mho_raw.record.map(|r| r.seq), Some(4));
@@ -315,9 +313,7 @@ fn a_page_read_does_not_answer_a_newer_request() {
             g.mho_raw.record = Some(retained::Record {
                 seq: o.seq,
                 slot: 0,
-                view: o.view,
-                shape: o.scope().shape,
-                inputs: [None, None, None, Some((o.settings, 1.0))],
+                conversion: ff::Conversion::direct(o.scope().shape, o.view, |_| (o.settings, 1.0)),
             });
             let expires = std::time::Instant::now() + std::time::Duration::from_secs(3600);
             g.mho_raw.page = Some(retained::Page { seq: o.seq, channel: 3, range: 0..8, expires, reply });

@@ -1426,6 +1426,40 @@ design. Nothing writes these words. Clipping before gain, compression,
 Average and the record ends are not modelled. A word altered by any of
 them cannot be inverted.
 
+The own path's screen frames and stopped RAW pages convert words to volts
+through one `first_frame::Conversion` per capture. It is bound to the
+capture's shape, including the trigger source, and to its view. A pass
+builds it once for its frames and the stopped record behind them. The
+record plays back the conversion's own view. A frame is refused for a
+conversion of another shape or view. A page is refused when the record's
+shape is not the board's. Words that are not whole lane groups are
+refused. The present path builds the conversion with `Conversion::direct`:
+every input reads its words directly, with its setting and probe ratio at
+the capture. This is the existing FIR bypass and HighRes conversion, bit
+for bit.
+
+`Conversion::planned` binds a Normal plan's readouts. It refuses:
+
+- a calibration bypass;
+- a 50 Ohm input that is sampled or only uploaded;
+- an upload whose profile has no OOS design, or whose design has no taps;
+- a view that is not the plan shape's Normal view at the plan's rate;
+- a split readout on a compressed view;
+- a sampled input that is missing, off the grid, or of another scale or
+  band than the plan's;
+- a probe ratio that is not finite and positive;
+- a calibration of another physical input, scale or band, or with a gain
+  that the coupling cannot take.
+
+The waveform-gain words come from the input's own checked calibration. A
+split input is restored once per sample before the volts. Other inputs,
+unity designs and the adjacent mean keep their words. A word outside the
+design's reach refuses the whole frame or page; another input's page is
+unaffected. No group has a 1 GSa/s view (G-ACQ-49). Simulation and tests
+alone bind a group's arithmetic to its trigger input's 1 GSa/s view
+(`planned_grouped_sim`, behind `sim`). Nothing builds a planned
+conversion outside host tests. No setting, rate or bank write is offered.
+
 #### Normal FIR selection
 
 The host map returns the effective analogue triplet and vertical
