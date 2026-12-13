@@ -72,7 +72,7 @@ fn step_index(values: &[f32], value: f32) -> usize {
 }
 
 /// The owner on the inputs of `mask`, triggered by the lowest of them, each with its own calibration.
-fn owner(mask: u32) -> Own {
+pub(super) fn owner(mask: u32) -> Own {
     let mut o = own();
     let primary = ff::AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
     let shape = ff::AcquisitionShape::from_mask(mask, primary).unwrap();

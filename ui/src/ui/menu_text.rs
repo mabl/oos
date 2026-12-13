@@ -434,12 +434,13 @@ impl Ui {
         for (ch, needed) in acquired.ch.iter_mut().zip(trigger) {
             ch.on |= needed;
         }
+        let own = self.own_preview_depth();
         let applied = match self.held_rate_depth() {
             Some(held) if board().slow_mode(&acquired) == crate::board::Slow::Off => {
-                Some(held.map_or_else(|| acquired.srate_depth().1, |(_, n)| n as u64))
+                Some(held.map_or_else(|| own.unwrap_or_else(|| acquired.srate_depth().1), |(_, n)| n as u64))
             }
             Some(_) => None,
-            None => self.src.applied_depth(&acquired),
+            None => self.src.applied_depth(&acquired, own),
         };
         let Some(depth) = applied else { return name.into() };
         if depth >= want {

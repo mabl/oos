@@ -95,12 +95,40 @@ pub type Gen = (bool, f64, f64, f64, usize, f64, f64, u32);
 /// The argument with which `oos-mho-live` starts oos-ui after the own start (`own`).
 pub const OWN_ARG: &str = "--mho-own";
 
-/// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
-/// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
-static HELD_TSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-static HELD_ACQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AcqMode::Normal as u8);
-/// Last accepted holdoff in the screen's units (f32 seconds).
-static HELD_HOLDOFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// What `hold_to` keeps for its next look: of the one screen of the process, of each test thread's own screen in the
+/// tests (`held`).
+struct Held {
+    /// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
+    /// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
+    tscale: std::sync::atomic::AtomicUsize,
+    acq: std::sync::atomic::AtomicU8,
+    /// Last accepted holdoff in the screen's units (f32 seconds).
+    holdoff: std::sync::atomic::AtomicU32,
+}
+
+impl Held {
+    const fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize};
+        Held {
+            tscale: AtomicUsize::new(usize::MAX),
+            acq: AtomicU8::new(AcqMode::Normal as u8),
+            holdoff: AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static HELD: Held = Held::new();
+
+fn held() -> &'static Held {
+    #[cfg(test)]
+    {
+        thread_local!(static HELD: &'static Held = Box::leak(Box::new(Held::new())));
+        HELD.with(|h| *h)
+    }
+    #[cfg(not(test))]
+    &HELD
+}
 
 /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
 const ROLL_TDIV: f64 = 0.2;
@@ -221,14 +249,14 @@ impl Board for Mho {
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
         if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
-            HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
-            HELD_ACQ.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
+            held().holdoff.store(0, std::sync::atomic::Ordering::Relaxed);
+            held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let (back, shape, channel) = own_hold(m)?;
-        HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
-        HELD_ACQ.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
+        held().holdoff.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        held().tscale.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
+        held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
                 format!("CH{} alone", channel + 1)
@@ -458,23 +486,13 @@ fn own_active() -> bool {
 /// mode entry, `own_target_with_stray` and the holdoff, from the time base, mode and holdoff held last. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
-    let test = test_own_hold_get();
-    if !own_active() && test.is_none() {
+    let Some((shape, channel)) = own_started() else {
         m.bw_held = false;
         return None;
-    }
-    let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
-    #[cfg(target_os = "linux")]
-    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(target_os = "linux"))]
-    let channel = 0;
-    #[cfg(target_os = "linux")]
-    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
-    #[cfg(not(target_os = "linux"))]
-    let mask = 1;
-    let (mask, channel) = test.unwrap_or((mask, channel));
-    let shape = own_shape(mask, channel);
-    if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let test = test_own_hold_get();
+    let last = Some(held().tscale.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
+    if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
         && shape.supports_processing(own_processing(m))
     {
         own_mode_entry(m, shape.is_pair());
@@ -494,10 +512,61 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     #[cfg(not(target_os = "linux"))]
     let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
     if let Err(why) = own_holdoff(m.holdoff as f64) {
-        m.holdoff = f32::from_bits(HELD_HOLDOFF.load(std::sync::atomic::Ordering::Relaxed));
+        m.holdoff = f32::from_bits(held().holdoff.load(std::sync::atomic::Ordering::Relaxed));
         back.push(why);
     }
     Some((back, shape, channel))
+}
+
+/// The layout the own start acquires and its first source; None where no own path acquires.
+fn own_started() -> Option<(oos_hal::mho::first_frame::AcquisitionShape, usize)> {
+    let test = test_own_hold_get();
+    if !own_active() && test.is_none() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let channel = 0;
+    #[cfg(target_os = "linux")]
+    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    #[cfg(not(target_os = "linux"))]
+    let mask = 1;
+    let (mask, channel) = test.unwrap_or((mask, channel));
+    Some((own_shape(mask, channel), channel))
+}
+
+/// What the own path takes for a request it has no record of yet (`own_preview`): the record's rate in Sa/s and depth,
+/// and the frequency above which a signal aliases in it (half the rate, while the rate is below the layout's ADC rate
+/// and the mode decimates; None in Peak, whose min/max see every sample).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OwnPreview {
+    pub rate: f64,
+    pub depth: u64,
+    pub alias_above: Option<f64>,
+}
+
+/// The record the own path takes for the request `m` gives once the screen's holds have run (`own_held_want`, also
+/// for an edit the step has not held yet): the owner's view of it (`own::preview`) in the started layout, within the
+/// unit's memory limit. None where no own path acquires, before the screen holds the start's settings (the owner arms
+/// nothing then), and for a request the owner refuses.
+pub(crate) fn own_preview(m: &Model) -> Option<OwnPreview> {
+    let (shape, _) = own_started()?;
+    #[cfg(target_os = "linux")]
+    {
+        let v = own::preview(shape, &own_held_want(m), own_ceiling(shape))?;
+        let decimated = !v.peak() && v.rate < shape.lane_mode().max_rate();
+        Some(OwnPreview {
+            rate: v.rate as f64,
+            depth: u64::from(v.depth),
+            alias_above: decimated.then_some(v.rate as f64 / 2.0),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (m, shape);
+        None
+    }
 }
 
 /// The request `m` gives once the screen's holds have run (`own_hold` on a copy): what an edit of a running Single
@@ -673,7 +742,7 @@ fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str>
     own_target_from(m, [limits, None], None, 3, false)
 }
 
-/// `own_target` with the step `last` the screen's time base held before (`HELD_TSCALE`): a step not covered moves on
+/// `own_target` with the step `last` the screen's time base held before (`Held::tscale`): a step not covered moves on
 /// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
 /// the nearest covered one.
 #[cfg(test)]

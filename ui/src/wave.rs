@@ -860,10 +860,11 @@ impl Source {
         None
     }
 
-    /// Applied acquisition depth, or the model preview before hardware accepts a frame.
+    /// Applied acquisition depth, or before hardware accepts a frame the request's preview: `preview` where the board
+    /// has its own (`Ui::own_preview`), else the model's.
     /// Returns None in Roll and Scan, even while the last accepted frame is still a fixed acquisition.
     /// A streaming frame has no applied acquisition depth; its buffer length is only a display window.
-    pub fn applied_depth(&self, m: &Model) -> Option<u64> {
+    pub fn applied_depth(&self, m: &Model, preview: Option<u64>) -> Option<u64> {
         if board().slow_mode(m) != crate::board::Slow::Off {
             return None;
         }
@@ -873,7 +874,7 @@ impl Source {
                 return (g.frame.acq.1 > 0).then_some(g.frame.acq.1 as u64);
             }
         }
-        Some(m.srate_depth().1)
+        Some(preview.unwrap_or_else(|| m.srate_depth().1))
     }
 
     /// Hardware segments: tells the thread the recording number and whether the acquisition runs; returns phase,

@@ -527,10 +527,12 @@ fn stated_rate_depth(s: &mut Screen) -> ((f64, u64), (f64, u64)) {
 // Break it catches (G-ACQ-69): an Average Single selected and cancelled in STOP over an accepted Normal record, the
 // held record then stated at the model's preview of the request (4 MSa/s at 200 us/div and 10k points) instead of the
 // rate it was taken at (5 MSa/s) until the next completed Single; the cancelled shot's record, or a frame of an older
-// generation, taken or stated instead; CLEAR not dropping the record's numbers.
+// generation, taken or stated instead; CLEAR not dropping the record's numbers, or the record's numbers stated for a
+// request at another rate after it (G-ACQ-70).
 #[test]
 fn a_cancelled_counted_single_states_the_held_record_as_taken() {
     let taken = (5e6, 10_000);
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     for panel in [true, false] {
         let out: HwShared = Default::default();
         let s = screen(&out, Kind::Edge, false);
@@ -599,12 +601,20 @@ fn a_cancelled_counted_single_states_the_held_record_as_taken() {
         assert!(held == maps, "panel={panel}: the accepted trace held as it was");
         assert_eq!(screen.ui.src.hw_rate_depth(), None, "panel={panel}: no frame of the cancelled request");
         assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "panel={panel}: the held record as it was taken");
-        // CLEAR: no record, so only the request's preview is left to state
+        // CLEAR: no record, so only the request's preview is left to state, here at another rate than the record had:
+        // the owner's record for it (10 MSa/s at 100 us/div and 10k points), not the model's choice
         screen.edit(":CLEar");
         assert_eq!(screen.lit(), (0, 0), "panel={panel}: cleared");
-        assert_eq!(stated_rate_depth(&mut screen), (preview, preview), "panel={panel}: cleared");
-        // a completed Single after it: its own record, as taken
-        screen.edit(":ACQ:TYPE NORM;:SINGLE");
+        screen.edit(":TIM:SCAL 1e-4");
+        let h = ff::Horizontal { timebase_fs: 100_000_000_000, depth: 10_000, delay_fs: 0 };
+        let v =
+            crate::board::mho::own_shape(FIXTURE_MASK, FIXTURE_CHANNEL).view(&h, ff::Processing::Average(64)).unwrap();
+        let own = (v.rate as f64, u64::from(v.depth));
+        assert_ne!(own, taken);
+        assert_ne!(own, screen.ui.m.srate_depth(), "the model's preview differs from the owner's record");
+        assert_eq!(stated_rate_depth(&mut screen), (own, own), "panel={panel}: cleared, at another rate");
+        // a completed Single after it, at the record's time base again: its own record, as taken
+        screen.edit(":TIM:SCAL 2e-4;:ACQ:TYPE NORM;:SINGLE");
         drop(screen);
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "panel={panel}");
         let mut screen = s.borrow_mut();
@@ -701,6 +711,224 @@ fn stop_states_the_record_held_not_a_frame_the_screen_did_not_take() {
             }
         }
     }
+}
+
+/// The owner's view of the request the screen published (`requested`, `requested_horizontal`).
+fn owners_view(out: &HwShared, shape: ff::AcquisitionShape) -> ff::View {
+    let g = lock(out);
+    let w = requested(&g, shape).expect("a published request").vertical.unwrap();
+    shape.view(&requested_horizontal(shape, &w).unwrap(), w.processing).unwrap()
+}
+
+/// What the screen states for `v` as a preview: its rate and depth, and the alias warning against the layout's ADC rate.
+fn preview_of(v: &ff::View, shape: ff::AcquisitionShape) -> ((f64, u64), Option<f64>) {
+    let alias = (!v.peak() && v.rate < shape.lane_mode().max_rate()).then_some(v.rate as f64 / 2.0);
+    ((v.rate as f64, u64::from(v.depth)), alias)
+}
+
+// Break it catches (G-ACQ-70): the screen stating the model's choice of rate and depth for a request without a record
+// of its own instead of the record the owner takes for it: 4 MSa/s for 5 MSa/s with CH1+CH4 at 200 us/div and 10k
+// points, 400 MSa/s and 800k for Auto's 500 MSa/s and 1M there; Auto's prepared record above the unit's memory limit
+// stated instead of the selector the screen holds it to (100k at 200 us/div with a limit of 999999); the settings
+// before the screen's step stated unheld; the alias warning from the model's rate or the model's ADC rate, or shown in
+// Peak; a layout, source or acquisition mode left out.
+#[test]
+fn a_request_without_a_record_states_the_owners_record() {
+    use crate::model::{mdepths, tscales, AcqMode};
+    let (mut cases, mut differ) = (0, 0);
+    for memory in [None, Some([999_999; 3])] {
+        crate::board::mho::test_own_memory(memory);
+        for mask in 1u32..16 {
+            for channel in (0..4).filter(|c| mask & (1 << c) != 0) {
+                let shape = crate::board::mho::own_shape(mask, channel);
+                crate::board::mho::test_own_hold(mask, channel);
+                let out: HwShared = Default::default();
+                let mut s = unstepped(&out, Kind::Edge);
+                s.ui.step(0.02);
+                for acq in [AcqMode::Normal, AcqMode::Peak, AcqMode::Average, AcqMode::HiRes] {
+                    for depth in [0, 1000, 10_000, 1_000_000, 10_000_000] {
+                        for tdiv in [2e-6, 20e-6, 200e-6, 2e-3, 20e-3] {
+                            let m = &mut s.ui.m;
+                            m.acq = acq;
+                            m.mdepth = mdepths().iter().position(|d| d.1 == depth).unwrap();
+                            m.tscale = tscales().iter().position(|&t| t == tdiv).unwrap();
+                            (m.delay, m.trig_src) = (0.0, channel);
+                            let unheld = (stated_rate_depth(&mut s), s.ui.alias_above());
+                            s.ui.step(0.02);
+                            let case = format!("mask {mask:#x} CH{} {acq:?} {depth} {tdiv} {memory:?}", channel + 1);
+                            assert!(s.ui.src.hw_rate_depth().is_none() && s.ui.counts.records == 0, "{case}");
+                            let v = owners_view(&out, shape);
+                            let (own, alias) = preview_of(&v, shape);
+                            assert_eq!(unheld, ((own, own), alias), "{case}: before the step's holds");
+                            assert_eq!((stated_rate_depth(&mut s), s.ui.alias_above()), ((own, own), alias), "{case}");
+                            differ += usize::from(own != s.ui.m.srate_depth());
+                            cases += 1;
+                            let pinned = match (mask, acq, depth, tdiv, memory) {
+                                (9, AcqMode::Normal, 10_000, 200e-6, None) => Some((5e6, 10_000)),
+                                (9, AcqMode::Normal, 0, 200e-6, None) => Some((500e6, 1_000_000)),
+                                (8, AcqMode::Normal, 0, 200e-6, Some(_)) => Some((50e6, 100_000)),
+                                _ => None,
+                            };
+                            if let Some(pinned) = pinned {
+                                assert_eq!(own, pinned, "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::board::mho::test_own_memory(None);
+    assert!(differ > 0, "{differ} of {cases} cases where the model's choice differs");
+}
+
+/// The screen running on the inputs of `mask` (the fixture's vertical setting on each), triggered by the lowest of
+/// them, its request published by one step, and the owner for them (`native_record::owner`).
+fn screen_on(out: &HwShared, mask: u32) -> (Screen, Own) {
+    let source = mask.trailing_zeros() as usize;
+    crate::board::mho::test_own_hold(mask, source);
+    let mut s = unstepped(out, Kind::Edge);
+    let m = &mut s.ui.m;
+    let fixture = m.ch[FIXTURE_CHANNEL].clone();
+    for (c, k) in m.ch.iter_mut().enumerate() {
+        (k.probe, k.offset, k.vscale, k.on) = (fixture.probe, fixture.offset, fixture.vscale, mask & (1 << c) != 0);
+    }
+    m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
+    s.ui.step(0.02);
+    (s, super::native_record::owner(mask))
+}
+
+/// `line`'s answers as numbers.
+fn numbers(s: &mut Screen, line: &str) -> (f64, u64) {
+    let answer = String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, line)).unwrap();
+    let n: Vec<f64> = answer.trim().split(';').map(|x| x.parse().unwrap()).collect();
+    (n[n.len() - 2], n[n.len() - 1] as u64)
+}
+
+// Break it catches (G-ACQ-73): while running, a query after a setting (in its line, or in a later line before the
+// screen's next step) answered from the previous request's latest frame, which counts as current until that step
+// publishes the new request: Auto depth with High res stated at 5 MSa/s and 10k for the owner's 500 kSa/s and 1k one
+// input takes, Normal at 10k or Auto with Average at 500 kSa/s for their 5 MSa/s, or a depth above the unit's memory
+// limit (10M at a limit of 999999), or on four inputs Auto, 1k and 10k, at the frame's rate and depth (set apart from
+// the preview here, so stating it fails at the setting); the query moving the request; the request's preview stated
+// over a current frame of the request (only the frame can give its numbers), before a setting or once a frame of the
+// new request came; one input or layout only.
+#[test]
+fn a_query_after_a_setting_states_the_request_the_step_publishes() {
+    const QUERY: &str = ":ACQ:SRAT?;:ACQ:MDEP?";
+    const NORMAL: &str = ":ACQ:TYPE NORM;:ACQ:MDEP 10K";
+    const HRES: &str = ":ACQ:MDEP AUTO;:ACQ:TYPE HRES";
+    // four inputs cover Normal only (High res and Average are held to it, no change of the request): depths instead
+    const QUAD: u32 = 0b1111;
+    for (memory, masks, edits) in [
+        (
+            None,
+            &[0b0001, 0b0010, 0b0100, 0b1000, 0b1001, 0b0110][..],
+            vec![HRES, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", HRES, NORMAL],
+        ),
+        (Some([999_999; 3]), &[0b0001, 0b0010, 0b0100, 0b1000, 0b1001, 0b0110][..], vec![":ACQ:MDEP 10M", NORMAL]),
+        (None, &[QUAD][..], vec![":ACQ:MDEP AUTO", ":ACQ:MDEP 1K", NORMAL]),
+    ] {
+        // the screen's memory limit the owner's (the platform's limits are another model's in the tests)
+        let memory = memory.unwrap_or(oos_hal::model::Limits::standard().max_mem);
+        crate::board::mho::test_own_memory(Some(memory));
+        for &mask in masks {
+            for same_line in [true, false] {
+                let out: HwShared = Default::default();
+                let (mut s, mut o) = screen_on(&out, mask);
+                o.unit_limits.max_mem = memory;
+                let mut b = Board { mask: Some(mask), ready: 1, ..Default::default() };
+                let mut before = s.ui.shown_rate_depth();
+                for (k, &edit) in edits.iter().chain([&edits[0]]).enumerate() {
+                    let case = format!("{} {mask:#06b} {edit} same_line={same_line}", memory[0]);
+                    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{case}");
+                    s.ui.step(0.02);
+                    let frame = s.ui.src.hw_rate_depth().map(|(r, n)| (r, n as u64));
+                    assert_eq!(frame, Some(before), "{case}: the owner's frame of the request");
+                    assert_eq!(stated_rate_depth(&mut s), (before, before), "{case}: the latest frame");
+                    let marked = (before.0 / 2.0, before.1 / 2);
+                    lock(&out).frame.acq = (marked.0, marked.1 as usize);
+                    assert_eq!(stated_rate_depth(&mut s), (marked, marked), "{case}: the frame, not the preview");
+                    if k == edits.len() {
+                        break;
+                    }
+                    let after = if same_line {
+                        numbers(&mut s, &format!("{edit};{QUERY}"))
+                    } else {
+                        s.scpi_line(edit);
+                        numbers(&mut s, QUERY)
+                    };
+                    assert!(s.ui.src.hw_rate_depth().is_some(), "{case}: the previous request's frame still current");
+                    assert_ne!(after, marked, "{case}: not the previous request's frame");
+                    assert_ne!(after, before, "{case}: another rate and depth");
+                    let published = (s.ui.m.hw_stamp, lock(&out).mho_raw.revision);
+                    assert_eq!(stated_rate_depth(&mut s), (after, after), "{case}: asked again");
+                    assert_eq!((s.ui.m.hw_stamp, lock(&out).mho_raw.revision), published, "{case}: nothing moved");
+                    s.ui.step(0.02);
+                    assert!(lock(&out).mho_raw.revision > published.1, "{case}: a new request, published at the step");
+                    assert_eq!(stated_rate_depth(&mut s), (after, after), "{case}: after the step");
+                    if mask.count_ones() == 1 && edits.len() > 2 {
+                        let pinned = if edit == HRES { (500e3, 1000) } else { (5e6, 10_000) };
+                        assert_eq!(after, pinned, "{case}: one input alone");
+                    }
+                    before = after;
+                }
+            }
+        }
+    }
+    crate::board::mho::test_own_memory(None);
+}
+
+// Break it catches (G-ACQ-70): a remote session asking for the rate and depth in the line that changed the settings,
+// before the screen's step holds them, answered with the settings as edited instead of the request the owner then
+// takes: Average or High res chosen with Auto depth (the mode's entry takes 10k or 1k), a time base the depth does not
+// cover as it stands, a depth above the layout's limit; the alias warning at the model's 2 MHz for the owner's
+// 5 MSa/s, or shown in Peak, also in Peak as the holds leave it.
+#[test]
+fn a_query_in_the_editing_line_states_the_held_request() {
+    use crate::model::AcqMode;
+    const PAIR: u32 = 0b1001;
+    for (mask, edit, want) in [
+        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (5e6, 10_000)),
+        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e3, 1000)),
+        (PAIR, ":TIM:SCAL 5e-6", (500e6, 10_000)),
+        (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (50e3, 10_000)),
+    ] {
+        crate::board::mho::test_own_hold(mask, 0);
+        let shape = crate::board::mho::own_shape(mask, 0);
+        let out: HwShared = Default::default();
+        let mut s = unstepped(&out, Kind::Edge);
+        s.ui.m.ch[0].on = true;
+        s.ui.step(0.02);
+        let answer =
+            String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, &format!("{edit};:ACQ:SRAT?;:ACQ:MDEP?"))).unwrap();
+        let numbers: Vec<f64> = answer.trim().split(';').map(|x| x.parse().unwrap()).collect();
+        assert_eq!((numbers[0], numbers[1] as u64), want, "{edit}: before the step");
+        s.ui.step(0.02);
+        assert_eq!(preview_of(&owners_view(&out, shape), shape).0, want, "{edit}: the owner's request");
+        assert_eq!(stated_rate_depth(&mut s), (want, want), "{edit}: after the step");
+    }
+    // the alias warning: half the owner's rate below the layout's ADC rate, none in Peak
+    crate::board::mho::test_own_hold(PAIR, 0);
+    let out: HwShared = Default::default();
+    let mut s = unstepped(&out, Kind::Edge);
+    s.ui.m.ch[0].on = true;
+    s.ui.step(0.02);
+    assert_eq!(s.ui.m.srate_depth().0 / 2.0, 2e6, "the model's warning");
+    assert_eq!(s.ui.alias_above(), Some(2.5e6));
+    s.ui.m.acq = AcqMode::Peak;
+    assert_eq!(s.ui.alias_above(), None, "Peak");
+    // three inputs: Peak is held to Normal, which decimates
+    let quad = 0b1011;
+    crate::board::mho::test_own_hold(quad, 0);
+    let out: HwShared = Default::default();
+    let mut s = unstepped(&out, Kind::Edge);
+    s.ui.step(0.02);
+    s.ui.m.acq = AcqMode::Peak;
+    let v =
+        preview_of(&owners_view(&out, crate::board::mho::own_shape(quad, 0)), crate::board::mho::own_shape(quad, 0));
+    assert!(v.1.is_some(), "Normal decimates at 200 us/div");
+    assert_eq!(s.ui.alias_above(), v.1, "Peak as the holds leave it");
 }
 
 // Break it catches: an unseeded wait mistaken for the acknowledgement of a later STOP, or seeding releasing it.

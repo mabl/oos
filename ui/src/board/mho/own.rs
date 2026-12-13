@@ -333,6 +333,19 @@ fn requested_horizontal(shape: ff::AcquisitionShape, w: &Wanted) -> Result<ff::H
     Ok(h)
 }
 
+/// The view the owner takes for the request `w` (`effective`, `requested_horizontal`), refused above `ceiling` as
+/// `Own::requested_horizontal` refuses it; None where it arms nothing for `w` or refuses it.
+pub(super) fn preview(
+    shape: ff::AcquisitionShape,
+    w: &crate::board::Want,
+    ceiling: ff::DepthCeiling,
+) -> Option<ff::View> {
+    let a = effective(shape, w, 0, false)?;
+    let wanted = a.vertical?;
+    let h = requested_horizontal(a.shape, &wanted).ok()?;
+    a.shape.view_within(&h, wanted.processing, ceiling).ok()
+}
+
 /// Hands the frames of a capture armed in generation `revision` to the screen, numbered on from `seq`: each converted
 /// outside the lock (`frames`) and published under the lock in which its generation is checked (`sync`), so a request
 /// changed during the read or between two frames of a batch takes that frame and the rest of the batch out. The last
