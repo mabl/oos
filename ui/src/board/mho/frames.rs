@@ -25,6 +25,7 @@ pub(super) fn publish_locked(g: &mut crate::board::Shared, f: Frame, seq: u64, s
 /// `dropped`), the oldest beyond `QUEUE_MAX` left out under `QueueFull` and in `dropped` where the queue counts them
 /// (`Frame::queue_counts`), then the frame out of the intake: the queue holds it or a cause counts it.
 fn publish_counted(g: &mut crate::board::Shared, mut f: Frame, seq: u64, stamp: u64, c: &Counters) {
+    g.mho_raw.frame_revision = Some(g.mho_raw.revision);
     (f.seq, f.stamp) = (seq, stamp);
     c.acquire(1);
     g.decoded += 1;

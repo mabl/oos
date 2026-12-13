@@ -599,7 +599,9 @@ impl Ui {
             if !running && self.seen.running {
                 self.src.mho_stop_counted(self.m.hw_stamp);
             }
+            // a stored-reference or SIM session takes no live record: the own path stays held, nothing published
             hold || (!running && self.src.mho_counted_generation(self.m.hw_stamp))
+                || (self.record_mode() && self.src.mho_own())
         };
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());

@@ -548,6 +548,23 @@ The startup session owes cleanup from the first supply attempt until it publishe
 front-end or gear write retires the session. Failure cleanup requests a stop when the configured mapping is
 available, attempts both ADC and front-end supply requests and reports failures along with the original error.
 
+**The request and its generation.** The screen publishes its request after the settings are held to what the own
+path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A
+stored-reference or SIM session takes no live record and keeps the own path held. The screen and the owner derive
+the effective request from it with one function: the settings the owner would apply (the edge slope not for a pulse
+trigger), the sweep, the Single stamp, the Average clear and the position in whole samples of the requested view. At
+2 us/div and 1k points (20 ns a sample), -4.009 us is the same request as -4 us, so a waiting capture keeps waiting,
+and -4.02 us is a new one. Each change of the effective request, each release of STOP (also with the settings
+unchanged) and CLEAR advance a generation and remove the queued frames of the old one. The owner arms with the
+generation of its request and checks it again in the lock that publishes each frame of a capture, including each
+frame of a batch and the stopped record behind the last; a frame of an older generation is not published, the rest
+of its batch neither, and the owner stops the capture and arms anew. A Single counts as taken only in the generation
+of its frame. The rate and depth of the latest frame count only while its generation is current; the frame itself
+stays, as does the trace drawn last. STOP itself is no new generation: an edge capture read while STOP stays held is
+published for its final request, while a pulse or Average capture read across it is not, as before. A held owner
+answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
+stopped page read are still current after it.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's

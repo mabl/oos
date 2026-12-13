@@ -40,7 +40,6 @@
 //! the 20 MHz limit from the screen; the other time bases, depths and positions and the failure paths are not yet
 //! verified on hardware.
 
-use super::frames::publish_as;
 use super::retained;
 use crate::board::{lock, BasicStats, Frame, HwShared};
 use crate::model::Model;
@@ -144,11 +143,12 @@ impl Wanted {
 }
 
 /// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
-/// screen does not hold the start's yet, or CH4 is not on). `asked` gives None before the screen's first request. RUN
-/// releases STOP in the same lock that publishes the screen's request and moves its stamp (`Source::hw_hold`,
-/// `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the settings from before STOP.
+/// screen does not hold the start's yet, or CH4 is not on), with the generation of the request (`sync`). `asked` gives
+/// None while the screen has published no settings since the thread entered STOP (`Shared::want` emptied there): the
+/// screen releases STOP and publishes what changed in STOP under one lock (`Source::hw_hold`), and nothing is armed on
+/// the settings from before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Asked {
+pub(super) struct Asked {
     hold: bool,
     auto: bool,
     single: bool,
@@ -162,10 +162,13 @@ struct Asked {
     shape: ff::AcquisitionShape,
 }
 
+/// What a completed ordinary Single was taken for: its stamp, Average request and generation. A frame of it that a
+/// later generation took out of the queue (`sync`) completes nothing, so the owner arms that Single again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SingleArm {
     stamp: u64,
     average: Option<(u32, u64)>,
+    revision: u64,
 }
 
 impl Asked {
@@ -174,34 +177,56 @@ impl Asked {
     }
 
     fn single_arm(&self) -> Option<SingleArm> {
-        self.single.then(|| SingleArm { stamp: self.stamp, average: self.average_request() })
+        self.single.then(|| SingleArm { stamp: self.stamp, average: self.average_request(), revision: self.revision })
     }
 }
 
+/// The capture mask with the comparator the owner started on: what the owner and the screen both derive the effective
+/// request from (`Retained::shape`).
+fn request_shape(scope: ff::Scope, primary: ff::AnalogChannel) -> ff::AcquisitionShape {
+    scope.shape.with_trigger(primary).unwrap_or(scope.shape)
+}
+
+/// What the screen asks now, its generation brought up to date first (`sync`).
 fn asked(out: &HwShared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option<Asked> {
-    let g = lock(out);
+    let mut g = lock(out);
+    g.mho_raw.shape = Some(request_shape(scope, primary));
+    sync(&mut g);
     asked_locked(&g, scope, primary)
 }
 
 fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option<Asked> {
-    let channel = primary.index();
-    let grouped = scope.lanes() != 1;
-    let mut a = Asked {
-        hold: g.hold,
+    let shape = request_shape(scope, primary);
+    let revision = g.mho_raw.revision;
+    if g.hold {
+        return Some(Asked { hold: true, revision, ..unasked(g, shape) });
+    }
+    requested(g, shape).map(|a| Asked { revision, ..a })
+}
+
+fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
+    Asked {
+        hold: false,
         auto: false,
         single: false,
         holdoff: Ok(ff::HOLDOFF_FS),
         average_clear: 0,
-        stamp: g.stamp,
-        revision: g.mho_raw.revision,
+        stamp: 0,
+        revision: 0,
         software_trigger: g.mho_raw.average_software_trigger,
         vertical: None,
         others: [None; 4],
-        shape: scope.shape,
-    };
-    if g.hold {
-        return Some(a);
+        shape,
     }
+}
+
+/// The request as the owner takes it, without STOP and the generation: each input's position in whole samples of its
+/// view (`requested_horizontal`), so that a position within the same sample is the same request.
+fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<Asked> {
+    let primary = shape.trigger();
+    let channel = primary.index();
+    let grouped = shape.lanes() != 1;
+    let mut a = unasked(g, shape);
     let w = g.want.as_ref()?;
     if w.own_seeded && w.trig.pulse.is_some() && ((!grouped && w.trig.ch != channel + 1) || w.la.is_some()) {
         return None;
@@ -209,11 +234,13 @@ fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogC
     let want = |channel: usize| {
         w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| {
             let source = !grouped || c.ch == w.trig.ch;
-            Wanted {
+            let pulse = if source { w.trig.pulse } else { None };
+            let wanted = Wanted {
                 processing: w.processing,
-                slope: w.trig.slope,
+                // The edge slope is not part of a pulse trigger (`Wanted::trigger`).
+                slope: if pulse.is_some() { Slope::Rising } else { w.trig.slope },
                 filter: if source { w.trig.filter } else { ff::EdgeFilter::default() },
-                pulse: if source { w.trig.pulse } else { None },
+                pulse,
                 scale_nv: ff::grid_key(c.scale),
                 offset_nv: super::screen_nv(c.vertical.offset),
                 level_nv: super::screen_nv(if source { w.trig.level / c.probe } else { -c.vertical.offset }),
@@ -232,27 +259,103 @@ fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogC
                 timebase_fs: ff::timebase_key(w.tdiv),
                 depth: w.depth.map(|d| d.1),
                 delay_fs: (w.delay * 1e15).round() as i64,
-            }
+            };
+            let delay_fs = requested_horizontal(shape, &wanted).map_or(wanted.delay_fs, |h| h.delay_fs);
+            Wanted { delay_fs, ..wanted }
         })
     };
     (a.auto, a.single, a.vertical) = (w.auto, w.single, want(channel));
     if w.own_seeded && a.vertical.is_none() {
         return None;
     }
+    if w.single {
+        a.stamp = g.stamp;
+    }
     a.holdoff = super::own_holdoff(w.holdoff);
     if w.processing.average_count().is_some() {
         a.average_clear = w.average_clear;
     }
     if grouped && w.own_seeded {
-        a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
-        if w.chans.len() != scope.mask().count_ones() as usize || a.vertical.is_none() || w.la.is_some() {
+        a.shape = shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
+        if w.chans.len() != shape.mask().count_ones() as usize || a.vertical.is_none() || w.la.is_some() {
             return None;
         }
-        for (_, c) in scope.shape.active().filter(|(_, c)| *c != primary) {
+        for (_, c) in shape.active().filter(|(_, c)| *c != primary) {
             a.others[c.index()] = Some(want(c.index())?);
         }
     }
     Some(a)
+}
+
+/// The horizontal setting `w` asks for, with the position in whole sample periods of its view (the screen's binary32
+/// seconds are not exact), which `view` covers.
+fn requested_horizontal(shape: ff::AcquisitionShape, w: &Wanted) -> Result<ff::Horizontal, String> {
+    let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
+    let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
+    let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
+    let dt = shape.view(&h, w.processing)?.dt;
+    let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
+    shape.view(&h, w.processing)?;
+    Ok(h)
+}
+
+/// Hands the frames of a capture armed in generation `revision` to the screen, numbered on from `seq`: each converted
+/// outside the lock (`frames`) and published under the lock in which its generation is checked (`sync`), so a request
+/// changed during the read or between two frames of a batch takes that frame and the rest of the batch out. The last
+/// frame's lock also sets the stopped record behind it (`Own::retained`, for its number). Whether every frame was
+/// published.
+fn commit(
+    out: &HwShared,
+    seq: &mut u64,
+    (revision, stamp): (u64, u64),
+    frames: impl ExactSizeIterator<Item = Frame>,
+    record: Option<retained::Record>,
+) -> bool {
+    let last = *seq + frames.len() as u64;
+    let mut record = Some(record);
+    for frame in frames {
+        let mut g = lock(out);
+        sync(&mut g);
+        if g.mho_raw.revision != revision {
+            return false;
+        }
+        *seq += 1;
+        super::frames::publish_locked(&mut g, frame, *seq, stamp);
+        if *seq == last {
+            g.mho_raw.record = record.take().flatten();
+        }
+    }
+    true
+}
+
+/// Advances the generation of the request (`Retained::revision`, `advance`) when what the owner would acquire changed
+/// since the last look (`requested`). The owner and the screen call it under the lock in which they read or wrote the request, so both see one
+/// generation. Nothing changes while the screen holds STOP: arming is suspended, and the release publishes the
+/// request first. Before the owner's first look (`Retained::shape`) there is nothing to compare, and no frame.
+pub(super) fn sync(g: &mut crate::board::Shared) {
+    let Some(shape) = g.mho_raw.shape else { return };
+    if g.hold {
+        return;
+    }
+    let request = requested(g, shape);
+    if request == g.mho_raw.request {
+        return;
+    }
+    g.mho_raw.request = request;
+    advance(g);
+}
+
+/// A new generation of the request whatever it asks: a changed request (`sync`), the release of STOP (a new
+/// acquisition also with the settings unchanged) and CLEAR. Takes the frames of the old one out of the queue, counted
+/// as dropped; a counted Average result of the current stamp among them ends its shot as its consumer would
+/// (`Retained::average_abort`). A capture armed before it publishes nothing (`commit`).
+pub(super) fn advance(g: &mut crate::board::Shared) {
+    g.mho_raw.revision += 1;
+    let stamp = g.stamp;
+    if g.queue.iter().any(|f| f.stamp == stamp && f.own_average.is_some_and(|(_, _, updates)| updates.is_some())) {
+        g.mho_raw.average_abort = Some(stamp);
+    }
+    g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
 }
 
 /// What one pass of the loop did.
@@ -460,14 +563,7 @@ impl Own {
     }
 
     fn requested_horizontal(&self, w: &Wanted) -> Result<ff::Horizontal, String> {
-        let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
-        let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
-        let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-        let shape = self.scope().shape;
-        let dt = shape.view(&h, w.processing)?.dt;
-        let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
-        shape.view(&h, w.processing)?;
-        Ok(h)
+        requested_horizontal(self.scope().shape, w)
     }
 
     fn follow_group(
@@ -656,33 +752,12 @@ impl Own {
         Ok(())
     }
 
-    /// Whether what the screen asks now (`a`) differs on the board from `now`, the request the capture was armed for:
-    /// STOP, the sweep or SINGLE, the probe ratio, or a setting the board would take otherwise (`target`: the vertical
-    /// setting and the horizontal setting in whole samples), a refused one included. A position within the same sample
-    /// is no change, so it does not stop a capture that waits for its trigger.
+    /// Whether what the screen asks now (`a`) differs from `now`, the request the capture was armed for: STOP, or
+    /// another generation of the request (`sync`: the sweep, SINGLE, the probe ratio, a setting the board would take
+    /// otherwise, a refused one included). A position within the same sample is the same request, so it does not stop
+    /// a capture that waits for its trigger.
     fn changed(&self, a: Option<Asked>, now: &Asked) -> bool {
-        let Some(a) = a else { return true };
-        if a == *now {
-            return false;
-        }
-        if (a.hold, a.auto, a.single, a.holdoff, a.average_clear)
-            != (now.hold, now.auto, now.single, now.holdoff, now.average_clear)
-            || (now.single && a.stamp != now.stamp)
-        {
-            return true;
-        }
-        let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
-        let verticals = |a: Asked| a.others.map(|w| w.map(only_vertical));
-        if self.scope().lanes() != 1 && (a.shape, verticals(a)) != (now.shape, verticals(*now)) {
-            return true;
-        }
-        match (a.vertical, now.vertical) {
-            (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => (p.0, p.2, x.trigger(), x.processing) != (q.0, q.2, y.trigger(), y.processing),
-                _ => true,
-            },
-            _ => true,
-        }
+        a.is_none_or(|a| (a.hold, a.revision) != (now.hold, now.revision))
     }
 
     /// The stop sequence, once, when a capture or its playback was started since the last.
@@ -712,7 +787,8 @@ impl Own {
         Ok(())
     }
 
-    fn retain(&self, out: &HwShared, slot: u32) {
+    /// The stopped record that can back pages of the capture whose last frame is `seq`, ending at `slot`.
+    fn retained(&self, seq: u64, slot: u32) -> Option<retained::Record> {
         let v = self.view;
         let scale =
             |s: ff::Settings, probe: f64| (s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9);
@@ -721,16 +797,31 @@ impl Own {
             let (settings, probe) = self.channel_state(ch.index());
             scales[ch.index()] = Some(scale(settings, probe));
         }
-        lock(out).mho_raw.record = (v.peak() || (v.processing == ff::Processing::Normal && v.depth > 1_000_000))
-            .then_some(retained::Record {
-                seq: self.seq,
-                slot,
-                depth: v.depth,
-                dt: v.dt as f64 / 1e15,
-                t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
-                shape: self.scope().shape,
-                scale: scales,
-            });
+        (v.peak() || (v.processing == ff::Processing::Normal && v.depth > 1_000_000)).then_some(retained::Record {
+            seq,
+            slot,
+            depth: v.depth,
+            dt: v.dt as f64 / 1e15,
+            t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
+            shape: self.scope().shape,
+            scale: scales,
+        })
+    }
+
+    /// STOP: nothing armed, a stopped page served, the final request answered and the request withdrawn. A page read
+    /// blocks: the screen may have released STOP, published its request or asked for another final frame meanwhile, so
+    /// only the hold and final request seen before it are answered.
+    fn held(&mut self, io: &mut impl ff::Io, out: &HwShared) -> Result<Pass, String> {
+        self.idle(io);
+        let final_req = lock(out).final_req;
+        self.serve_page(io, out)?;
+        let mut g = lock(out);
+        if g.hold && g.final_req == final_req {
+            g.final_ack = final_req;
+            crate::wave::withdraw_hw(&mut g);
+        }
+        self.single_done = None;
+        Ok(Pass::Held)
     }
 
     fn serve_page(&mut self, io: &mut impl ff::Io, out: &HwShared) -> Result<(), String> {
@@ -810,12 +901,7 @@ impl Own {
             return Ok(Pass::Held);
         };
         if now.hold {
-            self.idle(io);
-            self.serve_page(io, out)?;
-            let mut g = lock(out);
-            g.final_ack = g.final_req;
-            self.single_done = None;
-            return Ok(Pass::Held);
+            return self.held(io, out);
         }
         let single_arm = now.single_arm();
         if now.single && self.counted_consumed.is_some_and(|generation| now.stamp <= generation) {
@@ -878,11 +964,13 @@ impl Own {
         let after = capture_settings(self);
         let stamp = {
             let mut g = lock(out);
+            sync(&mut g);
             if before != after || g.mho_raw.record.is_some_and(|r| range.contains(r.slot)) {
                 g.mho_raw.record = None;
             }
-            now.stamp
+            (g.mho_raw.revision == now.revision).then_some(g.stamp)
         };
+        let Some(stamp) = stamp else { return Ok(Pass::Rearm) };
         self.session.arm(io, range)?;
         let t0 = io.now_us();
         let n = loop {
@@ -919,17 +1007,24 @@ impl Own {
         }
         let range = range.prefix(n)?;
         let got = self.session.armed()?.read(io, n)?;
+        // STOP during the read takes an Average or pulse capture out; another request takes any capture out (`commit`).
         if (average || self.session.pulse_active()) && self.changed(asked(out, self.scope(), self.primary), &now) {
             self.idle(io);
             return Ok(Pass::Rearm);
         }
-        for f in &got {
-            self.seq += 1;
+        let mut seq = self.seq;
+        let record = self.retained(seq + got.len() as u64, range.end());
+        let frames = got.iter().map(|f| {
             let mut frame = self.screen_frame(f);
             frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear, None));
-            publish_as(out, frame, self.seq, stamp);
+            frame
+        });
+        let published = commit(out, &mut seq, (now.revision, stamp), frames, record);
+        self.seq = seq;
+        if !published {
+            self.idle(io);
+            return Ok(Pass::Rearm);
         }
-        self.retain(out, range.end());
         if now.single {
             self.single_done = single_arm;
             self.idle(io);
@@ -1327,6 +1422,8 @@ fn io_sleep(us: u64) {
 
 #[cfg(test)]
 mod tests {
+    mod requests;
+
     const FIXTURE_CHANNEL: usize = 3;
     const FIXTURE_MASK: u32 = 1 << FIXTURE_CHANNEL;
     const PAIR_MASK: u32 = 1 | FIXTURE_MASK;
@@ -2659,12 +2756,12 @@ mod tests {
         assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
         lock(&out).hold = true;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
-        assert!(lock(&out).want.is_some(), "STOP leaves the screen's request to its one writer, `wave::publish_hw`");
-        // RUN releases STOP in the lock that publishes the screen's request and moves its stamp (`Source::hw_hold`)
-        {
-            let mut g = lock(&out);
-            (g.hold, g.stamp, g.want) = (false, g.stamp + 1, Some(want(false, true)));
-        }
+        assert!(lock(&out).want.is_none(), "STOP empties what the screen asked");
+        lock(&out).hold = false;
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "released, nothing published yet");
+        assert_eq!(b.log.len(), n, "nothing armed on the settings from before STOP");
+        lock(&out).want = Some(want(false, true));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
     }

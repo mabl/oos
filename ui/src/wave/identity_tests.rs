@@ -90,7 +90,7 @@ fn only_publish_hw_writes_the_acquisition_identity() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     walk(&src, &mut files);
-    // the folders of the modules declared `#[cfg(test)] mod name;`: the file `name.rs` and its children in `name/`
+    // The folders of test modules, including the children in `name/` of an inline `#[cfg(test)] mod name {`.
     let mut test_only = Vec::new();
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
@@ -99,7 +99,9 @@ fn only_publish_hw_writes_the_acquisition_identity() {
             _ => f.with_extension(""),
         };
         for w in text.lines().collect::<Vec<_>>().windows(2) {
-            if let Some(n) = w[1].trim().strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+            if let Some(n) =
+                w[1].trim().strip_prefix("mod ").and_then(|r| r.strip_suffix(';').or_else(|| r.strip_suffix(" {")))
+            {
                 if w[0].trim() == "#[cfg(test)]" {
                     test_only.push(dir.join(n));
                 }

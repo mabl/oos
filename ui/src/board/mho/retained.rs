@@ -33,7 +33,16 @@ pub(crate) struct Retained {
     pub inflight: bool,
     pub record: Option<Record>,
     pub page: Option<Page>,
+    /// The generation of the effective request: advanced, and the queue emptied, whenever what the owner would
+    /// acquire changes (`own::sync`); the owner publishes a frame only while the generation of its arm is current.
     pub revision: u64,
+    /// The owner's capture mask with its starting comparator, for the screen's `own::sync`.
+    pub shape: Option<oos_hal::mho::first_frame::AcquisitionShape>,
+    /// The effective request of `revision`.
+    #[cfg(target_os = "linux")]
+    pub(super) request: Option<super::own::Asked>,
+    /// The generation `Shared::frame` was published in; its rate and depth describe the request only while current.
+    pub frame_revision: Option<u64>,
     /// Single stamp, completed updates, requested updates.
     pub average_progress: Option<(u64, u32, u32)>,
     pub average_abort: Option<u64>,

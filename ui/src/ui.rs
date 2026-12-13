@@ -965,6 +965,7 @@ impl Ui {
     /// waveforms, persistence / colour-grade maps, averaging, measurements and their statistics, mask counts and
     /// search marks start over; in STOP the screen stays empty until the next acquisition (RUN draws again at once).
     fn clear_display(&mut self) {
+        self.hw_avg_restart();
         self.src.hw_clear(&mut self.m);
         if self.src.is_hw() {
             if let Some(pipe) = crate::drawpipe::pipe() {
@@ -988,7 +989,6 @@ impl Ui {
         self.clear_measurement_statistics();
         self.mask_counts_reset();
         (self.zone_trig.drops, self.zone_trig.clear) = (0, self.zone_trig.clear + 1);
-        self.hw_avg_restart();
         self.toast("Display cleared");
     }
 

@@ -470,6 +470,23 @@ impl Board for Mho {
     }
 }
 
+/// The own path's generation after the screen wrote its request under the shared lock (`own::sync`); nothing where
+/// no own path runs.
+pub(crate) fn sync_own(g: &mut super::Shared) {
+    #[cfg(target_os = "linux")]
+    own::sync(g);
+    #[cfg(not(target_os = "linux"))]
+    let _ = g;
+}
+
+/// A new generation of the own path's request whatever it asks (`own::advance`): the release of STOP and CLEAR.
+pub(crate) fn advance_own(g: &mut super::Shared) {
+    #[cfg(target_os = "linux")]
+    own::advance(g);
+    #[cfg(not(target_os = "linux"))]
+    let _ = g;
+}
+
 /// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
 pub(crate) fn own_seeded() -> bool {
     #[cfg(test)]
