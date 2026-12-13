@@ -98,6 +98,8 @@ pub struct Analog {
     pub profile: &'static Profile,
     /// the inputs a selection may use: never more than the profile's
     pub channels: usize,
+    /// the built-in generators the unit's capabilities allow (`model::Caps::generators`, settled)
+    pub generators: usize,
     pub policy: LimitsPolicy,
     pub proof: Proof,
 }
@@ -131,6 +133,21 @@ impl Analog {
             ));
         }
         self.fit(shape).map(|_| ())
+    }
+
+    /// A recording of the stock system (a snapshot of `model` set up on input `channel`, 1 to 4) may drive this unit:
+    /// the same model and an input the unit has. A recording of another model or input is never replayed.
+    pub fn check_recording(&self, model: &str, channel: usize) -> Result<(), String> {
+        if !model.trim().eq_ignore_ascii_case(self.name()) {
+            return Err(format!("the recording is of an {:?}, this unit is an {}", model, self.name()));
+        }
+        if channel == 0 || channel > self.channels {
+            return Err(format!(
+                "the recording's CH{} is not an input of this unit ({} inputs)",
+                channel, self.channels
+            ));
+        }
+        Ok(())
     }
 
     /// One line for a report: the model, its proof, inputs, selector and limits policy.
@@ -189,7 +206,8 @@ pub fn resolve(p: &Platform, purpose: Purpose) -> Result<Analog, String> {
             Source::Forced => Proof::Forced,
             Source::Assumed => Proof::Assumed,
         };
-        return Ok(Analog { profile, channels: p.caps.channels.min(profile.channels), policy, proof });
+        let channels = p.caps.channels.min(profile.channels);
+        return Ok(Analog { profile, channels, generators: p.caps.generators, policy, proof });
     }
     let Some(named) = p.vendor_model.as_deref() else {
         return Err("the model is not read from the unit's vendor.bin; --model and model = are no proof of it".into());
@@ -204,7 +222,8 @@ pub fn resolve(p: &Platform, purpose: Purpose) -> Result<Analog, String> {
             q.name, profile.name
         ));
     }
-    Ok(Analog { profile, channels: p.caps.channels.min(profile.channels), policy, proof: Proof::Vendor })
+    let channels = p.caps.channels.min(profile.channels);
+    Ok(Analog { profile, channels, generators: p.caps.generators, policy, proof: Proof::Vendor })
 }
 
 /// The identity an offline plan takes (`mho-start --own --plan`): the model named or vendor.bin's, a label too, but
@@ -479,5 +498,19 @@ mod tests {
         assert!(Platform::detect_sources(&dir, &missing, true, None).faults.iter().any(|f| f.starts_with(&missing)));
         assert!(!Platform::detect_sources(&dir, &missing, false, None).faults.iter().any(|f| f.starts_with(&missing)));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Break it catches: a recording of the stock system replayed on another model, on an input the unit lacks, or
+    // its generator link set up where the unit's capabilities have no generator.
+    #[test]
+    fn a_recording_drives_only_its_own_model_and_inputs() {
+        let a = acquire(&build(Some("MHO984"), Some("channels = 2\nafg = no\n"), None, None)).unwrap();
+        assert_eq!(a.check_recording("MHO984", 2), Ok(()));
+        assert_eq!(a.check_recording("mho984 ", 1), Ok(()));
+        assert!(a.check_recording("MHO954", 1).unwrap_err().contains("of an \"MHO954\""));
+        assert!(a.check_recording("MHO984", 3).unwrap_err().contains("CH3 is not an input"));
+        assert!(a.check_recording("MHO984", 0).is_err());
+        assert_eq!(a.generators, 0, "afg = no in the image");
+        assert_eq!(acquire(&build(Some("MHO984"), None, None, None)).map(|a| a.generators), Ok(2));
     }
 }

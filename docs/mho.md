@@ -465,6 +465,11 @@ given `--model`, `--limits` or `--cal` twice or as `--model=NAME`. Memory limits
 1,000 points. A missing optional file is not a fault. Offline plans allow other paths but reject malformed limits.
 The demo still runs with warnings.
 
+The start from the unit's own snapshot (`oos-fpgad mho-start --snapshot`) and the screen's runs on it (`oos-ui --hw`
+without `--mho-own`, `--fpga-live`) take the same check before the board's lock, and replay a snapshot only of this
+unit's model and of an input it has; a settings file of another model is refused with it. A capture that writes the
+generators' words, and the screen's set-up of the generators' link, need generators in the unit's capabilities.
+
 The inputs are the fewest of the vendor's profile, the model in effect and every `channels =` line of the image's
 `/etc/oos/limits.conf` and of `/oos/limits.conf`, whatever their order: a restriction narrows, no file widens. The
 screen restores a setup onto these inputs.

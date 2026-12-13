@@ -394,7 +394,10 @@ fn base_plan(st: &Settings, w: &super::Want, chans: &[(usize, f64)], fast: bool)
 /// What the thread starts from: the snapshot, the recording of the stock settings (None without one or when it cannot
 /// be read: the board stays at the snapshot's setting), the register window and the read-out stream. None, with the
 /// reason in the status line, when one of the others is missing.
-fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>, Bar1, std::fs::File)> {
+fn open(
+    analog: &oos_hal::mho::identity::Analog,
+    status: &dyn Fn(String),
+) -> Option<(snapshot::Snapshot, Option<Settings>, Bar1, std::fs::File)> {
     let s = match std::fs::read_to_string(SNAPSHOT)
         .map_err(|e| e.to_string())
         .and_then(|t| snapshot::Snapshot::parse(&t))
@@ -413,10 +416,20 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
         }
         None => None,
     };
-    // 50 ohm at every scale, recorded on its own (`mho-settings.py --fifty-only`): its 50 ohm settings join the others
+    if let Err(e) = recording_allowed(analog, &s, settings.as_ref()) {
+        status(format!("MHO900: the snapshot is not replayed: {}", e));
+        return None;
+    }
+    // Check the separate settings before merging: the merge loses their model.
     if let (Some(st), Some(t)) = (settings.as_mut(), std::fs::read_to_string(FIFTY).ok()) {
         match Settings::parse(&t) {
-            Ok(f) => st.list.extend(f.list.into_iter().filter(|x| x.name.contains("_impedance=FIFTy"))),
+            Ok(f) => {
+                if let Err(e) = settings_allowed(analog, FIFTY, &f) {
+                    status(e);
+                    return None;
+                }
+                st.list.extend(f.list.into_iter().filter(|x| x.name.contains("_impedance=FIFTy")));
+            }
             Err(e) => status(format!("{}: {}; 50 ohm as {} has it", FIFTY, e, SETTINGS)),
         }
     }
@@ -553,13 +566,35 @@ fn with_afe(settings: Option<Settings>, status: &dyn Fn(String)) -> (Option<Sett
     }
 }
 
+/// The unit's own snapshot `s` and its settings file may drive this unit (`identity::Analog::check_recording`): its
+/// model and input; settings recorded on another model are refused with it.
+fn recording_allowed(
+    analog: &oos_hal::mho::identity::Analog,
+    s: &snapshot::Snapshot,
+    settings: Option<&Settings>,
+) -> Result<(), String> {
+    analog.check_recording(&s.model, s.channel)?;
+    settings.map_or(Ok(()), |st| settings_allowed(analog, SETTINGS, st))
+}
+
+fn settings_allowed(analog: &oos_hal::mho::identity::Analog, file: &str, st: &Settings) -> Result<(), String> {
+    if !st.model.trim().eq_ignore_ascii_case(analog.name()) {
+        return Err(format!("{}: recorded model {:?} does not match {}", file, st.model, analog.name()));
+    }
+    Ok(())
+}
+
 fn run(out: &HwShared) {
     let status = |s: String| {
         eprintln!("oos-ui mho: {}", s);
         lock(out).status = s;
     };
+    let analog = match oos_hal::mho::identity::live() {
+        Ok(a) => a,
+        Err(e) => return status(format!("MHO900: no acquisition: the unit's identity: {}", e)),
+    };
     let Some(_lock) = super::board_lock(&status) else { return };
-    let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
+    let Some((s, settings, mut bar, mut c2h)) = open(&analog, &status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
     let mut sh = s.shadows();
     if std::path::Path::new(S1000_STOCK).exists() {
@@ -607,7 +642,9 @@ fn run(out: &HwShared) {
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
     let mut show = false;
     let mut units = units::Units::default();
-    units.start(&s.fpga);
+    if analog.generators > 0 {
+        units.start(&s.fpga);
+    }
     // roll (`roll`): the ring, and the TPU's sweep words before roll set its own
     let (mut ring, mut tpu_before): (Option<roll::Ring>, Option<[u32; 3]>) = (None, None);
     let mut la_was = None;
@@ -1459,6 +1496,29 @@ mod tests {
         let a = asked(&out).unwrap();
         assert_eq!((a.screen, a.roll, a.stamp), (w, true, 5));
         assert_eq!(lock(&out).final_ack, 4, "only a hold answers the STOP's request");
+    }
+
+    // Break it catches: a snapshot or settings file of another model, or a snapshot of an input the unit lacks,
+    // replayed by the screen.
+    #[test]
+    fn only_the_units_own_recording_is_replayed() {
+        use oos_hal::mho::identity;
+        let a = identity::Analog {
+            profile: identity::profile("MHO984").unwrap(),
+            channels: 2,
+            generators: 2,
+            policy: oos_hal::model::LimitsPolicy::Model,
+            proof: identity::Proof::Vendor,
+        };
+        let s = |model: &str, channel| snapshot::Snapshot { model: model.into(), channel, ..Default::default() };
+        let st = |model: &str| Settings { model: model.into(), list: Vec::new() };
+        assert_eq!(recording_allowed(&a, &s("MHO984", 2), None), Ok(()));
+        assert_eq!(recording_allowed(&a, &s("MHO984", 1), Some(&st("MHO984"))), Ok(()));
+        assert!(recording_allowed(&a, &s("MHO984", 1), Some(&st(""))).is_err());
+        assert!(settings_allowed(&a, FIFTY, &st("MHO954")).unwrap_err().contains(FIFTY));
+        assert!(recording_allowed(&a, &s("MHO98", 1), None).unwrap_err().contains("MHO98"));
+        assert!(recording_allowed(&a, &s("MHO984", 3), None).unwrap_err().contains("CH3 is not an input"));
+        assert!(recording_allowed(&a, &s("MHO984", 1), Some(&st("MHO954"))).unwrap_err().contains("MHO954"));
     }
 
     // Break it catches: the trace on another channel than the one measured, volts off by the scale or the probe,

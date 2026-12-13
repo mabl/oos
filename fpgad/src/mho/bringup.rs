@@ -1889,6 +1889,7 @@ mod tests {
         let model = |name: &str| identity::Analog {
             profile: identity::profile(name).unwrap(),
             channels: 4,
+            generators: 2,
             policy: oos_hal::model::LimitsPolicy::Model,
             proof: identity::Proof::Vendor,
         };

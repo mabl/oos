@@ -16,6 +16,9 @@ Changed:
 - On the MHO900, an acquisition refuses identity inputs from places other than the unit's own (`OOS_CAL_DIR`,
   `OOS_DNA_LOG`, oos-ui's `--cal`, another `--limits` file), unreadable or malformed ones, and a missing explicit
   `--limits` file, instead of passing over them with a warning ([MHO900](docs/mho.md#model-identity)).
+- On the MHO900, the start from the unit's own snapshot and the screen's runs on it take the same identity check
+  and replay a snapshot only of the unit's model and inputs; they set up no generator link on a unit without
+  generators ([MHO900](docs/mho.md#model-identity)).
 - On the MHO900, the screen takes the own start's hand-over only for the model, model selector and inputs it
   resolves for the unit itself; otherwise it stops with the usual cleanup
   ([MHO900 acquisition](docs/protocols/mho-acquisition.md)).

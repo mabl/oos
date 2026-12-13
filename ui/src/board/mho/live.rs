@@ -24,6 +24,11 @@ pub(super) fn spawn(file: String, n: u32, period_ms: u64) -> LiveShared {
             eprintln!("oos-ui mho-live: {}", s);
             lock(&out).2 = s;
         };
+        // only on the unit the snapshot is of (`identity::live`), checked before the board's lock
+        let analog = match oos_hal::mho::identity::live() {
+            Ok(a) => a,
+            Err(e) => return status(format!("no acquisition: the unit's identity: {}", e)),
+        };
         // one driver of the board at a time, held for the loop's life (`oos_hal::mho::lock`)
         let Some(_lock) = super::board_lock(&status) else { return };
         let s =
@@ -32,6 +37,9 @@ pub(super) fn spawn(file: String, n: u32, period_ms: u64) -> LiveShared {
                 Ok(s) => s,
                 Err(e) => return status(format!("{}: {}", file, e)),
             };
+        if let Err(e) = analog.check_recording(&s.model, s.channel) {
+            return status(format!("{}: not replayed: {}", file, e));
+        }
         let mut bar = match Bar1::open_len(acq::WINDOW_USED) {
             Ok(b) => b,
             Err(e) => return status(format!("{}: {} (oos-fpgad mho-start first)", acq::BAR_DEVICE, e)),

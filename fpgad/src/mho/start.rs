@@ -16,7 +16,7 @@ use oos_hal::dho::gpio::Line;
 use oos_hal::dho::scu;
 use oos_hal::mho::recipe::{self, Item};
 use oos_hal::mho::snapshot::{self as snap, Levels, Snapshot, Step};
-use oos_hal::mho::{acq, bringup as b};
+use oos_hal::mho::{acq, bringup as b, identity};
 use std::time::{Duration, Instant};
 
 /// Where the snapshot is looked for when `--snapshot` is not given.
@@ -120,13 +120,7 @@ pub(super) fn run(args: &[String]) -> i32 {
         capture.len(),
         items.as_ref().map_or("none".into(), |r| { format!("{} lines", r.len()) })
     );
-    // the capture is replayed as recorded, the generators' words with it: say so, as the start then sets them up too
-    let gen = capture.iter().filter(|st| matches!(st, Step::Wr(a, _) if snap::generators(*a))).count();
-    println!(
-        "mho-start: capture: {} of its steps write the generators' words (their DAC link block, 0x2003c, 0x10120){}",
-        gen,
-        if gen > 0 { "; a copy of the capture without them (--capture) starts the ADCs without the link" } else { "" }
-    );
+    let gen = generator_words(&capture);
     if args.iter().any(|a| a == "--dry") {
         for (name, steps) in &plan {
             for st in steps {
@@ -140,6 +134,10 @@ pub(super) fn run(args: &[String]) -> i32 {
             println!("recipe {:?}", it);
         }
         return 0;
+    }
+    if let Err(e) = replay_allowed(identity::live(), &s, gen) {
+        println!("RESULT: refused: {}; nothing switched on", e);
+        return 2;
     }
     if !args.iter().any(|a| a == "--yes") {
         println!(
@@ -187,6 +185,30 @@ pub(super) fn run(args: &[String]) -> i32 {
     println!("---- diagnostics");
     let found = diagnose(&mut bar, &afe, &s, &plan, n);
     verdict(first, from_recipe.or(found), s.channel)
+}
+
+/// How many steps of the capture write the generators' words, said: the capture is replayed as recorded, those words
+/// with it, so the start then sets the generators up too.
+fn generator_words(capture: &[Step]) -> usize {
+    let gen = capture.iter().filter(|st| matches!(st, Step::Wr(a, _) if snap::generators(*a))).count();
+    println!(
+        "mho-start: capture: {} of its steps write the generators' words (their DAC link block, 0x2003c, 0x10120){}",
+        gen,
+        if gen > 0 { "; a copy of the capture without them (--capture) starts the ADCs without the link" } else { "" }
+    );
+    gen
+}
+
+/// The snapshot `s`, with a capture that writes `gen` of the generators' words, may be replayed on the unit whose
+/// identity is `analog` (`identity::live`, checked before the lock): its model and input, and generators where it
+/// writes theirs.
+fn replay_allowed(analog: Result<identity::Analog, String>, s: &Snapshot, gen: usize) -> Result<(), String> {
+    let analog = analog.map_err(|e| format!("the unit's identity: {}", e))?;
+    analog.check_recording(&s.model, s.channel)?;
+    if gen > 0 && analog.generators == 0 {
+        return Err("the capture writes the generators' words, and this unit has no generator".into());
+    }
+    Ok(())
 }
 
 /// The register window after the bring-up, with the FPGA's version, once `gate` passed; Err the RESULT line.
@@ -681,6 +703,27 @@ impl Afe {
 mod tests {
     use super::*;
     use oos_hal::dho::bus::Recorder;
+
+    // Break it catches: the snapshot's replay on a unit whose identity is not authorized, on another model or input,
+    // or a capture's generator words written on a unit without generators.
+    #[test]
+    fn a_snapshot_is_replayed_only_on_its_own_authorized_unit() {
+        let analog = |channels, generators| identity::Analog {
+            profile: identity::profile("MHO984").unwrap(),
+            channels,
+            generators,
+            policy: oos_hal::model::LimitsPolicy::Model,
+            proof: identity::Proof::Vendor,
+        };
+        let s = |model: &str, channel| Snapshot { model: model.into(), channel, ..Snapshot::default() };
+        assert_eq!(replay_allowed(Ok(analog(4, 2)), &s("MHO984", 4), 3), Ok(()));
+        assert_eq!(replay_allowed(Ok(analog(4, 0)), &s("MHO984", 4), 0), Ok(()));
+        let e = replay_allowed(Err("not read from the unit's vendor.bin".into()), &s("MHO984", 1), 0).unwrap_err();
+        assert!(e.starts_with("the unit's identity: not read"), "{e}");
+        assert!(replay_allowed(Ok(analog(4, 2)), &s("MHO954", 1), 0).unwrap_err().contains("MHO954"));
+        assert!(replay_allowed(Ok(analog(2, 2)), &s("MHO984", 4), 0).unwrap_err().contains("CH4 is not an input"));
+        assert!(replay_allowed(Ok(analog(4, 0)), &s("MHO984", 4), 1).unwrap_err().contains("no generator"));
+    }
 
     fn meter(count: u32) -> Recorder {
         let mut bus = Recorder::default();

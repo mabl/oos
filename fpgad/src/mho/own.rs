@@ -738,6 +738,7 @@ mod tests {
         let four = identity::Analog {
             profile: identity::profile("MHO984").unwrap(),
             channels: 4,
+            generators: 2,
             policy: oos_hal::model::LimitsPolicy::Model,
             proof: identity::Proof::Vendor,
         };
