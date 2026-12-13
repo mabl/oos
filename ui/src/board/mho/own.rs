@@ -551,6 +551,16 @@ impl Own {
         Ok(())
     }
 
+    fn check_request(&self, now: &Asked) -> Result<(), String> {
+        if let Some(w) = now.vertical {
+            self.target(&w)?;
+        }
+        if let (Some(w), Some(other)) = (now.other, self.other.as_ref()) {
+            vertical(&w, other.settings, &other.cal, &other.book)?;
+        }
+        Ok(())
+    }
+
     /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep and CH4's setting the
     /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then
     /// every `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
@@ -591,6 +601,15 @@ impl Own {
             }
         };
         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
+        if let Err(why) = self.check_request(&now) {
+            // A successful continuous read leaves playback requested even though its frame has been published.
+            self.idle(io);
+            if self.scope.pair() || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
+                self.waiting = false;
+                lock(out).status = format!("{}; not applied: {}", self.status(), why);
+            }
+            return Ok(Pass::Held);
+        }
         self.follow_timers(io, sweep, holdoff)?;
         if self.scope.pair() {
             if !self.follow_pair(io, out, &now)? {
@@ -1243,28 +1262,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_missing_selected_input_stops_playback_once() {
-        let out = shared(want_at(true, 0.0, 0.0));
-        let mut io = Board { ready: 1, ..Default::default() };
-        let mut o = own();
-        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
-        assert!(o.busy && o.scope.fpga.s4004 & ff::SCU_RUN != 0);
-        let seq = lock(&out).frame.seq;
-        lock(&out).want.as_mut().unwrap().chans.clear();
-        let mut stopped = o.scope;
-        let mut stop = Board::default();
-        stopped.stop(&mut stop);
-        io.log.clear();
-        for _ in 0..2 {
-            assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
-            assert!(!o.busy);
-            assert_eq!(o.scope, stopped);
-            assert_eq!(io.log, stop.log);
-            assert_eq!(lock(&out).frame.seq, seq);
-        }
-    }
-
     fn writes(b: &Board, off: u32) -> Vec<u32> {
         b.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
     }
@@ -1449,14 +1446,17 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty(), "not seeded: the start's setting stays");
         lock(&out).want = Some(want_at(true, 1.5, 0.0));
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        let writes_before = b.log.len();
         assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty());
         assert!(lock(&out).status.contains("not applied: the offset is beyond ±1000 mV"), "{}", lock(&out).status);
         lock(&out).status.clear();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.is_empty(), "said once");
         lock(&out).want = Some(want_at(true, 0.0, 0.3));
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        lock(&out).want.as_mut().unwrap().auto = false;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert_eq!(b.log.len(), writes_before, "a refused vertical setting cannot apply a valid sweep change");
         assert!(lock(&out).status.contains("not applied: the trigger level is outside -225 to 225 mV"));
         assert_eq!((o.settings.offset_nv, o.settings.level_nv), (0, 0), "the last good setting");
         // back at the setting on the board: the refusal no longer said; a NORMAL capture's waiting note said again
@@ -1496,6 +1496,64 @@ mod tests {
         m.slope = crate::model::Slope::Fall;
         assert!(!seed(&start, &mut m) && m.trig_level == 0.0);
         assert_eq!(m.slope, crate::model::Slope::Fall);
+    }
+
+    #[test]
+    fn held_quiesces_playback_once_without_changing_the_accepted_frame() {
+        for pair in [false, true] {
+            for refusal in ["invalid", "holdoff", "missing", "no channel", "before seeding"] {
+                if refusal == "before seeding" && !pair {
+                    continue; // An unseeded single takes the hand-over settings.
+                }
+                let mut o = own();
+                let mut w = want_at(true, 0.0, 0.0);
+                if pair {
+                    let first = book_for(0);
+                    o.other =
+                        Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
+                    o.cal = first.cal(&ff::FIRST).unwrap();
+                    o.book = first;
+                    o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
+                    o.scope.fpga.s105c = ff::coarse_gain_word(1);
+                    o.view = ff::view_for(&ff::FIRST_HORIZONTAL, true).unwrap();
+                    w.chans.insert(0, super::super::Chan { ch: 1, ..w.chans[0].clone() });
+                    w.trig.ch = 1;
+                }
+                let out = shared(w.clone());
+                let mut io = Board { pair, ready: 1, ..Default::default() };
+                assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
+                assert!(o.busy && o.scope.fpga.s4004 & ff::SCU_RUN != 0);
+                let before = (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings));
+                let mut stopped = o.scope;
+                let mut stop = Board::default();
+                stopped.stop(&mut stop);
+                w.auto = false;
+                match refusal {
+                    "invalid" => w.chans.last_mut().unwrap().vertical.offset = 2.0,
+                    "holdoff" => w.holdoff = 2.0,
+                    "no channel" => {
+                        w.chans.pop();
+                    }
+                    "before seeding" => w.own_seeded = false,
+                    _ => {}
+                }
+                lock(&out).want = (refusal != "missing").then_some(w);
+                io.log.clear();
+                let reads = io.reads.clone();
+                for _ in 0..2 {
+                    assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held, "{pair} {refusal}");
+                    assert!(!o.busy && o.scope.fpga.s4004 & ff::SCU_RUN == 0);
+                    assert_eq!(o.scope, stopped);
+                    assert_eq!(io.log, stop.log, "only one stop for {pair} {refusal}");
+                    assert_eq!(io.reads, reads, "no DMA read");
+                    assert_eq!(
+                        (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings)),
+                        before
+                    );
+                    assert_eq!(lock(&out).frame.seq, before.4);
+                }
+            }
+        }
     }
 
     /// `want_at` with CH4 at `scale` V/div, the probe ratio `probe`, the coupling (dc, ac, gnd or 50) and the bandwidth
@@ -1563,7 +1621,7 @@ mod tests {
         assert_eq!((f.ch[3].len(), f.pre, f.acq), (5000, 2500, (10e6, 10_000)));
         lock(&out).want = Some(want_h(200e-6, Some(1_000_000), 0.0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        // not covered: refused and said once, the board's setting kept
+        // Not covered: stop the previous playback once, then refuse without changing the board's setting.
         for (w, why) in [
             (want_h(1e-6, Some(10_000), 0.0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
             (want_h(200e-6, None, 0.0), "the memory depth Auto is not covered yet"),
@@ -1573,8 +1631,13 @@ mod tests {
         ] {
             lock(&out).want = Some(w);
             let n = b.log.len();
-            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-            assert!(!b.log[n..].iter().any(|x| x.1 == 0x10e4), "{}", why);
+            let mut stop = Board::default();
+            if o.busy {
+                let mut stopped = o.scope;
+                stopped.stop(&mut stop);
+            }
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert_eq!(b.log[n..], stop.log, "{}", why);
             assert!(lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
             assert_eq!(o.view.h, ff::Horizontal { timebase_fs: 200_000_000_000, depth: 1_000_000, delay_fs: 0 });
         }
@@ -1660,16 +1723,16 @@ mod tests {
         let out = shared(want_ch4(0.05, 1.0, 0.0, 0.0, "50", 0));
         let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
         let mut o = own();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        assert!(b.afe.is_empty() && lock(&out).status.contains("not applied: 50 Ohm"), "{}", lock(&out).status);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(b.log.is_empty() && lock(&out).status.contains("not applied: 50 Ohm"), "{}", lock(&out).status);
         for (w, why) in [
             (want_ch4(0.05, 1.0, 0.0, 0.0, "dc", 100), "only 20 MHz"),
             (want_ch4(0.0505, 1.0, 0.0, 0.0, "dc", 0), "not one of the 1 MOhm grid"),
             (want_ch4(0.065, 1.0, -1.5, 1.5, "dc", 0), "beyond ±1000 mV at 65 mV/div"),
         ] {
             lock(&out).want = Some(w);
-            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-            assert!(b.afe.is_empty() && lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert!(b.log.is_empty() && lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
         }
         lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "ac", 0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
