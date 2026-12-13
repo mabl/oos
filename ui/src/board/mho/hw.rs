@@ -18,7 +18,7 @@
 //! the board measures at the snapshot's setting (three units, issues #4, #248, #491) and that the keys set the scale
 //! and the time base up to 500 MSa/s (two MHO98, #4 and #491); the trigger and 1 GSa/s and above not yet.
 
-use super::frames::publish;
+use super::frames::publish_as;
 use super::{poke, roll, units};
 use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
 use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
@@ -614,17 +614,14 @@ fn run(out: &HwShared) {
     // the sweep last set (AUTO, s/div, holdoff), and the plan's 0x4020 under its sweep bits
     let (mut sweep_set, mut keep_4020): (Option<(bool, f64, f64)>, u32) = (None, 0x6000);
     loop {
-        let (hold, want, roll) = {
-            let g = lock(out);
-            (g.hold, g.want.clone(), g.slow == crate::board::Slow::Roll)
-        };
-        let (want, roll) = if search.is_some() { (want.map(|w| search_want(&w)), false) } else { (want, roll) };
+        let asked = asked(out);
         units.tick(&mut bar, out);
-        if hold {
+        let Some(Asked { screen, roll, stamp }) = asked else {
             std::thread::sleep(Duration::from_millis(PERIOD_MS));
             continue;
-        }
-        if let (Some(st), Some(w)) = (&settings, want) {
+        };
+        let (w, roll) = if search.is_some() { (search_want(&screen), false) } else { (screen.clone(), roll) };
+        if let Some(st) = &settings {
             let key =
                 |a: &super::Want| (a.chans.clone(), a.tdiv, a.peak, a.depth, a.la, if roll { 0 } else { reach(a) });
             if applied.as_ref().map(key) != Some(key(&w)) || roll != ring.is_some() {
@@ -694,9 +691,10 @@ fn run(out: &HwShared) {
             }
         }
         roll_sweep(&mut bar, ring.is_some(), &mut tpu_before);
-        let sweep_want = if search.is_some() { Some((true, SEARCH_TDIV, 0.0)) } else { want_sweep(out) };
+        let sweep_want =
+            if search.is_some() { (true, SEARCH_TDIV, 0.0) } else { (screen.auto, screen.tdiv, screen.holdoff) };
         set_sweep(&mut bar, sweep_want, ring.is_some(), &mut sweep_set, keep_4020);
-        let la = la_enable(&mut bar, &mut sh, want_la(out), now.k as f64 / now.dt, &mut la_was) && ring.is_none();
+        let la = la_enable(&mut bar, &mut sh, screen.la, now.k as f64 / now.dt, &mut la_was) && ring.is_none();
         sh.s4008 = snapshot::mode_word(sh.s4008, now.mask);
         let win = now.window(&s);
         let pass = snapshot::passthrough_keeping(keep_1154);
@@ -795,7 +793,7 @@ fn run(out: &HwShared) {
                 continue;
             }
         }
-        publish(out, f, seq);
+        publish_as(out, f, seq, stamp);
         std::thread::sleep(Duration::from_millis(PERIOD_MS));
     }
 }
@@ -835,24 +833,16 @@ fn la_enable(
 
 /// Sets the sweep the screen asks for (`w`) when it changed, with 0x4020's sweep bits over the plan's `keep_4020`; in
 /// roll the sweep is roll's (`roll_sweep`) and set again after it.
-fn set_sweep(
-    bar: &mut Bar1,
-    w: Option<(bool, f64, f64)>,
-    roll: bool,
-    set: &mut Option<(bool, f64, f64)>,
-    keep_4020: u32,
-) {
+fn set_sweep(bar: &mut Bar1, w: (bool, f64, f64), roll: bool, set: &mut Option<(bool, f64, f64)>, keep_4020: u32) {
     if roll {
         *set = None;
         return;
     }
-    if let Some(w) = w {
-        if *set != Some(w) {
-            bar.apply(&sweep::words(w.0, w.1, w.2));
-            bar.wr(sweep::MODE_4020, sweep::word_4020(keep_4020, w.0));
-            eprintln!("oos-ui mho: sweep {}", if w.0 { "AUTO" } else { "NORMAL" });
-            *set = Some(w);
-        }
+    if *set != Some(w) {
+        bar.apply(&sweep::words(w.0, w.1, w.2));
+        bar.wr(sweep::MODE_4020, sweep::word_4020(keep_4020, w.0));
+        eprintln!("oos-ui mho: sweep {}", if w.0 { "AUTO" } else { "NORMAL" });
+        *set = Some(w);
     }
 }
 
@@ -962,13 +952,26 @@ fn arm_variant() -> snapshot::ArmVariant {
     v
 }
 
-/// The sweep the screen asks for: AUTO or not, its time base and holdoff.
-fn want_sweep(out: &HwShared) -> Option<(bool, f64, f64)> {
-    lock(out).want.as_ref().map(|w| (w.auto, w.tdiv, w.holdoff))
+/// What the screen asks of the thread, taken in one lock: its request (`Shared::want`, the settings, the sweep and the
+/// logic analyser of one publication), roll, and the stamp of that request (`Shared::stamp`), which the frames of the
+/// acquisitions armed for it carry.
+struct Asked {
+    screen: super::Want,
+    roll: bool,
+    stamp: u64,
 }
 
-fn want_la(out: &HwShared) -> Option<[f64; 2]> {
-    lock(out).want.as_ref().and_then(|w| w.la)
+/// What the screen asks now; None while it holds the thread (STOP, the memory latch of a source started in STOP: the
+/// STOP's request for its final frame answered, `Shared::final_ack`: every frame this thread read before is queued)
+/// or before its first request, so nothing is armed then.
+fn asked(out: &HwShared) -> Option<Asked> {
+    let mut g = lock(out);
+    if g.hold {
+        g.final_ack = g.final_req;
+        return None;
+    }
+    let screen = g.want.clone()?;
+    Some(Asked { screen, roll: g.slow == crate::board::Slow::Roll, stamp: g.stamp })
 }
 
 /// The LA's words of the record just read: the DHO800/DHO900's raw LA window (protocols/la.md 4.2: pass-through, the LA
@@ -1426,6 +1429,37 @@ fn frame(words: &[Vec<u16>; 4], now: &Now) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches: an acquisition armed before the screen's first request or while it holds the thread, the
+    // STOP's request for its final frame left unanswered, a hold answered for a request it had not raised yet, the
+    // sweep, logic analyser, roll or stamp read apart from the request they belong to.
+    #[test]
+    fn the_screens_request_and_its_stamp_are_taken_together_and_only_unheld() {
+        use crate::board::Board;
+        let out: HwShared = Default::default();
+        assert!(asked(&out).is_none(), "nothing before the screen's first request");
+        {
+            let mut g = lock(&out);
+            (g.hold, g.final_req) = (true, 3);
+        }
+        assert!(asked(&out).is_none(), "the memory latch holds the thread before its first request");
+        assert_eq!(lock(&out).final_ack, 3);
+        let mut m = crate::model::Model::default();
+        m.ch[0].on = true;
+        let mut w = super::super::Mho.want(&m);
+        (w.auto, w.la) = (false, Some([1.4, 1.4]));
+        {
+            let mut g = lock(&out);
+            (g.want, g.stamp, g.slow, g.final_req) = (Some(w.clone()), 5, crate::board::Slow::Roll, 4);
+        }
+        assert!(asked(&out).is_none(), "held with a request");
+        assert_eq!(lock(&out).final_ack, 4);
+        lock(&out).final_req = 5;
+        lock(&out).hold = false;
+        let a = asked(&out).unwrap();
+        assert_eq!((a.screen, a.roll, a.stamp), (w, true, 5));
+        assert_eq!(lock(&out).final_ack, 4, "only a hold answers the STOP's request");
+    }
 
     // Break it catches: the trace on another channel than the one measured, volts off by the scale or the probe,
     // the trigger point off.

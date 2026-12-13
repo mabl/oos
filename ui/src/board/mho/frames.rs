@@ -9,12 +9,6 @@ use crate::board::{lock, Frame, HwShared};
 /// Frames the queue holds at most: the screen takes the newest.
 pub(super) const QUEUE_MAX: usize = 4;
 
-/// Hands a frame to the screen with the stamp in force now (`publish_as`).
-pub(super) fn publish(out: &HwShared, f: Frame, seq: u64) {
-    let stamp = lock(out).stamp;
-    publish_as(out, f, seq, stamp)
-}
-
 /// Hands a frame to the screen with the screen's stamp `stamp` (`Shared::stamp`) of the request the frame was armed
 /// for, counted in the process's pipeline counters (`publish_counted`).
 pub(super) fn publish_as(out: &HwShared, f: Frame, seq: u64, stamp: u64) {
