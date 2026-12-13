@@ -169,18 +169,28 @@ pub fn resolve(p: &Platform, purpose: Purpose) -> Result<Analog, String> {
     if let Some(r) = p.requested.iter().find(|r| profile(r).is_none()) {
         return Err(format!("the model override {:?} is not a model of the table", r));
     }
+    if purpose == Purpose::Acquire {
+        if let Some(s) = p.substituted.first() {
+            return Err(format!("{}: an acquisition takes the unit's own sources only", s));
+        }
+    }
+    if let Some(f) = p.faults.first() {
+        return Err(f.clone());
+    }
+    let policy = p.model_limits.clone()?;
     if purpose == Purpose::Plan {
         let profile = profile(&p.caps.name)
             .ok_or_else(|| format!("{} is not a model: one of {} names the profile", p.caps.name, known_names()))?;
+        if p.requested.iter().any(|r| self::profile(r) != Some(profile)) {
+            return Err("the model overrides disagree".into());
+        }
         let proof = match p.source {
             Source::Vendor => Proof::Vendor,
             Source::Forced => Proof::Forced,
             Source::Assumed => Proof::Assumed,
         };
-        let policy = p.model_limits.clone().unwrap_or(LimitsPolicy::Model);
         return Ok(Analog { profile, channels: p.caps.channels.min(profile.channels), policy, proof });
     }
-    let policy = p.model_limits.clone()?;
     let Some(named) = p.vendor_model.as_deref() else {
         return Err("the model is not read from the unit's vendor.bin; --model and model = are no proof of it".into());
     };
@@ -205,6 +215,12 @@ pub fn planned(p: &Platform) -> Result<Analog, String> {
         return Err("the model is only assumed (no readable vendor.bin): name it with --model".into());
     }
     Ok(a)
+}
+
+/// The one check of live authority: the process-wide platform's identity for an acquisition, or why there is none.
+/// Every path that acquires on the board takes it before it touches the board.
+pub fn live() -> Result<Analog, String> {
+    unit(Purpose::Acquire)
 }
 
 /// The process-wide platform's identity (`model::platform`).
@@ -335,8 +351,10 @@ mod tests {
             let p = build(Some(vendor), Some(on), Some(on), force);
             assert_eq!((p.caps.la, p.caps.generators, p.caps.ext_trig), (false, 0, false), "{vendor} {force:?}");
         }
-        let p = build(Some("MHO984"), Some("afg = no\n"), Some("afg = yes\n"), None);
-        assert_eq!((p.caps.la, p.caps.generators), (true, 1), "a known model as before");
+        for force in [None, Some("MHO984")] {
+            let p = build(Some("MHO984"), Some("afg = no\nla = no\n"), Some(on), force);
+            assert_eq!((p.caps.la, p.caps.generators, p.caps.ext_trig), (false, 0, false));
+        }
     }
 
     // Break it catches: a `channels =` of either file, or a forced model, widening the inputs; a lower restriction
@@ -387,7 +405,7 @@ mod tests {
         ] {
             let p = build(Some("MHO954"), Some(bad), None, None);
             assert!(acquire(&p).unwrap_err().contains("model_limits"), "{bad:?}");
-            assert_eq!(resolve(&p, Purpose::Plan).map(|a| a.policy), Ok(LimitsPolicy::Model), "{bad:?}");
+            assert!(planned(&p).is_err(), "{bad:?}");
         }
         for conf in ["model_limits = hardware\n", "model_limits = model\n"] {
             let p = build(Some("MHO954"), Some("model_limits = model\n"), Some(conf), None);
@@ -407,5 +425,59 @@ mod tests {
         assert!(a.check_handover("MHO984", 14, ch1).unwrap_err().contains("selector 14"));
         let ch3 = AcquisitionShape::Single(AnalogChannel::Ch3);
         assert!(a.check_handover("MHO984", 17, ch3).unwrap_err().contains("CH3 is not an input"));
+    }
+
+    // Break it catches: a malformed or unreadable identity input passed over by an acquisition: a missing `=`, an
+    // invalid capability, an unexpected key in the image's unit file, a file that is there but unreadable or not
+    // UTF-8, an explicit limits file that is missing, a source other than the unit's own.
+    #[test]
+    fn faulty_or_substituted_sources_refuse_an_acquisition() {
+        let refused = |p: &Platform, why: &str| {
+            let e = acquire(p).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        refused(&build(Some("MHO984"), Some("channels = 3\n"), None, None), "channels");
+        refused(&build(Some("MHO984"), Some("model = MHO984\n"), None, None), "model is not a capability key");
+        refused(&build(Some("MHO984"), Some("model_limits hardware\n"), None, None), "no '='");
+        refused(&build(Some("MHO984"), None, Some("channels 2\n"), None), "no '='");
+        refused(&build(Some("MHO984"), None, Some("la = maybe\n"), None), "not yes/no");
+        refused(&build(Some("MHO984"), None, Some("channels = 1\n"), None), "channels");
+        for bad in [
+            "mem.1ch = lots",
+            "mem.2ch = NaN",
+            "mem.4ch = 999",
+            "mem.1ch = 1000.5",
+            "mem.3ch = 1000",
+            "adc.clock_hz = broken",
+            "model = MHO984\nmodel = MHO984",
+        ] {
+            let p = build(Some("MHO984"), None, Some(bad), None);
+            assert!(acquire(&p).is_err() && planned(&p).is_err(), "{bad}");
+        }
+        let p = build(Some("MHO984"), None, Some("mem.1ch = 2.5e3"), None);
+        assert_eq!(p.limits.mem(1, false), 2500);
+        assert!(acquire(&p).is_ok() && planned(&p).is_ok());
+
+        let d = std::env::temp_dir().join(format!("oos-identity-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("limits.conf")).unwrap();
+        std::fs::write(d.join("vendor.bin"), vendor("MHO984")).unwrap();
+        std::fs::write(d.join("unit.conf"), b"la = \xff\n").unwrap();
+        let path = |n: &str| d.join(n).to_string_lossy().into_owned();
+        let (dir, unit, limits) = (d.to_string_lossy().into_owned(), path("unit.conf"), path("limits.conf"));
+        let p = Platform::detect_from(&dir, &unit, &limits, None, Vec::new(), None);
+        assert_eq!(p.vendor_model.as_deref(), Some("MHO984"));
+        assert!(p.faults.iter().any(|f| f.contains("unit.conf: not UTF-8")), "{:?}", p.faults);
+        assert_eq!(p.substituted.len(), 3, "{:?}", p.substituted);
+        assert!(acquire(&p).unwrap_err().contains("an acquisition takes the unit's own sources only"));
+        let mut own = p.clone();
+        own.substituted.clear();
+        assert!(acquire(&own).unwrap_err().contains("not UTF-8"));
+        let p = Platform::detect_sources(&dir, &limits, false, None);
+        assert!(p.faults.iter().any(|f| f.starts_with(&limits)), "a directory is no limits file: {:?}", p.faults);
+        let missing = path("none.conf");
+        assert!(Platform::detect_sources(&dir, &missing, true, None).faults.iter().any(|f| f.starts_with(&missing)));
+        assert!(!Platform::detect_sources(&dir, &missing, false, None).faults.iter().any(|f| f.starts_with(&missing)));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

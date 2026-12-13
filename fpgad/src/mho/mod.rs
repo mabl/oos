@@ -174,7 +174,7 @@ pub(crate) fn with_limits(path: &str, force: Option<&str>) -> Result<oos_hal::mo
         return Err("--limits needs a value".into());
     }
     let conf = std::fs::read_to_string(path).map_err(|e| format!("--limits {}: {}", path, e))?;
-    Ok(oos_hal::model::Platform::detect_with_limits(&crate::cal_dir(), Some(&conf), force))
+    Ok(oos_hal::model::Platform::detect_with_limits(&crate::cal_dir(), path, Some(&conf), force))
 }
 
 /// The channel options select the own start, or a single input for first-frame bringup.

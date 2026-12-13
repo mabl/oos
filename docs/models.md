@@ -198,8 +198,11 @@ la = no
   beyond a model's limits is qualified yet, so `hardware` is no wider than `model` and is reported so
   ([mho.md](mho.md), "Model identity"). On the MHO900 a `channels` line of either file only narrows the inputs.
   On the DHO800/DHO900 the key is a warning like any other.
+- On the MHO900 an unreadable file or a malformed acquisition setting prevents both live acquisition and offline
+  planning ([mho.md](mho.md), "Model identity"). The demo can still run with warnings.
 - Order: vendor.bin, then this file, then `/oos/limits.conf`, then `model =` / `--model`. A forced model keeps the unit
-  defaults; `/oos/limits.conf` can switch a capability on again (`afg = yes` after a generator board is fitted).
+  defaults. On the DHO800/DHO900, `/oos/limits.conf` can switch a capability on again (`afg = yes` after a generator
+  board is fitted). On the MHO900 it can only restrict the fitted inputs and peripherals.
 - Facts of the unit, not experimental: no toast, the identity (model name, serial, rated bandwidth, `*IDN?`) stays what
   `vendor.bin` says. `oos-fpgad model` prints them as `unit`, System > System info as "Unit defaults".
 - Build: `OOS_UNIT=<name> boot/build-dev-image.sh` copies `rootfs/unit/<name>/*.conf` to `/etc/oos/` (below). Without

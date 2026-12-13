@@ -455,6 +455,16 @@ its `--check`, the `bringup --until first-frame` diagnostic and the screen on th
 plan (`oos-fpgad mho-start --own --plan`, below) still take a forced model, named as forced; a plan authorizes
 nothing. `--model` and `--limits` are taken once, each as its own word.
 
+An acquisition also takes the identity's inputs only from the unit's own places and only when they are sound:
+vendor.bin from `/rigol/data` with the unit's own DNA log, `/etc/oos/limits.conf` and `/oos/limits.conf`. It is
+refused when one comes from elsewhere (`OOS_CAL_DIR`, `OOS_DNA_LOG`, oos-ui's `--cal`, a `--limits` file other than
+`/oos/limits.conf`), when a file is there but cannot be read or is not UTF-8, when an explicit `--limits` file is
+missing, when a line of the image's `/etc/oos/limits.conf` is malformed or not one of its keys, when a line of
+`/oos/limits.conf` lacks `=`, repeats the model or gives an invalid acquisition key or value, and when oos-ui is
+given `--model`, `--limits` or `--cal` twice or as `--model=NAME`. Memory limits must be whole numbers of at least
+1,000 points. A missing optional file is not a fault. Offline plans allow other paths but reject malformed limits.
+The demo still runs with warnings.
+
 The inputs are the fewest of the vendor's profile, the model in effect and every `channels =` line of the image's
 `/etc/oos/limits.conf` and of `/oos/limits.conf`, whatever their order: a restriction narrows, no file widens. The
 screen restores a setup onto these inputs.
