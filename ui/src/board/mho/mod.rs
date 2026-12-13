@@ -247,6 +247,12 @@ impl Board for Mho {
         false
     }
 
+    /// The MHO900's Auto record is the recorded setting's (`hw::plan_for`), and the own start holds the depth fixed
+    /// (`hold_to`): neither takes the policy
+    fn auto_depth(&self) -> bool {
+        false
+    }
+
     fn dvm_hw(&self) -> bool {
         false
     }

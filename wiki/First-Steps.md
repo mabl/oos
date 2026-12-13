@@ -78,12 +78,12 @@ The row names it when the shown channels alone would fit the request and its lim
 picker keeps the requested choice. In Roll and Scan the row shows the requested depth. Before an accepted frame, the
 preview includes the trigger channels as well as the shown channels.
 
-With **Memory** on Auto, **Auto memory** chooses how long the record is (on the scope, not in the demo). **Extended**,
-the default, keeps the record OOS always took: up to 100 k points, from 10 us/div on one to two and a half screens.
-**Screen** records the screen and an eighth at the same sample rate, so at slow time bases the scope takes more
-records a second; what lay beyond the screen in a stopped record is then not there. Screen does nothing with the
-logic analyser on, in Roll and Scan, or where the sample rate would have to change. It is new and not yet tried on a
-scope. Over SCPI it is `:ACQuire:MDEPth:AUTO`.
+With **Memory** on Auto, **Auto memory** chooses how long the record is (on the DHO800/DHO900, not in the demo nor on
+the MHO900 preview). **Extended**, the default, keeps the record OOS always took: up to 100 k points, from 10 us/div
+on one to two and a half screens. **Screen** records the screen and an eighth at the same sample rate, so at slow time
+bases the scope takes more records a second; what lay beyond the screen in a stopped record is then not there. Screen
+does nothing with the logic analyser on, in Roll and Scan, or where the sample rate would have to change. It is new
+and not yet tried on a scope. Over SCPI it is `:ACQuire:MDEPth:AUTO`.
 
 ## Auto
 

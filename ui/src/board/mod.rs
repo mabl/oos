@@ -137,6 +137,10 @@ pub trait Board: Sync + 'static {
     /// the frames.
     fn avg_hw(&self, m: &Model) -> bool;
 
+    /// The record of Auto memory depth follows `Model::auto_depth` (Extended or Screen, ADR 0104): the menu offers the
+    /// choice only then. False where the board's Auto record does not take it.
+    fn auto_depth(&self) -> bool;
+
     /// The DVM reads the board's hardware DVM (`DvmWant`) instead of the records; off where the board has none or it is
     /// not enabled.
     fn dvm_hw(&self) -> bool;

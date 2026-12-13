@@ -103,8 +103,8 @@ impl Ui {
             }
         }
         v.push(Item::AcqDepth);
-        // the record of Auto depth is the hardware's (`board::dho::hw::settings`)
-        if mdepths()[self.m.mdepth].1 == 0 && self.src.is_hw() {
+        // the record of Auto depth is the hardware's, on a board whose Auto record takes it (`Board::auto_depth`)
+        if mdepths()[self.m.mdepth].1 == 0 && self.src.is_hw() && board().auto_depth() {
             v.push(Item::AcqAutoDepth);
         }
         v.push(Item::AcqSeg);

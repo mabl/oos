@@ -161,6 +161,10 @@ impl Board for Dho {
         hw::avg_hw_ok(m)
     }
 
+    fn auto_depth(&self) -> bool {
+        true
+    }
+
     fn vscale_steps_nv(&self) -> Vec<i64> {
         afe::scale_ladder()
     }

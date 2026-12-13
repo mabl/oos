@@ -133,7 +133,8 @@ pub const AUTO_DEPTH: [Setting; 1] = [Setting {
           time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the \
           sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at \
           slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu \
-          offers it with a hardware source while Memory is Auto. Not yet verified on the unit.",
+          offers it with a hardware source while Memory is Auto, on a board whose Auto record takes it (the MHO900's \
+          does not). Not yet verified on the unit.",
     resets: RESETS,
     accept: None,
     step: None,
