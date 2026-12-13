@@ -49,7 +49,54 @@ impl LaneMode {
     }
 
     pub fn supported_depth(self, depth: u32) -> bool {
-        DEPTHS.contains(&depth) && depth <= 100_000_000 / self.lanes()
+        DEPTHS.contains(&depth) && depth <= self.depth_max()
+    }
+
+    /// The deepest unextended Normal record per lane: 100M points over the wire lanes.
+    pub const fn depth_max(self) -> u32 {
+        100_000_000 / self.lanes()
+    }
+}
+
+/// The deepest record per lane a unit's profile admits for a layout: its memory limit with the logic analyser off
+/// (`model::Limits::mem`, `mem.1ch`, `mem.2ch`, `mem.4ch` of limits.conf) at the layout's wire lanes, never above
+/// what the layout covers (`LaneMode::depth_max`). A lowered limit takes depths away; a raised one adds none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthCeiling(u32);
+
+impl DepthCeiling {
+    pub fn new(layout: LaneMode, points: u64) -> Self {
+        Self(points.min(u64::from(layout.depth_max())) as u32)
+    }
+
+    /// The ceiling of `layout` under `limits`: the limit of as many inputs as the layout has wire lanes.
+    pub fn of(limits: &crate::model::Limits, layout: LaneMode) -> Self {
+        Self::new(layout, limits.mem(layout.lanes() as usize, false))
+    }
+
+    pub fn points(self) -> u32 {
+        self.0
+    }
+
+    pub fn admits(self, depth: u32) -> bool {
+        depth <= self.0
+    }
+
+    /// The deepest selector of `DEPTHS` within the ceiling (1k at least: no profile limit is below 1000 points).
+    pub fn selector(self) -> u32 {
+        DEPTHS.into_iter().rev().find(|&d| d <= self.0).unwrap_or(DEPTHS[0])
+    }
+
+    /// Err naming both counts when a prepared record of `depth` points per lane is above the ceiling.
+    pub fn check(self, depth: u32) -> Result<(), String> {
+        if self.admits(depth) {
+            return Ok(());
+        }
+        Err(format!(
+            "the record of {} points per channel is above this unit's memory limit of {} points per channel",
+            depth_text(depth),
+            depth_text(self.0)
+        ))
     }
 }
 /// The DDR burst-point count and memory budget, as the stock system uses them.
@@ -224,6 +271,15 @@ fn auto_depth_rate(s: i64, lane_max: u64) -> (u32, u64) {
     };
     let actual_rate = substitute_rate(rate);
     (if actual_rate != rate { points(actual_rate) as u32 } else { depth }, actual_rate)
+}
+
+/// Auto's record per lane at the time base, after the stock rate substitution and before any admission (the rate,
+/// the screen and the read are judged by `view_for_lanes`); 0 for a time base that is not positive.
+pub fn auto_depth(timebase_fs: i64, layout: LaneMode) -> u32 {
+    if timebase_fs <= 0 {
+        return 0;
+    }
+    auto_depth_rate(timebase_fs, layout.max_rate()).0
 }
 
 /// The sample period, fs (0 for a rate of 0).
@@ -623,6 +679,54 @@ mod tests {
         assert!(frame_bytes(v.points, 4) <= READ_MAX);
         assert!(view_for_lanes(&Horizontal { depth: 50_000_000, ..h }, LaneMode::Quad, Processing::Normal).is_err());
         assert!(view_for_lanes(&h, LaneMode::Quad, Processing::Peak).is_err());
+    }
+
+    // Break it catches: a ceiling above what the layout covers (a raised limit widening it), the 3-input layout taking
+    // the limit of its visible inputs instead of its four wire lanes, a selector off the ladder or above the ceiling,
+    // the standard limits taking any covered depth away.
+    #[test]
+    fn the_depth_ceiling_follows_the_wire_lanes_and_never_widens() {
+        let standard = crate::model::Limits::standard();
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            let ceiling = DepthCeiling::of(&standard, layout);
+            assert_eq!((ceiling.points(), ceiling.selector()), (layout.depth_max(), layout.depth_max()));
+            assert!(DEPTHS.iter().filter(|&&d| layout.supported_depth(d)).all(|&d| ceiling.admits(d)));
+            assert_eq!(DepthCeiling::new(layout, 1 << 40), ceiling, "a raised limit adds nothing");
+            for (points, selector) in
+                [(1000, 1000), (2500, 1000), (10_000, 10_000), (99_999, 10_000), (5_000_000, 1_000_000)]
+            {
+                let low = DepthCeiling::new(layout, points);
+                assert_eq!((low.points(), low.selector()), (points as u32, selector));
+                assert!(low.check(selector).is_ok() && low.check(points as u32 + 1).is_err());
+            }
+        }
+        let mut lowered = standard.clone();
+        lowered.max_mem = [1000, 10_000, 100_000];
+        let points = [LaneMode::Single, LaneMode::Pair, LaneMode::Quad].map(|l| DepthCeiling::of(&lowered, l).points());
+        assert_eq!(points, [1000, 10_000, 100_000]);
+        lowered.max_mem_la = [1, 1, 1];
+        assert_eq!(DepthCeiling::of(&lowered, LaneMode::Quad).points(), 100_000, "the LA limits play no part");
+        assert!(DepthCeiling::new(LaneMode::Single, 1000)
+            .check(10_000)
+            .unwrap_err()
+            .contains("10k points per channel"));
+    }
+
+    // Break it catches: Auto's record taken from an admitted view only (none where its rate is above the covered
+    // ones), or before the rate substitution recomputes it.
+    #[test]
+    fn autos_record_is_known_before_its_view_is_admitted() {
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            for s in timebase_grid() {
+                if let Ok(v) = view_for_lanes(&h(s, AUTO_DEPTH, 0), layout, Processing::Normal) {
+                    assert_eq!(auto_depth(s, layout), v.depth, "{s} {layout:?}");
+                }
+            }
+        }
+        assert_eq!(auto_depth(2 * US, LaneMode::Single), 80_000, "4 GSa/s, not admitted");
+        assert!(view(&h(2 * US, AUTO_DEPTH, 0)).is_err());
+        assert_eq!(auto_depth(500 * US, LaneMode::Single), 625_000, "200 MSa/s substituted by 125 MSa/s");
+        assert_eq!((auto_depth(0, LaneMode::Single), auto_depth(-US, LaneMode::Pair)), (0, 0));
     }
 
     #[test]

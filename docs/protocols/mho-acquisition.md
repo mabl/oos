@@ -564,8 +564,10 @@ the effective request from it with one function: the settings the owner would ap
 trigger), the sweep, the Single stamp, the Average clear and the position in whole samples of the requested view. At
 2 us/div and 1k points (20 ns a sample), -4.009 us is the same request as -4 us, so a waiting capture keeps waiting,
 and -4.02 us is a new one. A settings edit (from the menu or the remote session) during a Single is compared the same
-way, against the request published for that Single: one that leaves the effective request as it is (such a position,
-or 20 MHz or Full picked while the 1 GSa/s hold acquires every input at 20 MHz) keeps the Single, its stamp, its
+way, against the request published for that Single, after the screen's holds have run on a copy of its settings
+(nothing shared changes): one that leaves the effective request as it is (such a position, 20 MHz or Full picked
+while the 1 GSa/s hold acquires every input at 20 MHz, or a setting the holds put back: the input switched off,
+50 Ohm, a band limit other than 20 MHz, a depth above the memory limit; G-ACQ-67) keeps the Single, its stamp, its
 generation and its `*OPC?`, and a capture waiting, in its read or queued completes it; a claimed counted Average
 Single keeps its shot. A real change starts the Single again with a new receipt, as does a new trigger source (also
 one the step puts back to the own path's input) or a change of the segments or of a zone (below), whatever the owner
@@ -687,6 +689,22 @@ With 10k points that is 2 us/div
 to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
 20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, as the stock system writes them for that setting.
+
+**The unit's memory limit.** Below those caps a unit's profile can lower the deepest record per input: `mem.1ch`,
+`mem.2ch` and `mem.4ch` of [models.md](../models.md) section 4 (the logic analyser's keys play no part: the own path
+runs with it off), taken for the layout's wire lanes, so that three inputs take the four-lane limit
+(`DepthCeiling`). A higher value adds no depth. The record compared is the prepared one: an explicit depth, or Auto's
+record at the time base, after its rate substitution, before its rate and screen are judged (Auto's 80k at 4 GSa/s
+at 2 us/div is above a 1k limit, so 1k at 50 MSa/s is judged there). The start (`--check` too) and `bringup --until
+first-frame` (one input, 10k) refuse a record above the limit before they take the board, the start's default 10k
+included; the owner refuses such a hand-over and every such request, a
+Single's too, as not applied. A depth edit during a Single that the limit resolves to the depth the Single has keeps
+it (above). The screen holds it before it is published: an explicit depth above the limit, Auto
+whose record is above it, the 10k fallback of a depth the lanes do not cover and Average's entry depth take the
+deepest selector within the limit (`2.5k` gives 1k, `5M` gives 1M), named in the line of settings not applied; the
+time base, the 1 GSa/s band hold, the offsets, the level and the position are then judged at that depth. Auto stays
+where its record fits. Average keeps its own depth rules. The standard limits are the caps above, so nothing changes
+without a lowered profile (the build's gap G-ACQ-65). Host tests only.
 
 **Stopped deep pages** use the ordinary framed reader, not the stock headerless export with separate delay programming.
 A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the

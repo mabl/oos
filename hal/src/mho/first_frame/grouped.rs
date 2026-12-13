@@ -28,6 +28,18 @@ impl AcquisitionShape {
         view_for_lanes(h, self.lane_mode(), processing)
     }
 
+    /// This layout's record ceiling on a unit with `limits` (`DepthCeiling::of`).
+    pub fn depth_ceiling(self, limits: &crate::model::Limits) -> DepthCeiling {
+        DepthCeiling::of(limits, self.lane_mode())
+    }
+
+    /// `view`, refused where the prepared record (Auto's included) is above `ceiling`.
+    pub fn view_within(self, h: &Horizontal, processing: Processing, ceiling: DepthCeiling) -> Result<View, String> {
+        let v = self.view(h, processing)?;
+        ceiling.check(v.depth)?;
+        Ok(v)
+    }
+
     fn check_waves<T>(self, waves: &[Option<T>; 4]) -> Result<(), String> {
         if (0..4).all(|lane| self.physical_input(lane).is_some() == waves[lane].is_some()) {
             Ok(())

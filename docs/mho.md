@@ -513,7 +513,10 @@ the list must name inputs the model has. Any selected input
 can trigger after startup. All inputs in the frame share the time base but have their own
 scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The unextended
 Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
-three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply.
+three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply. A lower memory limit
+in the unit's profile (`mem.1ch`, `mem.2ch`, `mem.4ch`, taken for the wire lanes: four for three inputs) lowers
+them further: the start refuses a deeper record, the screen takes the deepest depth within it and names it, and
+Auto stays where its record fits.
 Change the mask by starting again: the screen restores live mask changes with a toast.
 The screen first takes the hand-over's inputs and settings. The owner waits for that step before arming
 any input or group, including for Single.

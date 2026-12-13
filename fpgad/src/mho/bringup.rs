@@ -110,7 +110,9 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
     }
     let settings = first_frame_settings(args, until == "first-frame").map_err(fail)?;
     let channel = if until == "first-frame" {
-        first_frame_channel(args).map_err(fail)?
+        let channel = first_frame_channel(args).map_err(fail)?;
+        first_frame_within(channel, &oos_hal::model::platform().limits).map_err(fail)?;
+        channel
     } else {
         ff::AnalogChannel::Ch1
     };
@@ -137,6 +139,13 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
         }
     };
     Ok(Opts { code, until, plan, twice, values, settings, overrides, repeat, line_check_us, channel })
+}
+
+/// The first acquisition's record (`FIRST_HORIZONTAL`, one input) within the unit's memory limit for one wire lane
+/// (`AcquisitionShape::depth_ceiling` of `limits`), checked with the options, before the lock.
+fn first_frame_within(channel: ff::AnalogChannel, limits: &oos_hal::model::Limits) -> Result<(), String> {
+    let shape = ff::AcquisitionShape::Single(channel);
+    shape.view_within(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, shape.depth_ceiling(limits)).map(drop)
 }
 
 fn first_frame_channel(args: &[String]) -> Result<ff::AnalogChannel, String> {
@@ -1403,6 +1412,28 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
+
+    // Break it catches: the first acquisition's 10k taken on a unit whose one-input memory limit is below it, a limit
+    // of another layout applied to it, the standard or an off-ladder limit at or above 10k refusing it.
+    #[test]
+    fn the_first_acquisition_keeps_the_units_one_input_memory_limit() {
+        let standard = oos_hal::model::Limits::standard();
+        for ch in 0..4 {
+            let channel = ff::AnalogChannel::from_index(ch).unwrap();
+            let cases = [(0, 0, true), (10_000, 1000, true), (12_345, 1000, true), (9999, 1 << 40, false)];
+            for (one, others, ok) in cases {
+                let mut limits = standard.clone();
+                if one > 0 {
+                    limits.max_mem = [one, others, others];
+                }
+                let got = first_frame_within(channel, &limits);
+                assert_eq!(got.is_ok(), ok, "CH{} {one}: {got:?}", ch + 1);
+                if !ok {
+                    assert!(got.unwrap_err().contains("10k points per channel is above this unit's memory limit"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn startup_gear_requests_low_lines_before_high_lines() {

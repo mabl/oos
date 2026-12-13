@@ -17,7 +17,8 @@
 //! level, slope, coupling, noise rejection and holdoff, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
 //! 20 ms/div, Auto or supported explicit depths, up to 500 MSa/s, the trigger inside the record; the position in whole
-//! sample periods), each applied with no capture armed, before the next one: the sweep as the stock configuration
+//! sample periods; the record within the unit's memory limit for the layout, `Own::unit_limits`), each applied
+//! with no capture armed, before the next one: the sweep as the stock configuration
 //! writes it (0x226c and AUTO's interval and timeout), the vertical setting and the level as the stock system
 //! writes them (`Scope::change`: the record of the scale and bandwidth from the unit's calibration files the start
 //! read, read again here once, `first_frame::Book`; its range, gear code, zero and bandwidth corrections, offset DAC
@@ -379,7 +380,8 @@ pub(super) fn sync(g: &mut crate::board::Shared) {
 
 /// Whether the screen's `want`, with its software trigger flag, asks for the request the owner takes now
 /// (`requested`): a position within the same sample, or a band request the 1 GSa/s hold resolves to the same band, is
-/// no new request. False before the owner's first look, in STOP, and while no input's setting is asked for.
+/// no new request. The screen asks it with its request after its holds (`own_held_want`). False before the owner's
+/// first look, in STOP, and while no input's setting is asked for.
 pub(super) fn same_request(g: &crate::board::Shared, want: &crate::board::Want, software_trigger: bool) -> bool {
     let Some(shape) = g.mho_raw.shape.filter(|_| !g.hold && !g.mho_raw.owner.ended()) else { return false };
     let Some(now) = requested(g, shape) else { return false };
@@ -446,6 +448,8 @@ struct Own {
     average_clear: u64,
     counted_consumed: Option<u64>,
     bench_average: average_single::Bench,
+    /// the unit's limits as the hand-over was taken: the record ceiling of the layout (`DepthCeiling`)
+    unit_limits: oos_hal::model::Limits,
 }
 
 struct Other {
@@ -456,7 +460,7 @@ struct Other {
     probe: f64,
 }
 
-type Prepared = (ff::Cal, ff::View, [Option<Other>; 4]);
+type Prepared = (ff::Cal, ff::View, [Option<Other>; 4], oos_hal::model::Limits);
 
 fn afe_shadow(s: &handover::State, channel: ff::AnalogChannel) -> ff::AfeShadow {
     let mut afe = [0; 0x40];
@@ -472,7 +476,12 @@ fn wave(s: &ff::Settings, cal: &ff::Cal) -> ff::Wave {
 }
 
 impl Own {
-    fn new(s: &handover::State, book: ff::Book, (cal, view, others): Prepared, session: ff::Session) -> Own {
+    fn new(
+        s: &handover::State,
+        book: ff::Book,
+        (cal, view, others, unit_limits): Prepared,
+        session: ff::Session,
+    ) -> Own {
         Own {
             session,
             view,
@@ -492,12 +501,18 @@ impl Own {
             average_clear: 0,
             counted_consumed: None,
             bench_average: average_single::Bench::Off,
+            unit_limits,
         }
     }
 
     /// Refuse a hand-over of an input the model does not have, or if the current calibration does not reproduce the
-    /// startup DAC and gain.
-    fn check_handover(s: &handover::State, book: &ff::Book, books: [Option<ff::Book>; 4]) -> Result<Prepared, String> {
+    /// startup DAC and gain, or whose record is above the unit's memory limit for its layout (`unit_limits`).
+    fn check_handover(
+        s: &handover::State,
+        book: &ff::Book,
+        books: [Option<ff::Book>; 4],
+        unit_limits: &oos_hal::model::Limits,
+    ) -> Result<Prepared, String> {
         oos_hal::mho::start_inputs::fitted(s.scope.shape, crate::model::n_ch())?;
         let cal = book.cal(&s.settings.vertical)?;
         let w = ff::wpu(cal.record.gain);
@@ -530,11 +545,11 @@ impl Own {
                 return Err(format!("CH{}'s startup coarse gain does not match its calibration", ch.index() + 1));
             }
         }
-        let view = shape.view(&s.horizontal, ff::Processing::Normal)?;
+        let view = shape.view_within(&s.horizontal, ff::Processing::Normal, shape.depth_ceiling(unit_limits))?;
         if view.rate == ff::SINGLE_HIGH_RATE && s.settings.vertical.band != ff::Band::Limit20 {
             return Err("the 1 GSa/s start is not using 20 MHz".into());
         }
-        Ok((cal, view, others))
+        Ok((cal, view, others, unit_limits.clone()))
     }
 
     fn scope(&self) -> ff::Scope {
@@ -609,8 +624,12 @@ impl Own {
             && self.stray.as_ref().is_ok_and(oos_hal::mho::calfiles::StrayTable::uncorrected)
     }
 
+    /// `requested_horizontal`, refused where its record (Auto's prepared one too) is above the unit's memory limit.
     fn requested_horizontal(&self, w: &Wanted) -> Result<ff::Horizontal, String> {
-        requested_horizontal(self.scope().shape, w)
+        let shape = self.scope().shape;
+        let h = requested_horizontal(shape, w)?;
+        shape.view_within(&h, w.processing, shape.depth_ceiling(&self.unit_limits))?;
+        Ok(h)
     }
 
     fn follow_group(
@@ -1466,7 +1485,7 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     };
     // A refused calibration never enters live acquisition. The checked hand-over already carries
     // the startup stop request; do not emit a second stop on this refusal.
-    let prepared = match Own::check_handover(&state, &book, others) {
+    let prepared = match Own::check_handover(&state, &book, others, &oos_hal::model::platform().limits) {
         Ok(c) => c,
         Err(e) => return refused(&mut session, &e),
     };
@@ -1617,6 +1636,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod candidates;
+    mod depth_ceiling;
     mod effective;
     mod lifecycle;
     mod native_record;
@@ -1938,6 +1958,7 @@ mod tests {
             average_clear: 0,
             counted_consumed: None,
             bench_average: average_single::Bench::Off,
+            unit_limits: oos_hal::model::Limits::standard(),
         }
     }
 
@@ -2890,7 +2911,7 @@ mod tests {
     }
 
     // Break it catches: a hand-over taken whose calibration files no longer give the start's offset DAC inputs or gain,
-    // CH4's front-end shadows taken from another chip or register.
+    // or whose record is above the unit's memory limit, CH4's front-end shadows taken from another chip or register.
     #[test]
     fn the_hand_over_is_taken_only_with_the_starts_calibration() {
         let book = book();
@@ -2923,22 +2944,30 @@ mod tests {
             taken: None,
         };
         let no_others = || [None, None, None, None];
-        let prepared = Own::check_handover(&state, &book, no_others()).unwrap();
+        let standard = oos_hal::model::Limits::standard();
+        let prepared = Own::check_handover(&state, &book, no_others(), &standard).unwrap();
         let o = Own::new(&state, book.clone(), prepared, fixture_session(state.scope));
         let words = o.afe.words();
         assert_eq!((words[6], words[7], words[0x20], words[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
         let mut other = state.clone();
         other.dac.zero += 1;
-        assert!(Own::check_handover(&other, &book, no_others()).err().unwrap().contains("do not give the start's"));
+        assert!(Own::check_handover(&other, &book, no_others(), &standard)
+            .err()
+            .unwrap()
+            .contains("do not give the start's"));
         let mut other = state.clone();
         other.gain *= 1.5;
-        assert!(Own::check_handover(&other, &book, no_others()).is_err());
+        assert!(Own::check_handover(&other, &book, no_others(), &standard).is_err());
         let mut other = state.clone();
         other.scope.fpga.s105c = ff::coarse_gain_word(2);
         assert!(
-            Own::check_handover(&other, &book, no_others()).is_err(),
+            Own::check_handover(&other, &book, no_others(), &standard).is_err(),
             "the same effective gain at another ADC gain code"
         );
+        let mut low = standard.clone();
+        low.max_mem = [1000; 3];
+        let refused = Own::check_handover(&state, &book, no_others(), &low).err().unwrap();
+        assert!(refused.contains("10k points per channel is above this unit's memory limit of 1k"), "{refused}");
         bind_the_identity(&state);
     }
 
