@@ -6,6 +6,7 @@
 # (oos-usbmode); a Bluetooth interface there -> load the modules; hci0 there -> the system bus and bluetoothd. A stick can
 # come and go at any time. The GUI (System > Bluetooth) talks to bluetoothd on the system bus.
 ST=/tmp/oos-boot.status
+. "${OOS_BOARD_FILE:-/etc/oos-board}"
 DIR=/oos/bluetooth
 [ -d /oos/setups ] || DIR=/tmp/bluetooth
 K=/lib/modules/$(uname -r)/kernel
@@ -30,10 +31,15 @@ bt_interface() {
 
 load() {
 	[ -e /sys/module/btusb ] && return
-	for m in net/bluetooth/bluetooth net/bluetooth/hidp/hidp drivers/bluetooth/btrtl drivers/bluetooth/btintel \
-		drivers/bluetooth/btbcm drivers/bluetooth/btusb; do
-		insmod $K/$m.ko 2>&1 | grep -v 'File exists'
-	done
+	if [ "$OOS_MODULES_BY_NAME" = yes ]; then
+		modprobe btusb 2>&1
+		modprobe hidp 2>&1
+	else
+		for m in net/bluetooth/bluetooth net/bluetooth/hidp/hidp drivers/bluetooth/btrtl drivers/bluetooth/btintel \
+			drivers/bluetooth/btbcm drivers/bluetooth/btusb; do
+			insmod $K/$m.ko 2>&1 | grep -v 'File exists'
+		done
+	fi
 	echo "oos-bt: driver loaded"
 }
 

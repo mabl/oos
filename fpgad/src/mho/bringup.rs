@@ -592,7 +592,7 @@ fn spidevs() -> String {
 /// PCIe host and xdma (the helper of the DHO800/DHO900, with its retries), then the first registers.
 pub(super) fn pcie() -> Result<(), String> {
     use oos_hal::dho::bus::Bus;
-    let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+    let mut bar = crate::pcie::pcie_up().map_err(|e| e.to_string())?;
     let id = std::fs::read_to_string("/sys/bus/pci/devices/0000:01:00.0/device").unwrap_or_default();
     println!("bringup: PCIe endpoint 0000:01:00.0, device {}", id.trim());
     for (off, name) in b::FIRST_READS {
@@ -608,7 +608,7 @@ pub(super) fn pcie() -> Result<(), String> {
 /// which tell a silent bridge from a missing clock; or when no read came back valid. Before the ADC start
 /// (`before_start`) every read must be valid (`adc_start::check_prerequisite`), and a failure says to power off.
 pub(super) fn adc(code: u32, before_start: bool) -> Result<(), String> {
-    let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+    let mut bar = crate::pcie::pcie_up().map_err(|e| e.to_string())?;
     let meter = clock_meter(&mut bar, code);
     let reads = read_both(&mut bar, "raw")?;
     meter?;
@@ -755,7 +755,7 @@ pub(super) struct AdcIo {
 
 impl AdcIo {
     pub(super) fn open() -> Result<AdcIo, String> {
-        Ok(AdcIo { bar: crate::pcie::pcie_up(false).map_err(|e| e.to_string())?, t0: Instant::now() })
+        Ok(AdcIo { bar: crate::pcie::pcie_up().map_err(|e| e.to_string())?, t0: Instant::now() })
     }
 }
 
@@ -1233,7 +1233,7 @@ struct Hw<'a> {
 
 impl<'a> Hw<'a> {
     fn open(words: &'a [u32], source: &'a str) -> Result<Hw<'a>, String> {
-        let bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+        let bar = crate::pcie::pcie_up().map_err(|e| e.to_string())?;
         Ok(Hw { bar, supplies: Supplies::new(), words, source })
     }
 }

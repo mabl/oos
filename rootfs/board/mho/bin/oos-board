@@ -34,7 +34,7 @@ ethernet)
 	a=$(cat /sys/class/net/eth0/address 2>/dev/null) || exit
 	[ -z "${2:-}" ] || [ "$a" = "$(echo "$2" | tr A-F a-f)" ];;
 drivers)
-	insmod /lib/modules/$(uname -r)/kernel/drivers/input/touchscreen/edt-ft5x06.ko 2>/dev/null
+	modprobe edt-ft5x06 2>/dev/null
 	exit 0;;
 ui-args) exit 0;;
 bring-up) exit 1;;
