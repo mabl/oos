@@ -121,8 +121,8 @@ fn only_publish_hw_writes_the_acquisition_identity() {
         }
     }
     assert!(bad.is_empty(), "the acquisition identity written outside wave::publish_hw:\n{}", bad.join("\n"));
-    // the scan sees what it is meant to see: both writes of the owner, and every form of a write
-    assert_eq!(owner, ["g.stamp = m.hw_stamp;", "g.want = Some(board().want(m));"]);
+    // the scan sees what it is meant to see: all three writes of the owner, and every form of a write
+    assert_eq!(owner, ["g.want = None;", "g.stamp = m.hw_stamp;", "g.want = Some(board().want(m));"]);
     assert!(test_only.iter().any(|t| t.ends_with("wave/identity_tests")), "{test_only:?}");
     let sample = "let mut g = hw(shared);\ng.want = None;\n(g.hold, g.stamp) = (true, 1);\ng.want.take();\n\
                   lock(&out).stamp = 2;\nstd::mem::swap(&mut g.want, &mut w);\nfn f(s: &mut crate::board::Shared) {\n\

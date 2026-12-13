@@ -53,16 +53,13 @@ impl Scpi {
         if let Some(r) = self.trigger_source_cmd(ui, &nodes, query, arg) {
             return r;
         }
-        if !query
+        let arm_single = !query
             && (nodes.len() == 1 && kw(nodes[0], "SINGle")
                 || nodes.len() == 2
                     && kw(nodes[0], "TRIGger")
                     && kw(nodes[1], "SWEep")
                     && arg.to_ascii_uppercase().starts_with("SING")
-                    && ui.m.run == RunState::Run)
-        {
-            ui.scpi_arm_operation();
-        }
+                    && ui.m.run == RunState::Run);
         if nodes.first().is_some_and(|n| kw(n, "TIMebase")) {
             return self.timebase_cmd(ui, &nodes, query, arg);
         }
@@ -88,7 +85,12 @@ impl Scpi {
                 if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) && ui.m.run == RunState::Run {
                     ui.memory_run_requested();
                 }
-                ui.mark_changed();
+                if arm_single {
+                    ui.scpi_arm_operation();
+                    ui.settings_changed_after_single();
+                } else {
+                    ui.mark_changed();
+                }
             }
             return resp;
         }

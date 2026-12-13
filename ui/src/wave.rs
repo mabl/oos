@@ -29,6 +29,13 @@ pub use samples::{Near, Samples};
 
 pub use oos_hal::Rng;
 
+#[cfg(oos_board = "mho")]
+pub(crate) enum SingleEdit {
+    Ordinary,
+    Keep,
+    Cancelled,
+}
+
 /// One acquisition: samples per channel in volts at the probe tip, sample k at time t0 + k*dt relative to the trigger.
 #[derive(Clone)]
 pub struct Record {
@@ -413,7 +420,7 @@ impl Source {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
-            publish_hw(&mut g, m, Publish::Stamp);
+            publish_hw(&mut g, Publish::Stamp(&*m));
             g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             g.stop_view = None;
             g.replay = None;
@@ -454,7 +461,7 @@ impl Source {
             if released || (!hold && g.stamp != m.hw_stamp) {
                 g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
-            publish_hw(&mut g, m, Publish::Request);
+            publish_hw(&mut g, Publish::Request(&*m));
             if !hold {
                 (g.stop_view, g.replay) = (None, None);
                 publish(m);
@@ -463,8 +470,13 @@ impl Source {
             // STOP cancels an unconsumed own-edge request. A FORCE pressed from STOP queues a new request and
             // releases the hold; do not clear it when STOP is published again before that release is visible.
             #[cfg(oos_board = "mho")]
-            if hold && !g.hold {
-                g.force = false;
+            {
+                if hold && !g.hold {
+                    g.force = false;
+                }
+                if hold != g.hold && g.mho_raw.own {
+                    g.mho_raw.revision += 1;
+                }
             }
             (g.hold, g.final_req) = (hold, req);
             return g.final_ack >= req && g.queue.is_empty();
@@ -626,6 +638,72 @@ impl Source {
             return g.trig_fired.filter(|_| g.readings_stamp == g.stamp);
         }
         None
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_average_aborted(&self, stamp: u64) -> bool {
+        matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.average_abort == Some(stamp))
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_counted_generation(&self, stamp: u64) -> bool {
+        matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.average_generation == Some(stamp))
+    }
+
+    /// Settings edits withdraw a cancelled or outdated shot under the same lock as its admission and publication.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_single_edit(&self, m: &Model, explicit_pending: bool) -> SingleEdit {
+        let Source::Hw { shared, .. } = self else { return SingleEdit::Ordinary };
+        let want = board().want(m);
+        let mut g = hw(shared);
+        if !g.mho_raw.own {
+            return SingleEdit::Ordinary;
+        }
+        // An explicit arm awaiting the next step already owns a new receipt, but the shared request is still old.
+        if explicit_pending {
+            return if want.processing.average_count().is_some() { SingleEdit::Keep } else { SingleEdit::Ordinary };
+        }
+        let single = !g.hold && g.stamp == m.hw_stamp && g.want.as_ref().is_some_and(|w| w.single);
+        let counted =
+            single && g.mho_raw.average_generation == Some(m.hw_stamp) && g.mho_raw.average_stop != Some(m.hw_stamp);
+        let changed =
+            g.want.as_ref() != Some(&want) || g.mho_raw.average_software_trigger != mho_average_software_trigger(m);
+        if counted {
+            if !changed {
+                return SingleEdit::Keep;
+            }
+            g.hold = true;
+            g.force = false;
+            publish_hw(&mut g, Publish::Withdraw);
+            g.mho_raw.revision += 1;
+            g.mho_raw.average_stop = Some(m.hw_stamp);
+            g.mho_raw.average_progress = None;
+            if g.mho_raw.average_commit_revision.take().is_some() {
+                g.mho_raw.record = None;
+                g.frame = Default::default();
+            }
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+            g.status = "Average Single cancelled; press Single to start again".into();
+            SingleEdit::Cancelled
+        } else {
+            // Withdraw the old Average request before an owner that copied it can claim it. The ordinary
+            // Single path can still rearm, but an already-claimed counted shot must take the branch above.
+            if g.want.as_ref().is_some_and(|w| w.single && w.processing.average_count().is_some()) {
+                publish_hw(&mut g, Publish::Withdraw);
+                g.mho_raw.revision += 1;
+            }
+            SingleEdit::Ordinary
+        }
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_stop_counted(&self, stamp: u64) {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            if g.mho_raw.own {
+                g.mho_raw.average_stop = Some(stamp);
+            }
+        }
     }
 
     /// Hardware source: FPGA version (0 = not reached) and the latest XADC reading (die degC, VCCINT V).
@@ -832,6 +910,11 @@ struct ScreenGrid {
     level: f64,
 }
 
+#[cfg(oos_board = "mho")]
+fn mho_average_software_trigger(m: &Model) -> bool {
+    m.trig_type != TrigType::Edge || m.zones.iter().any(crate::zone::Zone::usable)
+}
+
 /// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
 /// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
 fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
@@ -844,21 +927,44 @@ fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
 
 /// What `publish_hw` hands to the acquisition thread.
 #[derive(Clone, Copy)]
-enum Publish {
-    /// The whole request of `m`: its settings with the stamp `Source::hw_hold` decided on.
-    Request,
-    /// Only the stamp CLEAR moved: the settings stay those `hw_hold` published last (a mixed-bus candidate is not `m`).
-    Stamp,
+enum Publish<'a> {
+    /// The whole request of the model: its settings with the stamp `Source::hw_hold` decided on.
+    Request(&'a Model),
+    /// Only the stamp CLEAR moved: the settings stay those `hw_hold` published last (a mixed-bus candidate is not the
+    /// model).
+    Stamp(&'a Model),
+    /// No request at all, the stamp as it is: the MHO's own owner arms nothing until the next `Request`
+    /// (`withdraw_hw`).
+    #[cfg(oos_board = "mho")]
+    Withdraw,
 }
 
 /// The settings and identity that the hardware consumes as one request; the caller owns the shared lock. The one writer
 /// of `Shared::want` and `Shared::stamp` (`identity_tests` holds the rest of `ui/src` to reading them):
 /// `Source::hw_hold` decides whether a changed request moves the stamp and publishes it, the step's `acquire_hw`
-/// publishes the request of `m` again, CLEAR only the stamp it moved.
-fn publish_hw(g: &mut crate::board::Shared, m: &Model, what: Publish) {
+/// publishes the request of the model again, CLEAR only the stamp it moved. On the MHO's own path a request is also
+/// withdrawn here (`Publish::Withdraw`).
+fn publish_hw(g: &mut crate::board::Shared, what: Publish) {
+    let m = match what {
+        Publish::Request(m) | Publish::Stamp(m) => m,
+        #[cfg(oos_board = "mho")]
+        Publish::Withdraw => {
+            g.want = None;
+            return;
+        }
+    };
     g.stamp = m.hw_stamp;
-    if let Publish::Stamp = what {
+    if let Publish::Stamp(_) = what {
         return;
+    }
+    // a running own path's request that changes, or whose trigger is decided otherwise, is a new revision
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own && !g.hold {
+        let software_trigger = mho_average_software_trigger(m);
+        if g.want.as_ref() != Some(&board().want(m)) || g.mho_raw.average_software_trigger != software_trigger {
+            g.mho_raw.revision += 1;
+            g.mho_raw.average_software_trigger = software_trigger;
+        }
     }
     g.want = Some(board().want(m));
     g.deep_raw = crate::deepmeas::want(m);
@@ -866,6 +972,14 @@ fn publish_hw(g: &mut crate::board::Shared, m: &Model, what: Publish) {
     g.cores = m.cores;
     g.avg_clear = m.hw_avg_clear;
     publish_afg(g, m);
+}
+
+/// The MHO's own path withdraws the request it has under the caller's lock (`Publish::Withdraw`): the owner's held pass
+/// once it answered the final request, and the owner's withdrawal when it ends, as the screen does for a cancelled or
+/// edited Average Single and for CLEAR. The stamp stays; nothing is armed until the screen publishes a request again.
+#[cfg(oos_board = "mho")]
+pub(crate) fn withdraw_hw(g: &mut crate::board::Shared) {
+    publish_hw(g, Publish::Withdraw);
 }
 
 fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
@@ -877,12 +991,27 @@ fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
 /// A hardware acquisition: the newest frame of the board thread, or None.
 fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
     let mut g = hw(shared);
-    publish_hw(&mut g, m, Publish::Request);
+    publish_hw(&mut g, Publish::Request(m));
     (g.stop_view, g.replay) = (None, None);
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
     let fresh = loop {
         match g.pop_current(m.hw_stamp, crate::board::pipe::counters()) {
+            // a counted Average result: of the current stamp (`pop_current`), taken only while its request revision
+            // is current; a stale one ends the shot
+            #[cfg(oos_board = "mho")]
+            Some(f) if f.own_average.is_some_and(|(_, _, updates)| updates.is_some()) => {
+                if m.run == RunState::Run
+                    && m.trig_mode == TrigMode::Single
+                    && g.mho_raw.average_commit_revision == Some(g.mho_raw.revision)
+                    && current_own_average(m, &f)
+                {
+                    g.mho_raw.average_generation = None;
+                    break Some(f);
+                }
+                g.mho_raw.average_abort = Some(f.stamp);
+                left_out(&mut g, &f);
+            }
             Some(f) if !current_own_average(m, &f) => left_out(&mut g, &f),
             f => break f,
         }
@@ -1496,6 +1625,46 @@ fn trace_points(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn a_clear_or_setting_change_discards_the_queued_counted_completion() {
+        use super::{acquire_hw, board, hw, Board};
+        use crate::board::{Frame, HwShared, Shared};
+        use crate::model::{AcqMode, Model, RunState, TrigMode};
+        for clear in [true, false] {
+            let mut m = Model {
+                run: RunState::Run,
+                trig_mode: TrigMode::Single,
+                acq: AcqMode::Average,
+                avg_count: 2,
+                hw_stamp: 1,
+                ..Model::default()
+            };
+            let out: HwShared = Default::default();
+            {
+                let mut g: std::sync::MutexGuard<'_, Shared> = hw(&out);
+                g.mho_raw.own = true;
+                g.mho_raw.average_generation = Some(1);
+                g.mho_raw.average_commit_revision = Some(0);
+                g.want = Some(board().want(&m));
+                g.mho_raw.average_software_trigger = m.trig_type != crate::model::TrigType::Edge;
+                g.queue.push_back(Frame {
+                    stamp: 1,
+                    hw_peak: Some(false),
+                    own_average: Some((2, 0, Some(2))),
+                    ..Frame::default()
+                });
+            }
+            if clear {
+                m.hw_avg_clear += 1;
+            } else {
+                m.trig_level += 0.1;
+            }
+            assert!(acquire_hw(&m, &out, &mut 0).is_none());
+            assert_eq!(hw(&out).mho_raw.average_abort, Some(1));
+        }
+    }
+
     /// One span a column (`trace_points`): a square of 3600 points is as bright on its vertical edge as on its flat
     /// parts, every lit pixel once the weight, the edge column lit over the whole step.
     #[test]
@@ -1915,5 +2084,49 @@ mod own_request_tests {
         source.hw_hold(&mut m, true, 1, false, true, |_| {});
         let g = shared.lock().unwrap();
         assert!(g.hold && !g.force, "the memory latch kept a pending FORCE");
+    }
+
+    /// A running own Average Single of `m` (stamp 1) published as the step publishes it.
+    fn own_average_single(m: &mut Model) -> (crate::board::HwShared, Source) {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().mho_raw.own = true;
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        *m = Model {
+            run: RunState::Run,
+            trig_mode: TrigMode::Single,
+            acq: AcqMode::Average,
+            avg_count: 2,
+            hw_stamp: 1,
+            ..Model::default()
+        };
+        source.hw_hold(m, false, 1, false, false, |_| {});
+        assert_eq!(shared.lock().unwrap().stamp, 1);
+        (shared, source)
+    }
+
+    // Break it catches: an edit that cancels a claimed counted Average Single, or one of an Average Single not yet
+    // claimed, leaving the old request published until the next step, so that an owner that copied it claims a counted
+    // shot of settings the screen has left.
+    #[test]
+    fn an_edited_average_single_withdraws_its_request_at_once() {
+        for claimed in [true, false] {
+            let mut m = Model::default();
+            let (shared, source) = own_average_single(&mut m);
+            let revision = {
+                let mut g = shared.lock().unwrap();
+                g.mho_raw.average_generation = claimed.then_some(1);
+                g.mho_raw.revision
+            };
+            m.trig_level += 0.1;
+            let edit = source.mho_single_edit(&m, true);
+            let g = shared.lock().unwrap();
+            assert_eq!(g.want, None, "claimed={claimed}: the old request stays published");
+            assert_eq!((g.stamp, g.mho_raw.revision), (1, revision + 1), "claimed={claimed}");
+            if claimed {
+                assert!(matches!(edit, SingleEdit::Cancelled) && g.hold && g.mho_raw.average_stop == Some(1));
+            } else {
+                assert!(matches!(edit, SingleEdit::Ordinary) && !g.hold);
+            }
+        }
     }
 }

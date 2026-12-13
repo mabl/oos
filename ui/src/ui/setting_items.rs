@@ -215,7 +215,12 @@ impl Ui {
             Item::MaskOn if self.m.mask_on && self.mask_sw.mask.is_none() => self.create_mask(),
             Item::MaskInvert => self.build_mask(),
             // the menu's Single also starts the acquisition
-            Item::TrigMode if self.m.trig_mode == TrigMode::Single => self.m.run = RunState::Run,
+            Item::TrigMode if self.m.trig_mode == TrigMode::Single => {
+                self.m.run = RunState::Run;
+                self.scpi_arm_operation();
+                self.settings_changed_after_single();
+                return true;
+            }
             Item::AcqAvgHw if self.m.avg_hw && !board().avg_hw(&self.m) => {
                 self.toast("HW average needs a count of 2..1024 and ordinary records: software average")
             }

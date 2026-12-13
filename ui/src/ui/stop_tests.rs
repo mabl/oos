@@ -5,6 +5,291 @@
 //! STOP, Clear and RUN after STOP, `*OPC?` after `:STOP`, and the stamps of SINGLE after Default. The other tests
 //! of the acquisition are in `acquisition_tests.rs`.
 
+#[cfg(oos_board = "mho")]
+#[test]
+fn counted_single_count_edit_stops_without_a_replacement() {
+    use super::scpi_operations::OperationState;
+    use super::*;
+    use crate::board::{Frame, HwShared};
+    use crate::scpi::Program;
+
+    crate::board::mho::test_own_seeded();
+    for (panel, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let shared: HwShared = Default::default();
+        shared.lock().unwrap().mho_raw.own = true;
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        let (mut scpi, _, cv) = testkit::scpi_session();
+        ui.m.acq = AcqMode::Average;
+        scpi.exec_line(&mut ui, &cv, ":ACQ:AVER 1024");
+        ui.panel_key(key::SINGLE);
+        ui.step(0.02);
+        let stamp = ui.m.hw_stamp;
+        let mut fence = Program::new("*OPC?");
+        assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+        let operation = ui.scpi_operations();
+        {
+            let mut g = shared.lock().unwrap();
+            assert_eq!(g.stamp, stamp);
+            assert!(g.want.as_ref().unwrap().single);
+            g.mho_raw.average_generation = Some(stamp);
+        }
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:LAB:CONT test;:ACQ:AVER 1024");
+        ui.step(0.02);
+        assert_eq!(ui.m.hw_stamp, stamp, "display and no-op edits must not rearm the shot");
+        assert_eq!(operation.state(&ui), OperationState::Pending);
+        {
+            let mut g = shared.lock().unwrap();
+            if queued {
+                g.mho_raw.average_commit_revision = Some(g.mho_raw.revision);
+                g.frame = Frame {
+                    seq: 1,
+                    stamp,
+                    hw_peak: Some(false),
+                    own_average: Some((1024, ui.m.hw_avg_clear, Some(1024))),
+                    ..Frame::default()
+                };
+                let f = g.frame.clone();
+                g.queue.push_back(f);
+            }
+        }
+        if panel {
+            ui.open_menu(MenuId::Acquire);
+            let d = ui.dlg_layout().unwrap();
+            let r = d.rows.iter().find(|r| r.it == Item::AcqAvg).unwrap().ctrl;
+            ui.tap(r.right() - 3, r.y + r.h / 2);
+        } else {
+            scpi.exec_line(&mut ui, &cv, ":ACQ:AVER 2048");
+        }
+        assert_eq!(ui.m.avg_count, 2048, "2048 is only on the own-path count ladder");
+        for _ in 0..3 {
+            ui.step(0.02);
+        }
+        assert_eq!(ui.m.run, RunState::Stop, "panel={panel}, queued={queued}");
+        assert_eq!(ui.m.hw_stamp, stamp, "a settings edit must not make a new Single stamp");
+        assert!(ui.last[0].is_none());
+        assert_eq!(operation.state(&ui), OperationState::Cancelled);
+        assert_eq!(scpi.poll_program(&mut ui, &cv, &mut fence), Some(Vec::new()));
+        assert!(scpi.exec_line(&mut ui, &cv, ":SYST:ERR?").starts_with(b"-410,"));
+        let g = shared.lock().unwrap();
+        assert!(g.hold && g.queue.is_empty());
+        assert!(g.mho_raw.average_commit_revision.is_none());
+        assert_eq!(g.frame.seq, 0);
+        assert!(g.want.is_none(), "cancellation withdraws the request before the owner acknowledges STOP");
+        drop(g);
+
+        scpi.exec_line(&mut ui, &cv, ":ACQ:AVER 16;:SINGLE");
+        ui.step(0.02);
+        assert_eq!(ui.m.hw_stamp, stamp + 1);
+        assert_eq!(ui.m.run, RunState::Run);
+        assert_eq!(ui.scpi_operations().state(&ui), OperationState::Pending);
+        assert!(shared.lock().unwrap().want.as_ref().unwrap().single);
+
+        let mut next = Program::new("*OPC?");
+        assert!(scpi.poll_program(&mut ui, &cv, &mut next).is_none());
+        {
+            let mut g = shared.lock().unwrap();
+            g.mho_raw.average_generation = Some(stamp + 1);
+            g.mho_raw.average_commit_revision = Some(g.mho_raw.revision);
+            g.queue.push_back(Frame {
+                seq: 2,
+                stamp: stamp + 1,
+                hw_peak: Some(false),
+                own_average: Some((16, ui.m.hw_avg_clear, Some(16))),
+                ch: [vec![0.1; 100], Vec::new(), Vec::new(), Vec::new()],
+                dt: 1e-8,
+                pre: 50,
+                ..Frame::default()
+            });
+        }
+        ui.step(0.02);
+        assert_eq!(ui.m.run, RunState::Stop);
+        assert_eq!(scpi.poll_program(&mut ui, &cv, &mut next), Some(b"1".to_vec()));
+        assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 2);
+    }
+}
+
+#[cfg(oos_board = "mho")]
+#[test]
+fn counted_single_explicit_replacement_and_stop_keep_separate_receipts() {
+    use super::scpi_operations::OperationState;
+    use super::*;
+    use crate::board::{Frame, HwShared};
+    use crate::scpi::Program;
+
+    crate::board::mho::test_own_seeded();
+    let shared: HwShared = Default::default();
+    shared.lock().unwrap().mho_raw.own = true;
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let (mut scpi, _, cv) = testkit::scpi_session();
+    (ui.m.acq, ui.m.avg_count) = (AcqMode::Average, 16);
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    let stamp = ui.m.hw_stamp;
+    let first = ui.scpi_operations();
+    // Not yet claimed: ordinary Average Single still rearms after a setting edit.
+    scpi.exec_line(&mut ui, &cv, ":ACQ:AVER 32");
+    assert!(shared.lock().unwrap().want.is_none());
+    ui.step(0.02);
+    assert_eq!(ui.m.hw_stamp, stamp + 1);
+    assert_eq!(ui.m.run, RunState::Run);
+    assert_eq!(first.state(&ui), OperationState::Cancelled);
+
+    shared.lock().unwrap().mho_raw.average_generation = Some(stamp + 1);
+    let second = ui.scpi_operations();
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    assert_eq!(ui.m.hw_stamp, stamp + 2);
+    assert_eq!(second.state(&ui), OperationState::Cancelled);
+    let third = ui.scpi_operations();
+    {
+        let mut g = shared.lock().unwrap();
+        g.mho_raw.average_generation = Some(stamp + 2);
+        g.mho_raw.average_commit_revision = Some(g.mho_raw.revision);
+        g.queue.push_back(Frame {
+            stamp: stamp + 2,
+            hw_peak: Some(false),
+            own_average: Some((32, ui.m.hw_avg_clear, Some(32))),
+            ..Frame::default()
+        });
+    }
+    let mut stop = Program::new(":STOP;*OPC?");
+    assert!(scpi.poll_program(&mut ui, &cv, &mut stop).is_none());
+    ui.step(0.02);
+    assert_eq!(ui.m.hw_stamp, stamp + 2);
+    assert_eq!(ui.m.run, RunState::Stop);
+    assert!(shared.lock().unwrap().hold);
+    assert!(ui.last[0].is_none());
+    assert_eq!(third.state(&ui), OperationState::Cancelled);
+    assert_eq!(scpi.poll_program(&mut ui, &cv, &mut stop), Some(b"1".to_vec()));
+}
+
+#[cfg(oos_board = "mho")]
+fn counted_pair() -> (super::Ui, crate::board::HwShared) {
+    use super::*;
+    crate::board::mho::test_own_seeded();
+    let shared: crate::board::HwShared = Default::default();
+    shared.lock().unwrap().mho_raw.own = true;
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    for (i, ch) in ui.m.ch.iter_mut().enumerate() {
+        ch.on = i == 0 || i == 3;
+    }
+    ui.m.set_trigger_wave(WaveId::Ch(0), false);
+    ui.m.set_sweep(TrigMode::Normal);
+    (ui.m.acq, ui.m.avg_count) = (AcqMode::Average, 16);
+    (ui, shared)
+}
+
+#[cfg(oos_board = "mho")]
+fn queue_counted(ui: &super::Ui, shared: &crate::board::HwShared, seq: u64) {
+    use crate::board::Frame;
+    let mut g = shared.lock().unwrap();
+    let want = g.want.as_ref().unwrap();
+    assert!(want.own_seeded && want.single);
+    assert_eq!(want.chans.iter().map(|c| c.ch).collect::<Vec<_>>(), [1, 4]);
+    g.mho_raw.average_generation = Some(ui.m.hw_stamp);
+    g.mho_raw.average_commit_revision = Some(g.mho_raw.revision);
+    let samples = vec![0.1; 100];
+    g.frame = Frame {
+        seq,
+        stamp: ui.m.hw_stamp,
+        hw_peak: Some(false),
+        own_average: Some((16, ui.m.hw_avg_clear, Some(16))),
+        ch: [samples.clone(), Vec::new(), Vec::new(), samples],
+        dt: 1e-8,
+        pre: 50,
+        ..Frame::default()
+    };
+    let f = g.frame.clone();
+    g.queue.push_back(f);
+}
+
+#[cfg(oos_board = "mho")]
+fn tap_trigger_option(ui: &mut super::Ui, item: super::Item, option: &str) {
+    use super::*;
+    ui.open_menu(MenuId::Trigger);
+    let d = ui.dlg_layout().unwrap();
+    let row = d.rows.iter().find(|r| r.it == item).unwrap();
+    let Ctl::Seg(opts, _) = &row.ctl else { panic!("expected segmented trigger options") };
+    let i = opts.iter().position(|o| o == option).unwrap() as i32;
+    let r = row.ctrl;
+    ui.tap(r.x + (2 * i + 1) * r.w / (2 * opts.len() as i32), r.y + r.h / 2);
+}
+
+#[cfg(oos_board = "mho")]
+#[test]
+fn counted_single_fresh_arm_does_not_inherit_the_previous_receipt() {
+    use super::*;
+    use crate::scpi::Program;
+
+    for panel in [false, true] {
+        let (mut ui, shared) = counted_pair();
+        let (mut scpi, _, cv) = testkit::scpi_session();
+        let mut first = Program::new(":SINGLE;*OPC?");
+        assert!(scpi.poll_program(&mut ui, &cv, &mut first).is_none());
+        ui.step(0.02);
+        queue_counted(&ui, &shared, 1);
+        ui.step(0.02);
+        ui.step(0.02);
+        assert_eq!(ui.m.run, RunState::Stop);
+        assert_eq!(scpi.poll_program(&mut ui, &cv, &mut first), Some(b"1".to_vec()));
+
+        let before;
+        let mut next = if panel {
+            tap_trigger_option(&mut ui, Item::TrigMode, "Normal");
+            before = ui.m.hw_stamp;
+            tap_trigger_option(&mut ui, Item::TrigMode, "Single");
+            Program::new("*OPC?")
+        } else {
+            scpi.exec_line(&mut ui, &cv, ":RUN");
+            ui.step(0.02);
+            assert!(!shared.lock().unwrap().want.as_ref().unwrap().single);
+            before = ui.m.hw_stamp;
+            Program::new(":SINGLE;:CHAN1:LAB:CONT test;*OPC?")
+        };
+        assert!(scpi.poll_program(&mut ui, &cv, &mut next).is_none(), "panel={panel}");
+        assert_eq!(ui.m.run, RunState::Run);
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:LAB:CONT followup");
+        assert!(scpi.poll_program(&mut ui, &cv, &mut next).is_none());
+        ui.step(0.02);
+        assert_eq!(ui.m.hw_stamp, before + 1);
+        assert!(scpi.poll_program(&mut ui, &cv, &mut next).is_none());
+        queue_counted(&ui, &shared, 2);
+        ui.step(0.02);
+        assert_eq!(scpi.poll_program(&mut ui, &cv, &mut next), Some(b"1".to_vec()));
+        assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 2);
+    }
+}
+
+#[cfg(oos_board = "mho")]
+#[test]
+fn counted_single_live_trigger_source_edit_discards_queued_completion() {
+    use super::*;
+    use crate::scpi::Program;
+
+    for panel in [true, false] {
+        let (mut ui, shared) = counted_pair();
+        let (mut scpi, _, cv) = testkit::scpi_session();
+        let mut fence = Program::new(":SINGLE;*OPC?");
+        assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+        ui.step(0.02);
+        queue_counted(&ui, &shared, 1);
+        let stamp = ui.m.hw_stamp;
+        if panel {
+            tap_trigger_option(&mut ui, Item::TrigSrc, "CH4");
+        } else {
+            scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:SOUR CHAN4");
+        }
+        assert_eq!(ui.m.trigger_wave(), WaveId::Ch(3));
+        ui.step(0.02);
+        assert_eq!(ui.m.run, RunState::Stop, "panel={panel}");
+        assert_eq!(ui.m.hw_stamp, stamp);
+        assert!(ui.last[0].is_none());
+        assert!(shared.lock().unwrap().queue.is_empty());
+        assert_eq!(scpi.poll_program(&mut ui, &cv, &mut fence), Some(Vec::new()));
+        assert!(scpi.exec_line(&mut ui, &cv, ":SYST:ERR?").starts_with(b"-410,"));
+    }
+}
+
 // Break it catches (docs/fork/stop-exact.md): a STOP that keeps the pair record on screen while the measurements
 // show an older raw record, a final frame not taken or taken after the stop, frames after it taken, the hardware
 // left arming in STOP or held in RUN, a STOP waiting forever, a plain STOP of a shallow record waiting at all

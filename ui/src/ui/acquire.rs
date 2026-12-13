@@ -512,12 +512,21 @@ impl Ui {
             self.hw_avg_restart();
         }
         self.single_armed = single;
+        #[cfg(oos_board = "mho")]
+        if single && self.src.mho_average_aborted(self.m.hw_stamp) {
+            self.m.run = RunState::Stop;
+            self.toast("Average Single ended without a result; press Single to start again");
+        }
         // a board that applies only some settings puts the others back and says which (`Board::hold_to`)
         if self.src.is_hw() {
             if let Some(why) = board().hold_to(&mut self.m) {
                 self.mark_changed();
                 self.toast(&why);
             }
+        }
+        #[cfg(oos_board = "mho")]
+        {
+            self.ops.single_before_step = false;
         }
         self.bus_candidate_guard_tick();
         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
@@ -585,6 +594,13 @@ impl Ui {
         // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm
         let needs_raw = self.needs_raw();
         let hold = !running && (self.last[0].is_some() || self.cleared);
+        #[cfg(oos_board = "mho")]
+        let hold = {
+            if !running && self.seen.running {
+                self.src.mho_stop_counted(self.m.hw_stamp);
+            }
+            hold || (!running && self.src.mho_counted_generation(self.m.hw_stamp))
+        };
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
@@ -1110,8 +1126,14 @@ impl Ui {
         } else if self.m.trig_mode == TrigMode::Single && !self.last[0].as_ref().is_some_and(|r| r.partial) {
             self.scpi_finish_operation(OperationToken::Single(self.ops.single));
             self.m.run = RunState::Stop;
-            if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.own_average.is_some()) {
-                self.toast("Average Single: first readable record; contributor count not reported");
+            if let Some((_, _, updates)) =
+                self.last[0].as_ref().and_then(|r| r.raw.as_ref()).and_then(|r| r.frame.own_average)
+            {
+                if let Some(n) = updates {
+                    self.toast(&format!("Average Single: {n} updates (recursive average)"));
+                } else {
+                    self.toast("Average Single: first readable record; contributor count not reported");
+                }
             }
             return true;
         }
