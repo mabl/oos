@@ -61,37 +61,53 @@ fn pair_delays(inputs: PairInputs, master: SingleChannel, channel_fs: [i64; 4], 
 /// source changed. Playback with bit 30 clear moved each lane by its fine code
 /// in whole samples. Rounding keeps the centred codes equal at these rates.
 fn pair_fine_code(v: &View, residual: i64) -> u32 {
-    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
+    nearest_away(fine_numerator(v.dt, v.post_fine, residual).into(), v.dt.into()) as u32
+}
+
+/// The fine numerator on the native grid before any mode term, fs: `7 * dt + post_fine + residual`.
+pub(crate) fn fine_numerator(dt: i64, post_fine: i64, residual: i64) -> i64 {
+    7 * dt + post_fine + residual
+}
+
+/// `numerator / period` for a positive period, rounded to the nearest integer with ties away from zero.
+pub(crate) fn nearest_away(numerator: i128, period: i128) -> i128 {
     let remainder = numerator % period;
     let magnitude = remainder.abs();
     let adjustment = if magnitude >= period - magnitude { remainder.signum() } else { 0 };
-    (numerator / period + adjustment) as u32
+    numerator / period + adjustment
+}
+
+/// The fine residual of each wire lane against the shape's trigger source, in lane order (unused lanes 0).
+pub(crate) fn lane_residuals(shape: AcquisitionShape) -> [i64; 4] {
+    channel_delay_words(shape, [0; 2]).1
+}
+
+/// The two channel-delay words from their current values, and the fine residual of each wire lane against the
+/// trigger source, from one split of the board terms. OOS does not supply channel or probe deskew (G-ACQ-26).
+fn channel_delay_words(shape: AcquisitionShape, [s1080, s1084]: [u32; 2]) -> ([u32; 2], [i64; 4]) {
+    let trigger = shape.trigger();
+    if let Some(inputs) = shape.pair_inputs() {
+        let (word, [a, b]) = pair_delays(inputs, trigger, [0; 4], [0; 4]);
+        return ([word, s1084], [a, b, 0, 0]);
+    }
+    let (coarse, residual) = single_residuals(trigger);
+    if shape.lane_mode() == LaneMode::Quad {
+        let [a, b, c, d] = coarse.map(|t| ((120 + t / (4 * i64::from(CHANNEL_DELAY_POINT_FS))) as u32) & 0xffff);
+        let shift = spu::CHANNEL_DELAY_HIGH_SHIFT;
+        return ([a << shift | b, c << shift | d], residual);
+    }
+    let code = channel_delay_code(coarse[trigger.index()]) << spu::CHANNEL_DELAY_HIGH_SHIFT;
+    ([(s1080 & spu::CHANNEL_DELAY_LOW) | code, s1084], [residual[trigger.index()], 0, 0, 0])
 }
 
 impl<I: Io> Seq<'_, I> {
     /// Program the two channel-delay words and return the residuals for the
     /// main waveform timing in the same pass, using one trigger source.
     pub(super) fn channel_delays(&mut self) -> [i64; 4] {
-        // OOS does not supply channel or probe deskew (G-ACQ-26).
-        let (word, residual) = if let Some(inputs) = self.s.shape.pair_inputs() {
-            let (word, [a, b]) = pair_delays(inputs, self.s.channel(), [0; 4], [0; 4]);
-            (word, [a, b, 0, 0])
-        } else {
-            let ch = self.s.channel().index();
-            let (coarse, residual) = single_residuals(self.s.channel());
-            if self.s.shape.lane_mode() == LaneMode::Quad {
-                let [a, b, c, d] =
-                    coarse.map(|t| ((120 + t / (4 * i64::from(CHANNEL_DELAY_POINT_FS))) as u32) & 0xffff);
-                self.s.s1084 = c << spu::CHANNEL_DELAY_HIGH_SHIFT | d;
-                (a << spu::CHANNEL_DELAY_HIGH_SHIFT | b, residual)
-            } else {
-                let code = channel_delay_code(coarse[ch]) << spu::CHANNEL_DELAY_HIGH_SHIFT;
-                ((self.s.s1080 & spu::CHANNEL_DELAY_LOW) | code, [residual[ch], 0, 0, 0])
-            }
-        };
-        self.s.s1080 = word;
-        self.w(spu::CHANNEL_DELAY[0], word);
-        self.w(spu::CHANNEL_DELAY[1], self.s.s1084);
+        let ([s1080, s1084], residual) = channel_delay_words(self.s.shape, [self.s.s1080, self.s.s1084]);
+        (self.s.s1080, self.s.s1084) = (s1080, s1084);
+        self.w(spu::CHANNEL_DELAY[0], s1080);
+        self.w(spu::CHANNEL_DELAY[1], s1084);
         residual
     }
 
@@ -169,6 +185,18 @@ impl<I: Io> Seq<'_, I> {
             }
         }
     }
+}
+
+/// The own writer's main fine-delay codes for a shape and view on a mock bus, in lane order.
+#[cfg(test)]
+pub(crate) fn own_fine_codes(shape: AcquisitionShape, v: &View) -> Vec<u32> {
+    let mut board = super::tests::Board::default();
+    let mut scope = Scope { shape, ..Scope::default() };
+    scope.with(&mut board, |q| {
+        let residual = q.channel_delays();
+        q.fine_delay(v, residual);
+    });
+    super::tests::writes_to(&board, spu::FINE_DELAY_MAIN)[1..].iter().map(|word| word & spu::DELAY_CODE).collect()
 }
 
 /// Configure CH1+CH4, initially triggered on CH1. The two AFE shadows and calibration

@@ -1,8 +1,9 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Host-only Normal FIR request and coefficient store model, and the loader
-//! the own path's HighRes and bypass writer shares with it.
+//! Host-only Normal FIR request and coefficient store model, its logical
+//! fine-delay codes, and the loader the own path's HighRes and bypass
+//! writer shares with it.
 //! See `docs/protocols/mho-acquisition.md`. No operation here performs I/O.
 
 use super::{
@@ -89,6 +90,12 @@ pub enum Error {
     InconsistentEnable,
     StaleBank(AnalogChannel),
     MissingTaps(Profile, TapBasis),
+    /// The settled rate has no whole sample period in fs.
+    SamplePeriod,
+    /// A post-fine offset outside the prepared range `(-dt, 0]`.
+    PostFine(i64),
+    /// A lane's fine code is outside the delay word's code field or not representable.
+    FineCode(AnalogChannel),
 }
 
 /// Logical plan with checked topology. A selected profile may not have an
@@ -356,3 +363,5 @@ impl Loader {
 
 #[cfg(test)]
 mod tests;
+mod timing;
+pub use timing::FineCodes;

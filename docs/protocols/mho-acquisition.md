@@ -1402,7 +1402,8 @@ rate and effective analogue path. The second pass selects the adjacent mean
 for a 20 MHz input if another input requested a filter and either belongs
 to the sample mask or the layout uses four lanes. The analogue triplet, vertical
 bank and nominal fine fraction do not change in the second pass. The
-fraction is a reference CPU operand, not a timing correction in OOS.
+fraction is a reference CPU operand, not a timing correction on the own
+acquisition path.
 
 The loader model visits all four inputs in physical order. Bypass
 changes the shared enable even for an inactive input. Single- and two-lane
@@ -1433,6 +1434,27 @@ The acquisition path calls neither the plan nor the envelope check. Its
 HighRes and bypass writer runs the plan's loader and request order, one
 profile for every input from the first pair phase. Host tests write the
 plan's candidate traces through that writer onto a mock bus.
+
+For a prepared post-fine offset in `(−dt, 0]` the plan also gives the
+logical main fine-delay code of each wire lane on the native sample grid
+(`NormalPlan::fine_codes`). The numerator is `7 dt + post_fine + residual`,
+with the lane's board residual against the trigger source as the own
+writer computes it. With the plan's final control enabled it adds
+`fraction × dt − dt / 2`, using the first-pass fraction of the lane's
+physical input: a 20 MHz input on the adjacent mean keeps fraction zero,
+and on four lanes the inactive slot uses its own input's. In bypass,
+including calibration bypass, neither term applies, whatever the inputs'
+profiles or lane filter flags. The fraction keeps its binary32 value; the
+numerator is evaluated exactly and rounded once to the nearest code, ties
+away from zero, with no FIR sample shift and no export adjustment. A rate
+without a whole period in fs, an offset outside the range and a code
+outside the delay field are refused. In bypass the codes equal the own
+writer's for two and four lanes and for one input at 1 GSa/s. For one
+input at or below 500 MSa/s the writer still truncates, one code lower
+from `−dt / 2` to just below zero; the plan reports that legacy code
+separately. These are CPU codes only: the acquisition path does not use
+them, and the delay they produce and the filtered lanes' alignment are
+not verified on hardware (G-ACQ-68).
 
 ## 6. Measurements
 

@@ -91,8 +91,11 @@ mod timing;
 mod words;
 pub use grouped::{GroupWave, GroupWaves};
 #[cfg(test)]
+pub(crate) use pair::own_fine_codes;
+#[cfg(test)]
 use pair::start_pair;
 pub use pair::Wave;
+pub(crate) use pair::{fine_numerator, lane_residuals, nearest_away};
 pub use shape::PairInputs;
 pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
 use words::{AcquisitionDelay, ProcessingPulse, ReadoutDelay, ScuControl};
@@ -177,7 +180,7 @@ pub fn channel_delay_code(coarse_fs: i64) -> u32 {
 /// The main fine-delay code (ordinary configuration: Normal, FIR off, Sinc 1, linear 1:1, fractional start 0):
 /// `(7 * dt + post_fine + residual) / dt`.
 pub fn fine_code(v: &View, residual: i64) -> u32 {
-    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
+    let (numerator, period) = (fine_numerator(v.dt, v.post_fine, residual), v.dt);
     // At these rates the bandwidth-specific filter fraction is zero. HighRes
     // still subtracts half the main point period before assigning fine codes.
     let numerator = if matches!(v.processing, Processing::HighRes(_)) {
@@ -186,13 +189,6 @@ pub fn fine_code(v: &View, residual: i64) -> u32 {
         numerator
     };
     (numerator / period) as u32
-}
-
-struct SamplePeriod(i64);
-struct SignedResidual(i64);
-
-fn fine_numerator(v: &View, residual: SignedResidual) -> (i64, SamplePeriod) {
-    (7 * v.dt + v.post_fine + residual.0, SamplePeriod(v.dt))
 }
 
 fn single_stray<'a>(

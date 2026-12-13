@@ -6,10 +6,10 @@ use crate::mho::fir::{design::Design, support::Support};
 use AnalogChannel::{Ch1, Ch2, Ch3, Ch4};
 use Request::{Full, Limit20, Limit200, Limit250};
 
-const CHANNELS: [AnalogChannel; 4] = [Ch1, Ch2, Ch3, Ch4];
-const G1: u64 = SINGLE_HIGH_RATE;
+pub(super) const CHANNELS: [AnalogChannel; 4] = [Ch1, Ch2, Ch3, Ch4];
+pub(super) const G1: u64 = SINGLE_HIGH_RATE;
 
-fn settings(mask: u32, source: AnalogChannel, rate: u64, requests: [Request; 4]) -> Settings {
+pub(super) fn settings(mask: u32, source: AnalogChannel, rate: u64, requests: [Request; 4]) -> Settings {
     Settings {
         model: Model::Mho984,
         shape: AcquisitionShape::from_mask(mask, source).unwrap(),
