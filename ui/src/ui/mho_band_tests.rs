@@ -19,7 +19,8 @@ pub(super) fn screen(channel: usize) -> (Ui, HwShared, Scpi, Canvas) {
     let shared: HwShared = Default::default();
     {
         let mut g = shared.lock().unwrap();
-        (g.mho_raw.own, g.mho_raw.live) = (true, true);
+        g.mho_raw.own = true;
+        g.mho_raw.owner = crate::board::mho::retained::Owner::Ready;
     }
     let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
     for (c, k) in ui.m.ch.iter_mut().enumerate() {

@@ -473,6 +473,12 @@ impl Source {
     ) -> bool {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
+            // an owner that ended confirms no final frame and takes no request (G-ACQ-57)
+            #[cfg(oos_board = "mho")]
+            if g.mho_raw.own && g.mho_raw.owner.ended() {
+                (g.hold, g.final_req) = (hold, req);
+                return false;
+            }
             // The memory latch can hold a fresh source before its first acquisition request.
             if memory_hold {
                 // the latch withdraws a pending FORCE as STOP does, also one given from STOP that it holds already
@@ -759,7 +765,7 @@ impl Source {
     pub(crate) fn mho_single_trials(&self, next: Option<u64>) {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
-            if g.mho_raw.own {
+            if g.mho_raw.own && !g.mho_raw.owner.ended() {
                 g.mho_raw.single_trials = next.map(|stamp| {
                     (stamp, g.mho_raw.single_trials.filter(|&(s, _)| s == stamp).map_or(0, |(_, n)| n) + 1)
                 });
@@ -771,6 +777,24 @@ impl Source {
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_own(&self) -> bool {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.own)
+    }
+
+    /// The MHO's own owner ended or is ending (`board::mho::retained::Owner`): nothing more comes from it, and
+    /// nothing asked of it completes.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_owner_ended(&self) -> bool {
+        matches!(self, Source::Hw { shared, .. } if { let g = hw(shared); g.mho_raw.own && g.mho_raw.owner.ended() })
+    }
+
+    /// `n` frames the screen took out of the queue and then refused (an owner that ended meanwhile, `after_take`):
+    /// left out as an obsolete view, as the queue's own drops are (`Shared::discard_queue`). The caller counts only
+    /// frames that count in the queue (`Frame::queue_counts`).
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_exclude(&self, n: u64) {
+        if let Source::Hw { shared, .. } = self {
+            hw(shared).dropped += n;
+            crate::board::pipe::counters().exclude(crate::board::pipe::Cause::ObsoleteView, n);
+        }
     }
 
     /// An explicit STOP of the MHO's own path with nothing shown (`Ui::own_stop`), at the command: held at once with its
@@ -944,7 +968,10 @@ impl Source {
     /// as an obsolete view (`drain_queue`); none is left out for the screen's pace.
     pub fn drain_newest(&mut self) -> Vec<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
-            return drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
+            let frames = drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
+            #[cfg(all(test, oos_board = "mho"))]
+            taken("drain");
+            return frames;
         }
         Vec::new()
     }
@@ -1113,6 +1140,10 @@ fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
 /// A hardware acquisition: the newest frame of the board thread, or None.
 fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
     let mut g = hw(shared);
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own && g.mho_raw.owner.ended() {
+        return None;
+    }
     // the held own path's queue is only drained (a STOP's last capture): nothing published, the STOP's view kept
     if !(own_path(&g) && g.hold) {
         publish_hw(&mut g, Publish::Request(m));
@@ -1151,7 +1182,32 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     };
     *seen = f.seq;
     drop(g);
+    #[cfg(all(test, oos_board = "mho"))]
+    taken("record");
     Some(hw_record(m, f))
+}
+
+/// What runs once after the screen next takes hardware frames (`after_take`).
+#[cfg(all(test, oos_board = "mho"))]
+type AfterTake = Option<Box<dyn FnOnce(&'static str)>>;
+
+#[cfg(all(test, oos_board = "mho"))]
+thread_local! {
+    static AFTER_TAKE: std::cell::RefCell<AfterTake> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` once, on this thread, after the screen next takes hardware frames out of the shared state and before it
+/// accepts them, with where it took them (`drain`: the fast path, `record`: the record path).
+#[cfg(all(test, oos_board = "mho"))]
+pub(crate) fn after_take(f: impl FnOnce(&'static str) + 'static) {
+    AFTER_TAKE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(all(test, oos_board = "mho"))]
+fn taken(site: &'static str) {
+    if let Some(f) = AFTER_TAKE.with(|h| h.borrow_mut().take()) {
+        f(site);
+    }
 }
 
 /// A frame of the current stamp that the screen does not take after all, counted as left out under an obsolete view
@@ -2254,6 +2310,16 @@ mod own_request_tests {
                 assert!(matches!(edit, SingleEdit::Ordinary) && !g.hold);
             }
         }
+    }
+
+    // Break it catches: frames the screen refused after taking them out of the queue lost from the dropped count.
+    #[test]
+    fn frames_refused_after_the_take_count_as_dropped() {
+        let shared: crate::board::HwShared = Default::default();
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        shared.lock().unwrap().dropped = 2;
+        source.mho_exclude(3);
+        assert_eq!(shared.lock().unwrap().dropped, 5);
     }
 
     fn frame(stamp: u64, seq: u64) -> crate::board::Frame {

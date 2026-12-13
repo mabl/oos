@@ -75,7 +75,7 @@ pub(super) fn unseeded(out: &HwShared, kind: Kind) -> Screen {
     {
         let mut g = lock(out);
         g.mho_raw.own = true;
-        g.mho_raw.live = true;
+        g.mho_raw.owner = retained::Owner::Ready;
     }
     let mut ui = Ui::new(crate::wave::Source::Hw { shared: out.clone(), seen: 0 });
     let m = &mut ui.m;

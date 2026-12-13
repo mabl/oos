@@ -594,6 +594,20 @@ segments or of a zone while the Single runs, also from the panel (the segment pi
 settings edit of the Single, with the same effect. A counted Average Single is never repeated by a trial; it claims no
 zone trigger and takes no segments.
 
+**The owner's lifecycle.** oos-ui knows from its launch with `--mho-own` that the own path drives the board, but the
+owner is *starting* until it holds the board lock, has taken and checked the hand-over and has opened its I/O; only
+then is it *ready*. A refused lock ends it without board I/O, without removing the hand-over and without a supply
+request: those belong to the lock's holder. A failure ends it too, startup or runtime. In both cases one lock of the
+shared state withdraws everything the screen could still take: the queued frames, the rate and depth of the latest
+frame, the stopped record, a page waiting for it, the Average progress and the request; the generation advances. A
+capture or page read in flight is then not published: a page answers that the acquisition has ended. The final-frame
+request of a STOP is not answered. The screen checks the owner again where it accepts a frame it took out before:
+on the record path before it keeps a record, on the fast path before it draws, so a frame converted while the owner
+ended is neither kept nor drawn and completes nothing. The live screen goes to STOP and confirms nothing asked of the
+owner: a pending Single, including a counted Average Single, and a STOP waiting for its final frame are reported
+cancelled to `*OPC?`, an auto set-up ends cancelled with the set-up from before it, and a later live RUN or Single
+arms nothing. The records the screen accepted before stay; a stored-reference or SIM session runs on.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's

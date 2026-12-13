@@ -123,7 +123,7 @@ impl Bench {
         {
             let mut g = lock(&out);
             g.mho_raw.own = true;
-            g.mho_raw.live = true;
+            g.mho_raw.owner = retained::Owner::Ready;
         }
         let o = owner(mask);
         let mut ui = Ui::new(crate::wave::Source::Hw { shared: out.clone(), seen: 0 });
@@ -588,9 +588,9 @@ fn a_stopped_record_keeps_its_settings_and_a_stale_one_is_unavailable() {
     lock(&b.out).mho_raw.record = record.map(|r| retained::Record { seq: r.seq + 1, ..r });
     stale(&mut b, "of another frame");
     lock(&b.out).mho_raw.record = record;
-    lock(&b.out).mho_raw.live = false;
+    lock(&b.out).mho_raw.owner = retained::Owner::Ending;
     stale(&mut b, "the owner stopped");
-    lock(&b.out).mho_raw.live = true;
+    lock(&b.out).mho_raw.owner = retained::Owner::Ready;
     b.ui.m.run = RunState::Run;
     stale(&mut b, "RUN");
 }

@@ -52,10 +52,31 @@ pub(crate) struct Page {
     pub reply: SyncSender<Result<Vec<f32>, String>>,
 }
 
+/// Where the own path's owner is (G-ACQ-57). The screen knows the own path from the launch (`Retained::own`), but
+/// takes its frames, pages and receipts only from a ready owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// launched: the board's lock, the hand-over and its checks not yet taken
+    #[default]
+    Starting,
+    /// the board taken: acquires for the screen
+    Ready,
+    /// ending, everything it published withdrawn (`withdraw`): a failure's cleanup, or the screen's request to end
+    Ending,
+    /// ended: the disposition of an orderly end, or the failure with its cleanup
+    Ended(Result<String, String>),
+}
+
+impl Owner {
+    pub fn ended(&self) -> bool {
+        matches!(self, Owner::Ending | Owner::Ended(_))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Retained {
     pub own: bool,
-    pub live: bool,
+    pub owner: Owner,
     pub inflight: bool,
     pub record: Option<Record>,
     pub page: Option<Page>,
@@ -81,6 +102,30 @@ pub(crate) struct Retained {
     pub average_software_trigger: bool,
 }
 
+/// What a page asked of an owner that ended gets.
+pub(crate) const ENDED: &str = "the acquisition has ended";
+
+/// The owner ends (`Owner::Ending`, unless it has): under the caller's lock everything the screen could still take of
+/// it goes at once: the queued frames, the rate and depth of the latest frame, the stopped record, a page waiting for
+/// it, the Average progress and the request. The generation advances, so a capture or page in flight publishes
+/// nothing. What the screen accepted before stays.
+pub(crate) fn withdraw(g: &mut crate::board::Shared) {
+    let r = &mut g.mho_raw;
+    if !r.owner.ended() {
+        r.owner = Owner::Ending;
+    }
+    r.revision += 1;
+    (r.frame_revision, r.record) = (None, None);
+    r.single_trials = None;
+    (r.average_progress, r.average_generation, r.average_commit_revision) = (None, None, None);
+    if let Some(p) = r.page.take() {
+        let _ = p.reply.send(Err(ENDED.into()));
+    }
+    g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+    crate::wave::withdraw_hw(g);
+    g.force = false;
+}
+
 /// One page, with no UI/board lock held over the wait. The deadline only abandons the reply.
 /// The hardware owner must still finish or fail the transfer before doing any other I/O.
 pub(crate) fn read(shared: &HwShared, generation: u64, channel: usize, range: Range<u32>) -> Result<Vec<f32>, String> {
@@ -88,7 +133,7 @@ pub(crate) fn read(shared: &HwShared, generation: u64, channel: usize, range: Ra
     let wait = Duration::from_secs(2);
     {
         let mut g = lock(shared);
-        if !g.mho_raw.live || !g.hold || g.mho_raw.record.is_none_or(|r| r.seq != generation) {
+        if g.mho_raw.owner != Owner::Ready || !g.hold || g.mho_raw.record.is_none_or(|r| r.seq != generation) {
             return Err("no matching stopped deep record".into());
         }
         if g.mho_raw.page.is_some() || g.mho_raw.inflight {

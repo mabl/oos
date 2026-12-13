@@ -187,20 +187,6 @@ impl Ui {
         self.auto.run.as_ref().map(|job| job.id)
     }
 
-    /// An explicit STOP on the MHO's own path with nothing shown (`own_stop`) ends the auto set-up under way: the
-    /// set-up from before it comes back, stopped, and its receipt is cancelled. Left running, it would end without a
-    /// record and bring back the RUN it started from.
-    #[cfg(oos_board = "mho")]
-    pub(super) fn auto_cancel_for_stop(&mut self) {
-        let Some(a) = self.auto.run.take() else { return };
-        let _ = self.src.hw_levels(None);
-        let mut back = *a.back;
-        back.keep_session(&self.m);
-        self.m = back;
-        (self.m.run, self.m.status) = (RunState::Stop, TrigStatus::Stop);
-        self.toast("Auto set-up cancelled by STOP");
-    }
-
     /// An auto set-up is under way.
     pub fn auto_running(&self) -> bool {
         self.auto.run.is_some()
@@ -444,6 +430,21 @@ impl Ui {
         self.m.auto_fast = false;
         a.stage = Stage::Search(0);
         true
+    }
+
+    /// An auto set-up that cannot finish (explicit STOP or the owner ended): the set-up from before it back, as
+    /// "no signal found" brings it back, but in STOP; the measure unit's request withdrawn. Its receipt is no longer
+    /// active, so `*OPC?` reports it cancelled.
+    pub(super) fn auto_cancel(&mut self, reason: &str) {
+        let Some(a) = self.auto.run.take() else { return };
+        let _ = self.src.hw_levels(None);
+        let mut back = *a.back;
+        back.keep_session(&self.m);
+        self.m = back;
+        self.m.run = RunState::Stop;
+        self.m.status = TrigStatus::Stop;
+        self.mark_changed();
+        self.toast(reason);
     }
 
     fn auto_end(&mut self, a: AutoRun) {

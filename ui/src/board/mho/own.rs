@@ -339,7 +339,7 @@ fn commit(
     for frame in frames {
         let mut g = lock(out);
         sync(&mut g);
-        if g.mho_raw.revision != revision {
+        if g.mho_raw.revision != revision || g.mho_raw.owner.ended() {
             return false;
         }
         *seq += 1;
@@ -838,7 +838,7 @@ impl Own {
         let final_req = lock(out).final_req;
         self.serve_page(io, out)?;
         let mut g = lock(out);
-        if g.hold && g.final_req == final_req {
+        if g.hold && g.final_req == final_req && !g.mho_raw.owner.ended() {
             g.final_ack = final_req;
             crate::wave::withdraw_hw(&mut g);
         }
@@ -857,13 +857,19 @@ impl Own {
         };
         let page = page.filter(|p| std::time::Instant::now() < p.expires);
         let reply = page.as_ref().map(|p| self.page_reply(io, p, record));
-        lock(out).mho_raw.inflight = false;
+        // Commit the reply and retire the transfer together. Never hold the request lock over a channel send:
+        // the reader can hold it while taking the committed reply.
+        let ended = {
+            let mut g = lock(out);
+            g.mho_raw.inflight = false;
+            g.mho_raw.owner.ended()
+        };
         let (Some(p), Some(reply)) = (page, reply) else { return Ok(()) };
         let (sent, fault) = match reply {
             Ok(sent) => (sent, Ok(())),
             Err(why) => (Err(why.clone()), Err(why)),
         };
-        let _ = p.reply.send(sent);
+        let _ = p.reply.send(if ended { Err(retained::ENDED.into()) } else { sent });
         fault
     }
 
@@ -1136,8 +1142,9 @@ fn store_channel(out: &mut Frame, codes: &[u16], ground: i64, inc: f32, probe: f
     out.basic[channel] = BasicStats::of(&out.ch[channel]);
 }
 
-/// Retire the board under its lock: discard the hand-over, request a stop when there is a configured mapping,
-/// then attempt both supplies. Keep the original error and cleanup failures in System info's result file.
+/// Retire the board under its lock: withdraw what the screen could still take (`retained::withdraw`), discard the
+/// hand-over, request a stop when there is a configured mapping, then attempt both supplies. Keep the original error
+/// and cleanup failures in System info's result file; the owner ends with them (`Owner::Ended`).
 fn fail<I: ff::Io>(
     session: &mut ff::Session,
     io: Option<&mut I>,
@@ -1147,15 +1154,7 @@ fn fail<I: ff::Io>(
     invalidate: impl FnOnce() -> Result<(), String>,
     off: impl FnOnce() -> Result<String, String>,
 ) {
-    let page = {
-        let mut g = lock(out);
-        g.mho_raw.live = false;
-        g.mho_raw.record = None;
-        g.mho_raw.page.take()
-    };
-    if let Some(p) = page {
-        let _ = p.reply.send(Err("the acquisition has stopped".into()));
-    }
+    retained::withdraw(&mut lock(out));
     let invalidation = invalidate();
     let cleanup = session.shutdown(io, off).unwrap_or_else(|e| e);
     ACTIVE.store(false, Ordering::Relaxed);
@@ -1164,14 +1163,25 @@ fn fail<I: ff::Io>(
         line += &format!("; the hand-over could not be removed: {}", e);
     }
     eprintln!("oos-ui mho: {}", line);
-    lock(out).status = format!("MHO900: the acquisition stopped: {}", why);
-    // the start's warnings stay, before the new result line
+    if let Err(e) = write_result(result, &line) {
+        eprintln!("oos-ui mho: {}", e);
+        line += &format!("; {}", e);
+    }
+    let mut g = lock(out);
+    g.status = format!("MHO900: the acquisition stopped: {}", why);
+    g.mho_raw.owner = retained::Owner::Ended(Err(line));
+}
+
+/// `line` as the last line of System info's result file, after the start's warnings; why it could not be written.
+fn write_result(result: &std::path::Path, line: &str) -> Result<(), String> {
     let before = std::fs::read_to_string(result).unwrap_or_default();
     let mut text: String = oos_hal::mho::acq::start_warnings(&before).iter().map(|w| format!("{}\n", w)).collect();
-    text += &line;
+    text += line;
     text.push('\n');
     let tmp = result.with_extension("new");
-    let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, result));
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, result))
+        .map_err(|e| format!("System info's result file {}: {}", result.display(), e))
 }
 
 /// The ADCs' and front ends' supplies switched off (`bringup::power_down`); what it did, or what failed.
@@ -1205,10 +1215,9 @@ pub(super) fn spawn() -> crate::board::HwShared {
         let mut g = lock(&out);
         g.status = "MHO900: taking the board from OOS's own start".into();
         g.mho_raw.own = true;
-        g.mho_raw.live = true;
     }
     let shared = out.clone();
-    std::thread::spawn(move || run(&shared));
+    std::thread::spawn(move || run(&shared, super::take_board_lock));
     out
 }
 
@@ -1340,14 +1349,18 @@ fn read_books(s: &handover::State) -> Result<(ff::Book, [Option<ff::Book>; 4]), 
 /// calibration from the start's files (`read_book`), the register window and the front ends' bus, the start's setting
 /// and the offset limits for the screen (`START`, `LIMITS`), then the loop until a failure. Every failure after the
 /// lock is taken requests that both supplies be switched off (`fail`); a failed request is reported, not assumed off.
-fn run(out: &HwShared) {
+/// The owner is ready (`Owner::Ready`) only once all of that is done; a refused lock ends it with nothing touched.
+fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lock, String>) {
     use oos_hal::mho::acq;
     use std::path::Path;
     let status = |s: String| {
         eprintln!("oos-ui mho: {}", s);
         lock(out).status = s;
     };
-    let Some(board_lock) = super::board_lock(&status) else { return };
+    let board_lock = match take_lock() {
+        Ok(l) => l,
+        Err(e) => return refused_lock(out, e),
+    };
     let mut session = ff::Session::new(board_lock);
     session.require_power_cleanup().expect("new session");
     let result = Path::new(acq::START_RESULT);
@@ -1439,6 +1452,7 @@ fn run(out: &HwShared) {
     *lock(&STRAY_FAULT) = own.stray.as_ref().err().cloned();
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     ACTIVE.store(true, Ordering::Release);
+    lock(out).mho_raw.owner = retained::Owner::Ready;
     status(own.status());
     let mut watch = zone_watch();
     loop {
@@ -1452,6 +1466,16 @@ fn run(out: &HwShared) {
     }
 }
 
+/// The board's lock refused: the owner ends without having touched the board, its hand-over or its supplies, which
+/// belong to the holder of the lock.
+fn refused_lock(out: &HwShared, why: String) {
+    eprintln!("oos-ui mho: {}", why);
+    let mut g = lock(out);
+    retained::withdraw(&mut g);
+    g.status = why.clone();
+    g.mho_raw.owner = retained::Owner::Ended(Err(why));
+}
+
 fn io_sleep(us: u64) {
     std::thread::sleep(std::time::Duration::from_micros(us))
 }
@@ -1459,6 +1483,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod candidates;
+    mod lifecycle;
     mod native_record;
     mod requests;
     mod stop;
@@ -3060,6 +3085,7 @@ mod tests {
         assert!(oos_hal::mho::acq::start_failure(&text).is_some());
         assert!(lock(&out).status.contains("the acquisition stopped"));
         std::fs::remove_file(&path).unwrap();
+        let out = shared(want(true, false));
         let mut b = Board { never: true, ..Default::default() };
         let e = own().pass(&mut b, &out, &mut ok).unwrap_err();
         assert!(e.contains("within 2 s of the arm with the sweep AUTO"), "{}", e);
@@ -3098,7 +3124,7 @@ mod tests {
             assert!(result.contains(error), "{result}");
         }
         assert!(result.contains("switching the supplies off failed"));
-        assert!(!lock(&out).mho_raw.live);
+        assert!(matches!(lock(&out).mho_raw.owner, retained::Owner::Ended(Err(_))));
         assert!(session.configured().is_err());
     }
 

@@ -552,10 +552,15 @@ pub(super) fn screen_nv(v: f64) -> i64 {
 /// thread's life; None after the refusal went to its status line.
 #[cfg(target_os = "linux")]
 fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
+    take_board_lock().map_err(status).ok()
+}
+
+/// The board's lock (`board_lock`), or the refusal for the status line.
+#[cfg(target_os = "linux")]
+fn take_board_lock() -> Result<oos_hal::mho::lock::Lock, String> {
     use oos_hal::mho::lock;
     lock::take(std::path::Path::new(lock::LOCK), "oos-ui")
-        .map_err(|e| status(format!("MHO900: {}: `oos-mho-live` again when it has ended", e)))
-        .ok()
+        .map_err(|e| format!("MHO900: {}: `oos-mho-live` again when it has ended", e))
 }
 
 /// The offset limits of the grid's scales at full bandwidth and with the 20 MHz limit (`first_frame::Book::offset_limits`).

@@ -297,7 +297,7 @@ impl Ui {
             return None;
         }
         let record = g.mho_raw.record.filter(|r| {
-            g.mho_raw.live
+            g.mho_raw.owner == crate::board::mho::retained::Owner::Ready
                 && g.hold
                 && self.m.run == RunState::Stop
                 && r.inputs[c].is_some()

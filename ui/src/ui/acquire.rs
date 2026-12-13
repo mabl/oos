@@ -413,7 +413,7 @@ impl Ui {
         if self.m.run != RunState::Stop || self.last[0].is_some() || self.record_mode() || !self.src.mho_own() {
             return;
         }
-        self.auto_cancel_for_stop();
+        self.auto_cancel("Auto set-up cancelled by STOP");
         if self.m.trig_mode == TrigMode::Single && self.src.mho_counted_generation(self.m.hw_stamp) {
             return;
         }
@@ -424,6 +424,39 @@ impl Ui {
         }
         self.stop.empty = true;
         self.src.mho_stop_empty(self.stop.final_req);
+    }
+
+    /// Whether the live acquisition's owner ended (G-ACQ-57). A stored-reference or SIM session takes no live record
+    /// and goes on.
+    fn live_owner_ended(&self) -> bool {
+        #[cfg(oos_board = "mho")]
+        return !self.record_mode() && self.src.mho_owner_ended();
+        #[cfg(not(oos_board = "mho"))]
+        false
+    }
+
+    /// The MHO's own owner ended (G-ACQ-57): live STOP, and nothing asked of it completes. A STOP waiting for its final
+    /// frame and a Single are no longer active, so `*OPC?` reports them cancelled; an auto set-up on its records ends
+    /// with the set-up from before it (`auto_cancel`). The records accepted before stay.
+    fn owner_ended(&mut self) {
+        self.auto_cancel("Auto set-up cancelled: the acquisition has ended");
+        if self.m.run == RunState::Run {
+            self.m.run = RunState::Stop;
+            self.m.status = TrigStatus::Stop;
+            self.toast("The acquisition has ended");
+        }
+        self.stop.final_until = None;
+    }
+
+    /// Frames the screen took from the queue and does not accept (their owner ended, G-ACQ-57): left out as an obsolete
+    /// view in the queue's own count and the pipeline's (`Source::mho_exclude`), as the queue leaves out a frame of
+    /// settings the screen has left (ADR 0088). A frame read again or one the deposit workers count with
+    /// their batch is not counted here (`Frame::queue_counts`). Only the MHO's own owner ends.
+    fn leave_out_unaccepted<'a>(&self, frames: impl IntoIterator<Item = &'a crate::board::Frame>) {
+        #[cfg(oos_board = "mho")]
+        self.src.mho_exclude(frames.into_iter().filter(|f| f.queue_counts()).count() as u64);
+        #[cfg(not(oos_board = "mho"))]
+        let _ = frames;
     }
 
     /// One frame: the polls, the run state, the records of this step, their measurements and the trace brightness.
@@ -576,6 +609,9 @@ impl Ui {
             self.m.run = RunState::Stop;
             self.toast("Average Single ended without a result; press Single to start again");
         }
+        if self.live_owner_ended() {
+            self.owner_ended();
+        }
         self.hold_to_board();
         #[cfg(oos_board = "mho")]
         {
@@ -666,10 +702,11 @@ impl Ui {
         // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
         // stops arming; until it is here the records go on (docs/fork/stop-exact.md). A STOP with nothing shown on
         // the MHO's own path waits for the owner instead (`own_stop`)
+        let ended = self.live_owner_ended();
         if !running && self.seen.running && !(self.stop.empty && !session) {
-            if self.stop_wants_final() {
+            if self.stop_wants_final() && !ended {
                 self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
-            } else {
+            } else if !ended {
                 self.scpi_finish_operation(OperationToken::Stop(self.stop.final_req));
             }
         }
@@ -875,6 +912,11 @@ impl Ui {
         take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
         let mut frames = self.src.drain_newest();
         self.drop_stale_own_average(&mut frames);
+        // taken before the owner ended, but not yet accepted: nothing of it is drawn (G-ACQ-57)
+        if self.live_owner_ended() {
+            self.leave_out_unaccepted(&frames);
+            frames.clear();
+        }
         // the newest raw deep record, also of a frame the workers draw (its readers are the screen's)
         let average = self.m.acq == AcqMode::Average;
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
@@ -1143,6 +1185,12 @@ impl Ui {
     /// One record kept: conditioned, drawn, into the history, and the end of segments or SINGLE; true stops the
     /// loop.
     fn step_commit(&mut self, mut rec: Record, take: &mut StepTake, hw_seg: bool) -> bool {
+        // the acceptance: a record taken before the owner ended, converted while it ended, is not kept and completes
+        // nothing (G-ACQ-57)
+        if self.live_owner_ended() {
+            self.leave_out_unaccepted(rec.raw.as_ref().map(|r| &*r.frame));
+            return true;
+        }
         self.bus_candidate_committed();
         self.m.status = if rec.triggered { TrigStatus::Triggered } else { TrigStatus::Auto };
         self.condition_record(&mut rec);
