@@ -106,21 +106,24 @@ impl Wanted {
 }
 
 /// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
-/// screen does not hold the start's yet, or CH4 is not on). `asked` gives None before the screen's first request. RUN
-/// releases STOP in the same lock that publishes the screen's request and moves its stamp (`Source::hw_hold`,
-/// `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the settings from before STOP.
+/// screen does not hold the start's yet, or CH4 is not on), with the screen's stamp of that request (`Shared::stamp`),
+/// read in the same lock, so the frames of a capture carry the stamp of the request it was armed for. `asked` gives
+/// None before the screen's first request. RUN releases STOP in the same lock that publishes the screen's request and
+/// moves its stamp (`Source::hw_hold`, `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the
+/// settings from before STOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Asked {
     hold: bool,
     auto: bool,
     single: bool,
     vertical: Option<Wanted>,
+    stamp: u64,
 }
 
 fn asked(out: &HwShared) -> Option<Asked> {
     let g = lock(out);
     if g.hold {
-        return Some(Asked { hold: true, auto: false, single: false, vertical: None });
+        return Some(Asked { hold: true, auto: false, single: false, vertical: None, stamp: g.stamp });
     }
     let w = g.want.as_ref()?;
     let ch4 = w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == ff::CHANNEL + 1)).flatten();
@@ -144,7 +147,7 @@ fn asked(out: &HwShared) -> Option<Asked> {
         depth: w.depth.map(|d| d.1),
         delay_fs: (w.delay * 1e15).round() as i64,
     });
-    Some(Asked { hold: false, auto: w.auto, single: w.single, vertical })
+    Some(Asked { hold: false, auto: w.auto, single: w.single, vertical, stamp: g.stamp })
 }
 
 /// What one pass of the loop did.
@@ -169,7 +172,7 @@ fn scale_text(nv: i64) -> String {
 
 /// The loop's state: the board's shadows and the view, the setting on the board (`Settings`, the sweep among it) with
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
-/// bank of the next capture, the frames handed over so far, whether a SINGLE's frame was taken.
+/// bank of the next capture, the frames handed over so far, the stamp of the request whose SINGLE frame was taken.
 struct Own {
     scope: ff::Scope,
     view: ff::View,
@@ -182,7 +185,10 @@ struct Own {
     refused: Option<Wanted>,
     bank: u32,
     seq: u64,
-    single_done: bool,
+    /// the screen's stamp of the SINGLE whose frame was taken: held while the screen asks that SINGLE, armed again for
+    /// a SINGLE of another stamp (a request the screen moved on, whose frame it leaves out as of an obsolete view), as
+    /// `Shared::final_ack` answers one `final_req`
+    single_done: Option<u64>,
     waiting: bool,
     /// a capture or its playback was started and not stopped since
     busy: bool,
@@ -216,7 +222,7 @@ impl Own {
             refused: None,
             bank: 0,
             seq: 0,
-            single_done: false,
+            single_done: None,
             waiting: false,
             busy: false,
         })
@@ -315,10 +321,11 @@ impl Own {
     /// Whether what the screen asks now (`a`) differs on the board from `now`, the request the capture was armed for:
     /// STOP, the sweep or SINGLE, the probe ratio, or a setting the board would take otherwise (`target`: the vertical
     /// setting and the horizontal setting in whole samples), a refused one included. A position within the same sample
-    /// is no change, so it does not stop a capture that waits for its trigger.
+    /// is no change, so it does not stop a capture that waits for its trigger; nor is the stamp alone: the capture's
+    /// frames keep the stamp of its arm.
     fn changed(&self, a: Option<Asked>, now: &Asked) -> bool {
         let Some(a) = a else { return true };
-        if a == *now {
+        if (Asked { stamp: now.stamp, ..a }) == *now {
             return false;
         }
         if (a.hold, a.auto, a.single) != (now.hold, now.auto, now.single) {
@@ -344,7 +351,8 @@ impl Own {
     /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then
     /// every `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
     /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
-    /// the screen's stamp of the arm; after a SINGLE's frame the stop. Err stops the thread.
+    /// the screen's stamp of the request the capture was armed for (`Asked::stamp`); after a SINGLE's frame the stop,
+    /// and nothing armed while the screen asks the SINGLE of that stamp. Err stops the thread.
     fn pass(
         &mut self,
         io: &mut impl ff::Io,
@@ -357,13 +365,13 @@ impl Own {
             self.idle(io);
             let mut g = lock(out);
             g.final_ack = g.final_req;
-            self.single_done = false;
+            self.single_done = None;
             return Ok(Pass::Held);
         }
-        if now.single && self.single_done {
+        if now.single && self.single_done == Some(now.stamp) {
             return Ok(Pass::Held);
         }
-        self.single_done = false;
+        self.single_done = None;
         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
         if sweep != self.settings.sweep {
             self.idle(io);
@@ -379,7 +387,7 @@ impl Own {
             (false, 0) => (0, v.run_frames),
             (false, _) => (v.cap, v.run_frames),
         };
-        let stamp = lock(out).stamp;
+        let stamp = now.stamp;
         self.scope.capture(io, base, frames);
         self.busy = true;
         let t0 = io.now_us();
@@ -416,7 +424,7 @@ impl Own {
             publish_as(out, frame(f, &v, ground, inc, self.probe), self.seq, stamp);
         }
         if now.single {
-            self.single_done = true;
+            self.single_done = Some(stamp);
             self.idle(io);
         } else {
             self.bank ^= 1;
@@ -882,7 +890,7 @@ mod tests {
             refused: None,
             bank: 0,
             seq: 0,
-            single_done: false,
+            single_done: None,
             waiting: false,
             busy: false,
         }
@@ -1341,6 +1349,29 @@ mod tests {
         }
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
+    }
+
+    // Break it catches: a SINGLE whose frame the screen leaves out (its stamp moved while the capture waited, a CLEAR
+    // or a position within the same sample) held for good, so the screen waits for a frame that never comes; the
+    // SINGLE of the new stamp armed more than once; a frame stamped with a stamp read after its request.
+    #[test]
+    fn a_single_the_screen_moved_on_from_is_armed_again() {
+        let out = shared(want(false, true));
+        lock(&out).stamp = 7;
+        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
+        let mut o = own();
+        {
+            let mut stamped = Stamp { b: &mut b, out: std::sync::Arc::clone(&out) };
+            assert_eq!(o.pass(&mut stamped, &out, &mut ok).unwrap(), Pass::Published(1));
+        }
+        let g = lock(&out);
+        assert_eq!((g.frame.stamp, g.stamp), (7, 8), "the SINGLE's frame of the stamp of its arm");
+        drop(g);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "armed again for the new stamp");
+        assert_eq!(lock(&out).frame.stamp, 8);
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "the SINGLE of the new stamp taken");
+        assert_eq!((b.log.len(), b.reads.len()), (n, 2), "nothing armed again");
     }
 
     // Break it catches: a NORMAL capture given up by a time limit, a STOP pressed while it waits not ending the capture
