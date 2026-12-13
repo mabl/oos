@@ -594,6 +594,31 @@ System info. A start that fails switches the ADCs' and front ends' supplies off 
 demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a
 screenshot of the probe compensation signal on the selected input, and `oos-mho-report` as usual ("Reporting back").
 
+### Observing the overload inputs (developers, opt-in)
+
+With `OOS_MHO_OBSERVE_OVERLOAD=1` in the environment of an oos-ui started with `--mho-own`, the own path reads the
+front ends' four overload inputs (`afe_overload_ch1` to `afe_overload_ch4`,
+[protocols/mho-acquisition.md](protocols/mho-acquisition.md#81-the-front-ends-overload-inputs)) while it holds the
+board: from when the board is prepared, through RUN and STOP, until it ends, before the release or the failure's
+clean-up (a failure first takes from the screen what the owner published, so a stalled read cannot leave it shown). Without the variable, or with another value, no line is requested. A thread of its own, at normal priority,
+reads the four lines every 100 us (the stock software's request; a late round follows at once) and writes to oos-ui's
+log (`/tmp/oos-ui.log`, lines `oos-ui mho: overload inputs: ...`):
+
+- when it starts, which lines it observes, or why it observes nothing (a line not found or not requested); that reason
+  is written again when the owner ends;
+- after the first round, each line's level at entry: a line low at entry shows a fall only after it was seen high;
+- the first fall from high to low and the first failed read of each line, when seen; later ones are only counted. A
+  failed read is not a level and does not count as seeing the line;
+- at the end, per line: the level at entry and the last, the reads, falls and read errors, and the longest time it was
+  unseen, from the start of one good read to the end of the next (or to the end), so a read that stalls, the line's
+  own or another's, is in it; and how many of these times were over 0.2, 1 and 10 ms.
+
+It is read only and changes nothing else: it drives no line, switches no input, takes no part in the owner's
+readiness, release or failure, and its findings are no error of the acquisition. It is no protection: which input a
+line belongs to is assumed, a line's level at 1 MOhm and the delay of a fall are not known, the 100 us are asked of the
+scheduler, not guaranteed (the longest unseen time is what was measured), and no level is taken to show an input safe.
+It is meant to measure how fresh such a reading can be kept. Not yet run on hardware.
+
 ## First acquisition (by hand, for owners who test it)
 
 From mho-dev-14 on, two steps cover what the earlier builds asked for one at a time:

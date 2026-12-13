@@ -1758,8 +1758,8 @@ to a fall from high to low.
 
 Not known: a line's level while its input is at 1 MOhm and not overloaded, the delay from an overload at the input to
 the line's fall, whether the 100 us are met, and whether any level shows that an input is safe. So no level of these
-lines is taken as protection or as a proof of safety, and no deadline is derived from the 100 us. OOS does not read
-them yet.
+lines is taken as protection or as a proof of safety, and no deadline is derived from the 100 us. OOS only reads them,
+and only in a developer's observation ([docs/mho.md](../mho.md#observing-the-overload-inputs-developers-opt-in)).
 
 ## 9. Open at the bench
 

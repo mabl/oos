@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod average_single;
+mod overload;
 
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1425,6 +1426,7 @@ fn read_books(s: &handover::State) -> Result<(ff::Book, [Option<ff::Book>; 4]), 
 /// and the offset limits for the screen (`START`, `LIMITS`), then the loop until a failure. Every failure after the
 /// lock is taken requests that both supplies be switched off (`fail`); a failed request is reported, not assumed off.
 /// The owner is ready (`Owner::Ready`) only once all of that is done; a refused lock ends it with nothing touched.
+/// Opted in, the overload inputs are observed from then until before the release or failure (`overload`).
 fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lock, String>) {
     use oos_hal::mho::acq;
     use std::path::Path;
@@ -1538,7 +1540,9 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
     *lock(&STRAY_FAULT) = own.stray.as_ref().err().cloned();
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
+    let observer = overload::Observer::start();
     if !ready(out) {
+        observer.end();
         return release(&mut own.session, &mut io, out, result, mark_released);
     }
     ACTIVE.store(true, Ordering::Release);
@@ -1549,11 +1553,24 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
         match pass {
             Ok(Pass::Held) => io_sleep(PERIOD_US),
-            Ok(Pass::End) => return release(&mut own.session, &mut io, out, result, mark_released),
+            Ok(Pass::End) => {
+                observer.end();
+                return release(&mut own.session, &mut io, out, result, mark_released);
+            }
             Ok(_) => {}
-            Err(e) => return fail(&mut own.session, Some(&mut io), out, &e, result, invalidate, supplies_off),
+            Err(e) => {
+                withdraw_observed(out, observer);
+                return fail(&mut own.session, Some(&mut io), out, &e, result, invalidate, supplies_off);
+            }
         }
     }
+}
+
+/// Before a failure's clean-up (`fail`, which withdraws again): what the screen could take withdrawn under the shared
+/// lock, the lock released, then the overload observer joined, which a held read can delay.
+fn withdraw_observed(out: &HwShared, observer: overload::Observer) {
+    retained::withdraw(&mut lock(out));
+    observer.end();
 }
 
 /// The owner ready (`Owner::Ready`), unless the screen asked it to end while it started.

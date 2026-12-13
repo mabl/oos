@@ -424,3 +424,32 @@ fn an_orderly_release_is_no_failure_and_a_restart_after_it_takes_nothing() {
     let report = retire(&out).unwrap();
     assert!(report.starts_with("nothing taken") && report.contains(SUPPLIES_ON), "{report}");
 }
+
+// Break it catches (G-ACQ-66): an owner failing while its overload observer's read is held that still shows Ready
+// with its frame and record, or that holds the shared lock over the join.
+#[test]
+fn a_failure_withdraws_before_a_held_observer_read_is_joined() {
+    let out: HwShared = Default::default();
+    let _s = screen(&out, Kind::Edge, false);
+    let mut o = owner(Kind::Edge);
+    let mut b = Board { ready: 1, ..Default::default() };
+    lock(&out).mho_raw.owner = Owner::Ready;
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    assert!(lock(&out).mho_raw.frame_revision.is_some() && !lock(&out).queue.is_empty());
+    let (observer, hold, dropped, _) = super::super::overload::tests::held(true, false);
+    let hold = hold.unwrap();
+    let owned = out.clone();
+    let failing = std::thread::spawn(move || withdraw_observed(&owned, observer));
+    hold.stopped.recv().unwrap();
+    {
+        let g = lock(&out);
+        assert_eq!(g.mho_raw.owner, Owner::Ending, "not Ready while the read is held");
+        assert!(g.queue.is_empty() && g.mho_raw.record.is_none() && g.mho_raw.frame_revision.is_none());
+    }
+    assert!(!failing.is_finished(), "the join waits for the held read");
+    hold.release.send(()).unwrap();
+    failing.join().unwrap();
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    fail_with(&mut o, &mut b, &out, "observed");
+    assert!(matches!(&lock(&out).mho_raw.owner, Owner::Ended(Err(why)) if why.contains("mock watchdog failure")));
+}
