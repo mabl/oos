@@ -1,7 +1,8 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Host-only Normal FIR request, shared loader and coefficient store model.
+//! Host-only Normal FIR request and coefficient store model, and the loader
+//! the own path's HighRes and bypass writer shares with it.
 //! See `docs/protocols/mho-acquisition.md`. No operation here performs I/O.
 
 use super::{
@@ -45,11 +46,12 @@ pub enum Control {
     Enabled,
 }
 
+/// One loader call. `F` is the plan's profile or the taps to stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Action {
+pub enum Action<F = Profile> {
     Bypass,
     MaskedOut,
-    Upload { banks: Range<usize>, profile: Profile },
+    Upload { banks: Range<usize>, profile: F },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,15 +136,9 @@ impl NormalPlan {
         if filtered && settings.shape.lane_mode() == LaneMode::Pair && phase != PairPhase::First {
             return Err(Error::PairPhase(phase));
         }
-        let mut loader = Loader { control: None, phase, banks: [None; 4] };
-        let mut actions = std::array::from_fn(|_| Action::Bypass);
-        for (index, action) in actions.iter_mut().enumerate() {
-            let ch = settings.inputs[index].input;
-            let profile = if settings.calibration_bypass { None } else { inputs[index].second_pass };
-            *action = loader.next(settings.shape, ch, profile)?;
-        }
+        let profiles = inputs.map(|input| if settings.calibration_bypass { None } else { input.second_pass });
         let final_control = if filtered { Control::Enabled } else { Control::Bypass };
-        loader.check(settings.shape, final_control)?;
+        let (actions, loader) = load(settings.shape, phase, profiles, final_control)?;
         Ok(Self { settings, inputs, actions, final_control, next_pair_phase: loader.phase, bank_owners: loader.banks })
     }
 
@@ -207,32 +203,67 @@ impl NormalPlan {
     /// Materialize a complete typed trace, or fail without returning a prefix.
     /// The trace models CPU intent only; it is not an executable write list.
     pub fn simulate(&self, basis: TapBasis) -> Result<Vec<Event>, Error> {
-        let mut events = Vec::new();
-        let stride = 4 / self.settings.shape.lanes() as usize;
-        for (input, action) in self.settings.inputs.iter().zip(&self.actions) {
-            match action {
-                Action::Bypass => control(&mut events, Control::Bypass),
-                Action::MaskedOut => (),
-                Action::Upload { banks, .. } => {
-                    let taps = self.taps(input.input, basis)?.expect("upload action has taps");
-                    control(&mut events, Control::Load);
-                    for bank in banks.clone() {
-                        for index in 0..TAPS {
-                            let tap = bank % stride + stride * (index % (TAPS / stride));
-                            events.push(Event::Coefficient { bank, index, value: taps[tap] });
-                        }
-                    }
-                    control(&mut events, Control::Enabled);
-                }
-            }
+        let mut taps = [None; 4];
+        for (slot, input) in taps.iter_mut().zip(&self.settings.inputs) {
+            *slot = self.taps(input.input, basis)?;
         }
+        let actions = std::array::from_fn(|index| match &self.actions[index] {
+            Action::Bypass => Action::Bypass,
+            Action::MaskedOut => Action::MaskedOut,
+            Action::Upload { banks, .. } => {
+                Action::Upload { banks: banks.clone(), profile: taps[index].as_ref().expect("upload action has taps") }
+            }
+        });
+        let mut events = Vec::new();
+        emit(&actions, |event| events.push(event));
         events.push(Event::OutputCount64);
         Ok(events)
     }
 }
 
-fn control(events: &mut Vec<Event>, value: Control) {
-    events.extend([Event::Control(value), Event::OutputCount64]);
+/// Ordered loader calls for all four physical inputs and the checked final
+/// control, or an error before any call is used.
+pub(crate) fn load<F>(
+    shape: AcquisitionShape,
+    phase: PairPhase,
+    profiles: [Option<F>; 4],
+    expected: Control,
+) -> Result<([Action<F>; 4], Loader), Error> {
+    let mut loader = Loader { control: None, phase, banks: [None; 4] };
+    let mut actions = std::array::from_fn(|_| Action::Bypass);
+    for ((index, action), profile) in actions.iter_mut().enumerate().zip(profiles) {
+        let ch = AnalogChannel::from_index(index).expect("physical input index");
+        *action = loader.next(shape, ch, profile)?;
+    }
+    loader.check(shape, expected)?;
+    Ok((actions, loader))
+}
+
+/// The requests of `load`'s calls. A bank group holds every `banks.len()`th tap.
+/// The final Normal output count is not part of them.
+pub(crate) fn emit(actions: &[Action<&[Tap23; TAPS]>; 4], mut event: impl FnMut(Event)) {
+    for action in actions {
+        match action {
+            Action::Bypass => control(&mut event, Control::Bypass),
+            Action::MaskedOut => (),
+            Action::Upload { banks, profile: taps } => {
+                control(&mut event, Control::Load);
+                let stride = banks.len();
+                for bank in banks.clone() {
+                    for index in 0..TAPS {
+                        let tap = bank % stride + stride * (index % (TAPS / stride));
+                        event(Event::Coefficient { bank, index, value: taps[tap] });
+                    }
+                }
+                control(&mut event, Control::Enabled);
+            }
+        }
+    }
+}
+
+fn control(event: &mut impl FnMut(Event), value: Control) {
+    event(Event::Control(value));
+    event(Event::OutputCount64);
 }
 
 fn resolve(settings: Settings, input: InputSetting) -> Result<InputPlan, Error> {
@@ -251,14 +282,14 @@ fn has_filtered_peer(shape: AcquisitionShape, inputs: &[InputPlan; 4], index: us
     })
 }
 
-struct Loader {
+pub(crate) struct Loader {
     control: Option<Control>,
     phase: PairPhase,
     banks: [Option<AnalogChannel>; 4],
 }
 
 impl Loader {
-    fn next(&mut self, shape: AcquisitionShape, ch: AnalogChannel, profile: Option<Profile>) -> Result<Action, Error> {
+    fn next<F>(&mut self, shape: AcquisitionShape, ch: AnalogChannel, profile: Option<F>) -> Result<Action<F>, Error> {
         let Some(profile) = profile else {
             self.control = Some(Control::Bypass);
             return Ok(Action::Bypass);

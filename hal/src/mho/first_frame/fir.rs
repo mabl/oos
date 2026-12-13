@@ -4,6 +4,7 @@
 //! The HighRes filters: symmetric 64-tap low-pass designs on the ordinary sample grid.
 
 use super::*;
+use crate::mho::fir::plan::{emit, load, Control, Event, PairPhase};
 use crate::mho::fir::{construction, has_wrap_margin, Tap23, TAPS};
 use std::sync::OnceLock;
 
@@ -22,36 +23,53 @@ fn coefficients(profile: HighRes) -> &'static [Tap23; TAPS] {
 }
 
 impl<I: Io> Seq<'_, I> {
-    fn fir_control(&mut self, control: u32) {
+    fn fir_event(&mut self, event: Event) {
+        let control = match event {
+            Event::Control(Control::Bypass) => spu::FIR_BYPASS,
+            Event::Control(Control::Load) => spu::FIR_LOAD,
+            Event::Control(Control::Enabled) => 0,
+            Event::OutputCount64 => return self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT),
+            Event::Coefficient { bank, index, value } => {
+                return self.w(spu::FIR_COEFFICIENT, value.pack(bank, index).expect("FIR writer address"));
+            }
+        };
         self.s.s1098 = (self.s.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | control;
         self.w(spu::FIR, self.s.s1098);
-        self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
     }
 
     pub(super) fn configure_fir(&mut self, mode: Processing) {
-        let Processing::HighRes(profile) = mode else {
-            for _ in 0..4 {
-                self.fir_control(spu::FIR_BYPASS);
-            }
-            return;
-        };
-        let mask = self.s.mask();
-        let stride = if self.s.pair() { 2 } else { 4 };
-        let words = coefficients(profile);
         // All four requests select the same profile. An enabled but masked-out
         // request skips the writer entirely, including the control writes.
         // A complete pair request consumes both halves of the bank cycle.
-        for (group, _) in (0..4).filter(|ch| mask & (1 << ch) != 0).enumerate() {
-            self.fir_control(spu::FIR_LOAD);
-            for bank in group * stride..(group + 1) * stride {
-                for index in 0..TAPS {
-                    let tap = bank % stride + stride * (index % (TAPS / stride));
-                    self.w(spu::FIR_COEFFICIENT, words[tap].pack(bank, index).expect("FIR writer address"));
-                }
-            }
-            self.fir_control(0);
-        }
+        let (taps, expected) = match mode {
+            Processing::HighRes(profile) => (Some(coefficients(profile)), Control::Enabled),
+            _ => (None, Control::Bypass),
+        };
+        let (actions, _) = load(self.s.shape, PairPhase::First, [taps; 4], expected).expect("own FIR loader");
+        emit(&actions, |event| self.fir_event(event));
     }
+}
+
+/// Write a loader trace through the writer onto a mock bus and check every word.
+#[cfg(test)]
+pub(crate) fn check_writes(trace: &[Event]) {
+    const OTHER: u32 = 0xa5a5_0010;
+    let mut board = super::tests::Board::default();
+    let mut scope = Scope { s1098: OTHER | 1, ..Scope::default() };
+    scope.with(&mut board, |q| trace.iter().for_each(|&event| q.fir_event(event)));
+    let words: Vec<_> = trace
+        .iter()
+        .map(|event| match *event {
+            Event::Control(Control::Bypass) => ('w', 0x1098, OTHER | 1),
+            Event::Control(Control::Load) => ('w', 0x1098, OTHER | 2),
+            Event::Control(Control::Enabled) => ('w', 0x1098, OTHER),
+            Event::OutputCount64 => ('w', 0x10a0, 64),
+            Event::Coefficient { bank, index, value } => {
+                ('w', 0x109c, (bank as u32) << 30 | (index as u32) << 23 | value.bits())
+            }
+        })
+        .collect();
+    assert_eq!(board.log, words);
 }
 
 #[cfg(test)]

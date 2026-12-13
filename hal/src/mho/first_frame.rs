@@ -71,7 +71,7 @@ pub use crate::mho::pulse_width::{Pulse, PulsePolarity, PulseWhen};
 pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
 pub use pulse::Trigger;
 use pulse::TriggerLoad;
-mod fir;
+pub(crate) mod fir;
 mod gear;
 pub use gear::Gear;
 mod grouped;
@@ -2615,7 +2615,7 @@ mod tests {
     /// read of the stream with frames of a square wave (or `short` bytes fewer).
     #[derive(Default)]
     pub(super) struct Board {
-        log: Vec<(char, u32, u32)>,
+        pub(super) log: Vec<(char, u32, u32)>,
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<(usize, u8)>,
         reads: Vec<usize>,

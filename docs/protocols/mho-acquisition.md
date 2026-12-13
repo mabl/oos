@@ -1395,7 +1395,10 @@ simulation. The 20 MHz companion uses the same adjacent mean for either
 basis. The FIR envelope check accepts neither filtered output nor 50 Ω
 operation; it allows only current 1 MΩ bypass requests, with all four
 explicitly at 20 MHz above 500 MSa/s and only one sampled input at 1 GSa/s.
-Neither the plan nor the envelope check is called by the acquisition path.
+The acquisition path calls neither the plan nor the envelope check. Its
+HighRes and bypass writer runs the plan's loader and request order, one
+profile for every input from the first pair phase. Host tests write the
+plan's candidate traces through that writer onto a mock bus.
 
 ## 6. Measurements
 
