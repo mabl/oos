@@ -82,6 +82,36 @@ fn all_masks_and_sources_keep_settings_and_use_physical_order() {
     }
 }
 
+// Break it catches: a two-input model planned with CH3 or CH4 in its mask, a four-input model refused, the check made
+// per input so that a two-input model's inactive CH3 and CH4 settings refuse its plan.
+#[test]
+fn every_mask_and_source_fits_the_models_inputs() {
+    let models =
+        [Model::Mho934, Model::Mho954, Model::Mho982, Model::Mho984, Model::Mho994, Model::Mho98, Model::Mho984D];
+    for model in models {
+        let inputs = model.profile().channels;
+        let mut admitted = 0;
+        for mask in 1..16u32 {
+            for source in CHANNELS.into_iter().filter(|ch| mask & ch.mask() != 0) {
+                let request = Settings { model, ..settings(mask, source, RATE_MAX, [Full; 4]) };
+                let fits = mask >> inputs == 0;
+                match NormalPlan::new(request, PairPhase::Unknown) {
+                    Ok(plan) => {
+                        assert!(fits, "{model:?} {mask:#x} {source:?}");
+                        assert_eq!(plan.settings(), &request);
+                        admitted += 1;
+                    }
+                    Err(e) => {
+                        let absent = CHANNELS.into_iter().find(|ch| mask & ch.mask() != 0 && ch.index() >= inputs);
+                        assert_eq!((fits, Some(e)), (false, absent.map(Error::ModelInputs)), "{model:?} {mask:#x}");
+                    }
+                }
+            }
+        }
+        assert_eq!(admitted, if inputs == 2 { 4 } else { 32 }, "{model:?}");
+    }
+}
+
 fn check_trace(plan: &NormalPlan, basis: TapBasis) {
     let trace = plan.simulate(basis).unwrap();
     if basis == TapBasis::OosCandidate {

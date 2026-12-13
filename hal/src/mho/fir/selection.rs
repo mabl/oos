@@ -9,6 +9,7 @@ use crate::mho::{
     calfiles,
     first_frame::AnalogChannel,
     horizontal::LaneMode,
+    identity,
 };
 
 mod reference;
@@ -65,6 +66,20 @@ pub enum Effective {
 }
 
 impl Model {
+    /// The model's identity profile (`identity::PROFILES`): its analog inputs and rated bandwidth.
+    pub fn profile(self) -> &'static identity::Profile {
+        let name = match self {
+            Self::Mho934 => "MHO934",
+            Self::Mho954 => "MHO954",
+            Self::Mho982 => "MHO982",
+            Self::Mho984 => "MHO984",
+            Self::Mho994 => "MHO994",
+            Self::Mho98 => "MHO98",
+            Self::Mho984D => "MHO984D",
+        };
+        identity::profile(name).expect("every FIR model has an identity profile")
+    }
+
     /// Sold model limit. Any future hardware-limits policy would resolve
     /// this limit before the impedance demotion, not change the routing.
     fn bandwidth(self) -> Effective {

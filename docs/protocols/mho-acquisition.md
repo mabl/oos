@@ -1395,7 +1395,9 @@ All 50 Ω choices remain pending separately, including bypass. The
 350 MHz 50 Ω reference also fails the wrap bound at 1 GSa/s.
 
 The host `NormalPlan` keeps all four settings, including those for inactive
-inputs. Its first pass selects the Normal reference profile for the settled
+inputs. It first checks the whole sample mask against the model's inputs from
+its identity profile: an MHO982 plans CH1, CH2 and CH1+CH2 only, while its
+inactive CH3 and CH4 settings stay kept. Its first pass selects the Normal reference profile for the settled
 rate and effective analogue path. The second pass selects the adjacent mean
 for a 20 MHz input if another input requested a filter and either belongs
 to the sample mask or the layout uses four lanes. The analogue triplet, vertical
