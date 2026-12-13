@@ -319,6 +319,8 @@ impl Ui {
                 if m.run == RunState::Run && (m.n_on() > 0 || m.la_on()) {
                     m.floor_live_tdiv();
                 }
+                #[cfg(oos_board = "mho")]
+                self.own_stop(true);
             }
             key::SINGLE => {
                 #[cfg(any(target_os = "linux", test))]

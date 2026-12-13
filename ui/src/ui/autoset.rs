@@ -187,6 +187,20 @@ impl Ui {
         self.auto.run.as_ref().map(|job| job.id)
     }
 
+    /// An explicit STOP on the MHO's own path with nothing shown (`own_stop`) ends the auto set-up under way: the
+    /// set-up from before it comes back, stopped, and its receipt is cancelled. Left running, it would end without a
+    /// record and bring back the RUN it started from.
+    #[cfg(oos_board = "mho")]
+    pub(super) fn auto_cancel_for_stop(&mut self) {
+        let Some(a) = self.auto.run.take() else { return };
+        let _ = self.src.hw_levels(None);
+        let mut back = *a.back;
+        back.keep_session(&self.m);
+        self.m = back;
+        (self.m.run, self.m.status) = (RunState::Stop, TrigStatus::Stop);
+        self.toast("Auto set-up cancelled by STOP");
+    }
+
     /// An auto set-up is under way.
     pub fn auto_running(&self) -> bool {
         self.auto.run.is_some()

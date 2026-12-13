@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Edge,
     Pulse,
     Average,
@@ -21,20 +21,25 @@ enum Kind {
 }
 
 /// The screen with its remote session, for steps taken from inside the owner's pass.
-struct Screen {
-    ui: Ui,
-    scpi: Scpi,
-    cv: crate::gfx::Canvas,
+pub(super) struct Screen {
+    pub ui: Ui,
+    pub scpi: Scpi,
+    pub cv: crate::gfx::Canvas,
 }
 
 impl Screen {
     /// One remote command line and the screen's step after it.
-    fn edit(&mut self, line: &str) {
+    pub(super) fn edit(&mut self, line: &str) {
         self.scpi.exec_line(&mut self.ui, &self.cv, line);
         self.ui.step(0.02);
     }
 
-    fn lit(&self) -> (usize, usize) {
+    /// One remote command line, without a step.
+    pub(super) fn scpi_line(&mut self, line: &str) {
+        self.scpi.exec_line(&mut self.ui, &self.cv, line);
+    }
+
+    pub(super) fn lit(&self) -> (usize, usize) {
         let lit = |map: &[u16]| map.iter().filter(|&&x| x > 0).count();
         (lit(&self.ui.ph.map[3]), lit(&self.ui.phz.map[3]))
     }
@@ -46,8 +51,28 @@ fn step_index(values: &[f32], value: f32) -> usize {
 
 /// The own path on CH4 alone (the owner's fixture), at 200 us/div and 10k points in NORMAL, the request published by
 /// one step of the screen.
-fn screen(out: &HwShared, kind: Kind, single: bool) -> Rc<RefCell<Screen>> {
+pub(super) fn screen(out: &HwShared, kind: Kind, single: bool) -> Rc<RefCell<Screen>> {
+    let mut s = unstepped(out, kind);
+    if single {
+        s.scpi.exec_line(&mut s.ui, &s.cv, ":SINGLE");
+    }
+    s.ui.step(0.02);
+    let g = lock(out);
+    let w = g.want.as_ref().unwrap();
+    assert!(w.own_seeded && w.single == single && w.chans.iter().any(|c| c.ch == FIXTURE_CHANNEL + 1));
+    drop(g);
+    Rc::new(RefCell::new(s))
+}
+
+/// `screen` before its first step: nothing published yet.
+pub(super) fn unstepped(out: &HwShared, kind: Kind) -> Screen {
     crate::board::mho::test_own_seeded();
+    unseeded(out, kind)
+}
+
+/// `unstepped` with the screen not yet holding the start's settings (`Want::own_seeded`): the owner arms with the
+/// hand-over's.
+pub(super) fn unseeded(out: &HwShared, kind: Kind) -> Screen {
     {
         let mut g = lock(out);
         g.mho_raw.own = true;
@@ -73,19 +98,10 @@ fn screen(out: &HwShared, kind: Kind, single: bool) -> Rc<RefCell<Screen>> {
         (m.acq, m.avg_count, m.avg_hw) = (AcqMode::Average, 2, true);
     }
     let (scpi, _, cv) = testkit::scpi_session();
-    let mut s = Screen { ui, scpi, cv };
-    if single {
-        s.scpi.exec_line(&mut s.ui, &s.cv, ":SINGLE");
-    }
-    s.ui.step(0.02);
-    let g = lock(out);
-    let w = g.want.as_ref().unwrap();
-    assert!(w.own_seeded && w.single == single && w.chans.iter().any(|c| c.ch == FIXTURE_CHANNEL + 1));
-    drop(g);
-    Rc::new(RefCell::new(s))
+    Screen { ui, scpi, cv }
 }
 
-fn owner(kind: Kind) -> Own {
+pub(super) fn owner(kind: Kind) -> Own {
     let mut o = own();
     if kind == Kind::Counted {
         o.bench_average = average_single::Bench::Synthetic;

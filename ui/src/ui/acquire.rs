@@ -238,6 +238,10 @@ pub(super) struct Stop {
     pub final_req: u64,
     /// waiting for the final frame: until when (`STOP_FINAL_WAIT`)
     pub final_until: Option<f64>,
+    /// an explicit STOP of the MHO's own path with nothing shown (`Ui::own_stop`): held, no first record taken, in
+    /// place once the owner has acknowledged its final request; RUN ends it. Also a Single of the own path that ended
+    /// without a record (a counted Average Single cancelled or aborted), seen by the step that sees its STOP
+    pub empty: bool,
     /// the software trigger of the record shown at the stop (s from the hardware trigger point), kept for the
     /// records read again
     pub ti_off: Option<f64>,
@@ -391,6 +395,32 @@ impl Ui {
         std::mem::take(&mut self.stop.memory_run)
     }
 
+    /// An explicit STOP (the RUN/STOP key, `:STOP`) on the MHO's own path with nothing shown. A source started in STOP
+    /// still takes its first record; this STOP withdraws the request at once, under a new final request and a new
+    /// generation (`Source::mho_stop_empty`), so that no capture armed, in its read or queued before it reaches the
+    /// empty screen. It is in place when the held owner has acknowledged that request (`Shared::final_ack`), not when
+    /// the wait for it ends. A STOP repeated while it waits keeps its request and its deadline; one after the wait
+    /// ended, answered or not, is a new request with a new receipt. An auto set-up under way is cancelled, so that its
+    /// end does not bring back the RUN it started from. A claimed counted Average Single keeps its own cancellation,
+    /// and a shown record the STOP of a running acquisition.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn own_stop(&mut self, was_running: bool) {
+        if self.m.run != RunState::Stop || self.last[0].is_some() || self.record_mode() || !self.src.mho_own() {
+            return;
+        }
+        self.auto_cancel_for_stop();
+        if self.m.trig_mode == TrigMode::Single && self.src.mho_counted_generation(self.m.hw_stamp) {
+            return;
+        }
+        let waiting = self.stop.empty && self.stop.final_until.is_some();
+        if was_running || !waiting {
+            self.stop.final_req += 1;
+            self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
+        }
+        self.stop.empty = true;
+        self.src.mho_stop_empty(self.stop.final_req);
+    }
+
     /// One frame: the polls, the run state, the records of this step, their measurements and the trace brightness.
     pub fn step(&mut self, dt_wall: f64) {
         self.step_polls(dt_wall);
@@ -411,10 +441,12 @@ impl Ui {
         let persist = PERSIST[self.m.persist].1;
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
-        // a source started in STOP (replay) still shows its first record, unless the screen was cleared
+        // a source started in STOP (replay) still shows its first record, unless the screen was cleared or stopped
+        // explicitly on the MHO's own path (`own_stop`)
         let (session, mut drew) = (self.record_mode(), (false, false, None, None));
         if !session
             && live
+            && !self.stop.empty
             && (self.m.run == RunState::Run
                 || self.stop.final_until.is_some()
                 || (self.last[0].is_none() && !self.cleared))
@@ -581,19 +613,44 @@ impl Ui {
                 }
             }
         }
+        // A live RUN ends an explicit empty STOP. Even if STOP and RUN fell between two steps, the owner may
+        // have acknowledged the STOP already. Playback keeps the latch for the live screen it returns to.
+        let session = self.record_mode();
+        if running && !session && std::mem::take(&mut self.stop.empty) {
+            self.stop.final_until = None;
+            if self.seen.running {
+                self.stop.final_req += 1;
+            }
+        }
         // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
-        // stops arming; until it is here the records go on (docs/fork/stop-exact.md)
-        if !running && self.seen.running {
+        // stops arming; until it is here the records go on (docs/fork/stop-exact.md). A STOP with nothing shown on
+        // the MHO's own path waits for the owner instead (`own_stop`)
+        if !running && self.seen.running && !(self.stop.empty && !session) {
             if self.stop_wants_final() {
                 self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
             } else {
                 self.scpi_finish_operation(OperationToken::Stop(self.stop.final_req));
             }
         }
+        // a Single of the own path that ended with nothing shown (a counted Average Single cancelled by an edit or a
+        // STOP, or aborted, keeps its own cancellation and not `own_stop`'s) leaves the screen held and empty: no
+        // first record is taken in STOP for it. A source started in STOP sees no such edge and still takes one
+        #[cfg(oos_board = "mho")]
+        if !running
+            && self.seen.running
+            && !session
+            && self.m.trig_mode == TrigMode::Single
+            && self.last[0].is_none()
+            && !self.cleared
+            && self.src.mho_own()
+        {
+            self.stop.empty = true;
+        }
         // held while stopped, unless the screen still waits for a first record (a source started in STOP, as the
-        // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm
+        // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm, and so does
+        // an explicit STOP of the MHO's own path (`own_stop`)
         let needs_raw = self.needs_raw();
-        let hold = !running && (self.last[0].is_some() || self.cleared);
+        let hold = !running && (self.last[0].is_some() || self.cleared || self.stop.empty);
         #[cfg(oos_board = "mho")]
         let hold = {
             if !running && self.seen.running {

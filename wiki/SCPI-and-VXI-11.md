@@ -441,7 +441,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 
 ## Synchronisation: *OPC, *ESR?
 
-- `*OPC?` waits until the operation in progress is finished, then answers `1`. It waits for Auto, a SIM generation, an armed `:SINGle`, and a `:STOP` until the record of the stop is in place (a moment, at most 3 s): after `:STOP;*OPC?` the preamble and the data belong to the same record. It does **not** wait for continuous Run, measurements, Math, decoding or the eye: poll their values instead.
+- `*OPC?` waits until the operation in progress is finished, then answers `1`. It waits for Auto, a SIM generation, an armed `:SINGle`, and a `:STOP` until the record of the stop is in place (a moment, at most 3 s): after `:STOP;*OPC?` the preamble and the data belong to the same record. On the MHO900's own acquisition a `:STOP` with an empty screen takes no record and cancels an Autoset under way; `*OPC?` answers once the acquisition has stopped, and is cancelled (-410) if that is not confirmed within 3 s. It does **not** wait for continuous Run, measurements, Math, decoding or the eye: poll their values instead.
 - `*OPC` sets bit 0 of the event register when they are finished; `*ESR?` reads and clears it. Bits: 0 operation complete, 2 query error, 3 device error, 4 execution error, 5 command error.
 - A `:SINGle` that never triggers makes `*OPC?` wait forever: set a timeout in the client, or `:TFORce`.
 - While a client waits, the scope keeps running and serves other clients.

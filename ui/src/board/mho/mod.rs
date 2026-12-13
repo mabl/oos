@@ -479,7 +479,8 @@ pub(crate) fn sync_own(g: &mut super::Shared) {
     let _ = g;
 }
 
-/// A new generation of the own path's request whatever it asks (`own::advance`): the release of STOP and CLEAR.
+/// A new generation of the own path's request whatever it asks (`own::advance`): the release of STOP, CLEAR and an
+/// explicit STOP with nothing shown.
 pub(crate) fn advance_own(g: &mut super::Shared) {
     #[cfg(target_os = "linux")]
     own::advance(g);

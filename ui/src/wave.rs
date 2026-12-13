@@ -758,6 +758,25 @@ impl Source {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.own)
     }
 
+    /// An explicit STOP of the MHO's own path with nothing shown (`Ui::own_stop`), at the command: held at once with its
+    /// final request `req`, which only a held pass of the owner answers, and a new generation, so that a capture
+    /// armed, in its read or queued before it is neither published nor taken; no stopped record stays behind the
+    /// empty screen. A FORCE queued before it is withdrawn too, also one given from STOP whose release no step has
+    /// published yet (`:TFORce;:STOP`), so that no later RUN fires it.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_stop_empty(&self, req: u64) {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            if g.mho_raw.own {
+                g.force = false;
+                (g.hold, g.final_req) = (true, req);
+                withdraw_hw(&mut g);
+                crate::board::mho::advance_own(&mut g);
+                g.mho_raw.record = None;
+            }
+        }
+    }
+
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_stop_counted(&self, stamp: u64) {
         if let Source::Hw { shared, .. } = self {

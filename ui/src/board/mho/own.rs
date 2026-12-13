@@ -346,9 +346,10 @@ pub(super) fn sync(g: &mut crate::board::Shared) {
 }
 
 /// A new generation of the request whatever it asks: a changed request (`sync`), the release of STOP (a new
-/// acquisition also with the settings unchanged) and CLEAR. Takes the frames of the old one out of the queue, counted
-/// as dropped; a counted Average result of the current stamp among them ends its shot as its consumer would
-/// (`Retained::average_abort`). A capture armed before it publishes nothing (`commit`).
+/// acquisition also with the settings unchanged), CLEAR and an explicit STOP with nothing shown
+/// (`Source::mho_stop_empty`). Takes the frames of the old one out of the queue, counted as dropped; a counted Average
+/// result of the current stamp among them ends its shot as its consumer would (`Retained::average_abort`). A capture
+/// armed before it publishes nothing (`commit`).
 pub(super) fn advance(g: &mut crate::board::Shared) {
     g.mho_raw.revision += 1;
     let stamp = g.stamp;
@@ -1423,6 +1424,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod requests;
+    mod stop;
 
     const FIXTURE_CHANNEL: usize = 3;
     const FIXTURE_MASK: u32 = 1 << FIXTURE_CHANNEL;

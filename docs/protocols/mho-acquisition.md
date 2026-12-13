@@ -565,6 +565,21 @@ published for its final request, while a pulse or Average capture read across it
 answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
 stopped page read are still current after it.
 
+**An explicit STOP with nothing shown.** A screen started in STOP takes its first record. An explicit STOP (the
+RUN/STOP key or `:STOP`) given while the own path shows no record is a different case: at the command the screen
+holds the owner, raises the final request and advances the generation. A capture waiting for its trigger is stopped.
+A capture in its read is not published, and frames already queued are dropped. No stopped record is kept. A FORCE
+still queued is withdrawn, also one given from STOP just before (`:TFORce;:STOP`). An auto set-up under way is
+cancelled: the set-up from before it comes back, stopped, and its receipt is cancelled. The screen takes no first
+record until a live RUN, SINGLE or FORCE; a reference or SIM session played meanwhile does not end it, so the live
+screen it returns to is still held. The STOP is complete only when a held pass of the owner has answered that final
+request. Unlike the edge capture above, a capture read across this STOP is never published. Without that answer
+within 3 s the STOP's `*OPC?` is cancelled, not completed, and a late answer does not complete it. A STOP repeated
+while one waits keeps its request and its deadline; a STOP after the wait ended, answered or not, is a new request with
+a new receipt. The RUN that ends the STOP raises the final request again, also when the screen took STOP and RUN
+between two of its steps, so that the next STOP is never answered by the acknowledgement of this one. A counted
+Average Single claimed by the owner keeps its own cancellation. A STOP with a record on the screen is unchanged.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's
