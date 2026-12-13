@@ -3,20 +3,92 @@
 """The MHO900 board scripts' boot gate and acquisition hand-over, tested without hardware."""
 import fcntl
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
 LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
+LOOP = os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-ui-loop")
 OWN_TB = "RESULT: acquiring CH1 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH1 (own start %016x)"
 OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
 OWN = OWN_AT.replace("%d", "50", 1)
 NOT_AN_OPTION = "a word that is not --channel LIST, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
 BAD_CHANNELS = "--channel takes a comma-separated list of unique channels 1 to 4 in ascending order"
+# BusyBox's flock as the scripts use it, portable: `flock [-n|-u] FD` on the open file FD (inherited, so the
+# shell's), `flock -s FILE PROG...` waiting for FILE's shared lock, then PROG (a file `flock-fails` beside the shim:
+# exit 1 without waiting); and timeout (`timeout SECS PROG...`, 124 after SECS)
+FLOCK = """
+import fcntl, os, sys
+a = sys.argv[1:]
+if a[0] == "-s":
+    if os.path.exists(os.path.join(os.path.dirname(sys.argv[0]), "flock-fails")):
+        sys.exit(1)
+    fcntl.flock(open(a[1]), fcntl.LOCK_SH)
+    os.execvp(a[2], a[2:])
+op = {"-n": fcntl.LOCK_EX | fcntl.LOCK_NB, "-u": fcntl.LOCK_UN}.get(a[0], fcntl.LOCK_EX)
+try:
+    fcntl.flock(int(a[-1]), op)
+except OSError:
+    sys.exit(1)
+"""
+TIMEOUT = """
+import subprocess, sys
+p = subprocess.Popen(sys.argv[2:], close_fds=False)
+try:
+    sys.exit(p.wait(float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+    sys.exit(124)
+"""
+# pidof oos-ui: the live processes listed in the file `pids` beside it, and those listed as `=PID` whether or not
+PIDOF = """
+import os, sys
+for line in open(os.path.join(os.path.dirname(sys.argv[0]), "pids")).read().split():
+    if line.startswith("="):
+        print(line[1:])
+        continue
+    try:
+        os.kill(int(line), 0)
+    except OSError:
+        continue
+    stat = "/proc/%s/stat" % line
+    if not os.path.exists(stat) or open(stat).read().rsplit(")", 1)[1].split()[0] != "Z":
+        print(line)
+"""
+# A stand-in for oos-ui under rcS's supervisor: it lists itself for pidof, and on SIGTERM ends as the mode in the
+# file `ui.mode` beside it says. With --mho-own, "own" writes the release record (oos_hal::mho::handover::release) of
+# its generation and exits 0; "status" writes it and exits 1; "kill" writes it and is killed; "nothing" exits 0
+# without one (a restart after a release); "failed" exits 1; "silent" ignores the signal; "grandchild" leaves a child
+# with every descriptor behind, then ends as "own".
+UI = """
+import os, signal, subprocess, sys, time
+here = os.path.dirname(sys.argv[0])
+mode = open(os.path.join(here, "ui.mode")).read().strip()
+def term(*_):
+    if mode == "silent":
+        return
+    if mode == "grandchild":
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], close_fds=False)
+    if "--mho-own" in sys.argv and mode in ("own", "status", "kill", "grandchild"):
+        with open(os.path.join(os.environ["OOS_TEST_RUN"], "start.state"), "w") as f:
+            f.write("oos-mho-start-released 2\\nboot B\\npid %d\\ngeneration %s\\n"
+                    % (os.getpid(), os.environ.get("OOS_UI_GENERATION", "none")))
+    if mode == "kill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    sys.exit(1 if mode in ("status", "failed") else 0)
+signal.signal(signal.SIGTERM, term)
+with open(os.path.join(here, "pids"), "a") as f:
+    f.write("%d\\n" % os.getpid())
+while True:
+    time.sleep(1)
+"""
 # the selection the check took without --channel (oos-fpgad's SELECTION line: the saved setup's, or CH1 alone), given
 # to the start
 SAVED = " --channel 1 --trigger-channel 1"
@@ -26,9 +98,14 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.data, self.run_dir, self.bin = (os.path.join(self.tmp.name, d) for d in ("oos", "tmp", "bin"))
-        for d in (self.data, self.run_dir, self.bin):
+        self.data, self.run_dir, self.bin, self.mho = (os.path.join(self.tmp.name, d) for d in ("oos", "tmp", "bin", "run"))
+        for d in (self.data, self.run_dir, self.bin, self.mho):
             os.makedirs(d)
+        py = "#!%s\n" % sys.executable
+        for name, text in (("flock", FLOCK), ("timeout", TIMEOUT), ("pidof", PIDOF), ("oos-ui", UI)):
+            self.write(self.bin, name, py + text, stat.S_IRWXU)
+        self.write(self.bin, "pids", "")
+        self.write(self.tmp.name, "boot_id", "B\n")
 
     def write(self, d, name, text, mode=None):
         path = os.path.join(d, name)
@@ -65,13 +142,61 @@ class LiveAtBoot(Base):
 
 
 class MhoLive(Base):
-    def flock(self):
-        """`flock -n FD` as busybox's: the lock of the open file FD (inherited, so the shell's), without waiting."""
-        shim = "#!%s\nimport fcntl, sys\ntry:\n    fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n" % (
-            sys.executable
+    def loop(self, mode, ui_args, generation=1, abnormal=0):
+        """rcS's supervisor (oos-ui-loop) in a session of its own, on the stand-in oos-ui in MODE with UI_ARGS, until
+        its first launch, with ABNORMAL exits in its ledger. A test can hold the supervisor between launches with
+        pause_restart()."""
+        self.write(self.bin, "ui.mode", mode)
+        self.write(self.run_dir, "oos-ui.args", ui_args + "\n")
+        fast = os.path.join(self.tmp.name, "loop-bin")
+        os.makedirs(fast, exist_ok=True)
+        # the pause before a restart waits for the gate; the stable timer's 600 s never pass
+        self.write(fast, "sleep", '#!/bin/sh\n[ "$1" = 600 ] && exec flock -s "$OOS_TMP/never" true\n'
+                   'exec flock -s "$OOS_TMP/restart" true\n', 0o700)
+        # the exit ledger and the crash archive: none of their business here
+        self.write(fast, "oos-ui-exits", "#!/bin/sh\necho %d\n" % abnormal, 0o700)
+        self.write(fast, "oos-crash-save", "#!/bin/sh\nexit 0\n", 0o700)
+        self.write(self.run_dir, "restart", "")
+        self.write(self.run_dir, "never", "")
+        never = open(os.path.join(self.run_dir, "never"))
+        self.addCleanup(never.close)
+        fcntl.flock(never, fcntl.LOCK_EX)
+        env = dict(
+            os.environ, OOS_TMP=self.run_dir, OOS_UI=os.path.join(self.bin, "oos-ui"), OOS_TEST_RUN=self.mho,
+            OOS_DATA=self.data, OOS_UI_EXITS=os.path.join(fast, "oos-ui-exits"),
+            OOS_CRASH_SAVE=os.path.join(fast, "oos-crash-save"),
+            PATH=fast + os.pathsep + self.bin + os.pathsep + os.environ["PATH"],
         )
-        shim += "except OSError:\n    sys.exit(1)\n"
-        self.write(self.bin, "flock", shim, stat.S_IRWXU)
+        p = subprocess.Popen(["sh", LOOP], env=env, start_new_session=True)
+        self.addCleanup(self.stop_loop, p)
+        return p, self.launched(generation)
+
+    def pause_restart(self):
+        gate = open(os.path.join(self.run_dir, "restart"))
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        return gate
+
+    def stop_loop(self, p):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+    def launched(self, gen):
+        """The supervisor's launch GEN once published and its stand-in has read its mode: (PID, ARGS)."""
+        path = os.path.join(self.run_dir, "oos-ui.launch")
+        for _ in range(200):
+            if os.path.exists(path):
+                g, pid, args = self.read(self.run_dir, "oos-ui.launch").rstrip("\n").split(" ", 2)
+                if int(g) == gen and pid in self.read(self.bin, "pids").split():
+                    return int(pid), args
+            time.sleep(0.05)
+        self.fail("no launch %d" % gen)
+
+    def exits(self):
+        path = os.path.join(self.run_dir, "oos-ui.ended")
+        return self.read(self.run_dir, "oos-ui.ended").splitlines() if os.path.exists(path) else []
 
     def live(
         self,
@@ -119,6 +244,13 @@ class MhoLive(Base):
         )
         if fail_publish == "result":
             os.mkdir(os.path.join(self.run_dir, "oos-mho-start.result.new"))
+        elif fail_publish == "stop":
+            # oos-ui is stopped (oos-update's or a deploy's stop) while the start runs
+            with open(fpgad) as f:
+                script = f.read()
+            before = 'echo "---- power"'
+            script = script.replace(before, ': > "$OOS_TMP/oos-ui.off"\n' + before)
+            self.write(self.bin, "oos-fpgad", script, stat.S_IRWXU)
         elif fail_publish == "args":
             # Replace rcS's arguments only after the start succeeds.
             with open(fpgad) as f:
@@ -126,10 +258,9 @@ class MhoLive(Base):
             before = 'echo "---- power"'
             script = script.replace(before, 'rm -f "$OOS_TMP/oos-ui.args"; mkdir "$OOS_TMP/oos-ui.args"\n' + before)
             self.write(self.bin, "oos-fpgad", script, stat.S_IRWXU)
-        self.write(self.bin, "killall", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
-        self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
-        self.flock()
-        if ui_args_file:
+        self.write(self.bin, "killall", "#!/bin/sh\ntouch %s\n" % os.path.join(self.tmp.name, "killall"), 0o700)
+        self.write(self.bin, "sleep", "#!/bin/sh\ntouch %s\n" % os.path.join(self.tmp.name, "slept"), 0o700)
+        if ui_args_file and ui_args is not None:
             self.write(self.run_dir, "oos-ui.args", ui_args + "\n")
         env = dict(
             os.environ,
@@ -137,9 +268,14 @@ class MhoLive(Base):
             OOS_TMP=self.run_dir,
             OOS_FPGAD=fpgad,
             OOS_BOARD_BIN=board,
+            OOS_RUN=self.mho,
+            OOS_BOOT_ID=os.path.join(self.tmp.name, "boot_id"),
+            OOS_RELEASE_WAIT="2",
             PATH=self.bin + os.pathsep + os.environ["PATH"],
         )
-        r = subprocess.run(["sh", LIVE, *args], env=env, capture_output=True, text=True)
+        r = subprocess.run(["sh", LIVE, *args], env=env, capture_output=True, text=True, timeout=60)
+        for name in ("slept", "killall"):
+            self.assertFalse(os.path.exists(os.path.join(self.tmp.name, name)), "no fixed wait, no killall")
         calls = []
         if os.path.exists(log):
             with open(log) as f:
@@ -205,9 +341,10 @@ class MhoLive(Base):
             self.assertEqual(calls, [command + " --check", command + " --yes", "mho-start --own --power-off --yes"])
 
     def test_pair_refusal_after_releasing_the_prior_ui_switches_the_supplies_off(self):
+        self.loop("own", "--hw --mho-own")
         r, calls = self.live(
             "--own", "--channel", "1,4", rc=2, result="RESULT: refused: CH4's calibration is outside its limits",
-            ui_args="--hw --mho-own",
+            ui_args=None,
         )
         self.assertEqual(r.returncode, 1)
         self.assertEqual(calls, [
@@ -288,9 +425,14 @@ class MhoLive(Base):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(calls, [call], args)
             self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw\n", args)
-        r, calls = self.live("off", ui_args="--hw --mho-own")
+        r, calls = self.live("off")
         self.assertEqual((r.returncode, calls, self.board_calls), (0, [], ["ui-args"]))
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
+        # rcS has not launched oos-ui on the board yet: nothing changed, the reason given
+        r, calls = self.live("off", ui_args="--hw --mho-own")
+        self.assertEqual((r.returncode, calls, self.board_calls), (1, [], []))
+        self.assertIn("rcS is about to launch oos-ui on the board (--hw --mho-own): try again once it runs", r.stderr)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
 
     def test_only_the_exact_result_of_a_start_that_exited_0_hands_the_board_over(self):
         for kw in [
@@ -355,7 +497,6 @@ class MhoLive(Base):
         self.write(os.path.join(self.data, "bin"), "oos-fpgad", "#!/bin/sh\ntouch %s\n" % marker, stat.S_IRWXU)
         self.write(self.run_dir, "oos-ui.args", "\n")
         self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
-        self.flock()
         board = self.write(self.bin, "oos-board", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
         env = dict(
             os.environ,
@@ -385,10 +526,238 @@ class MhoLive(Base):
         self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), why + "\n")
 
     def test_a_screen_on_the_board_lets_go_first(self):
-        r, _ = self.live(ui_args="--hw --mho-own", result="RESULT: refused: oos-ui (pid 7) drives it", rc=2)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("oos-ui restarts in a few seconds", r.stdout)
-        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", "the demo's arguments")
+        _, (pid, _) = self.loop("own", "--hw --mho-own")
+        with self.pause_restart():
+            r, calls = self.live(ui_args=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("oos-ui launch 1 (pid %d) ended with status 0; launch 1 (pid %d) released the board in order" % (pid, pid), r.stdout)
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes"])
+        self.assertEqual(self.exits()[0], "1 %d 0" % pid)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
+        self.assertEqual(self.launched(2)[1], "--hw --mho-own")
+
+    def test_the_snapshots_screen_ends_before_a_start(self):
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        measures = "RESULT: IT MEASURES: the probe compensation signal on CH1"
+        _, (pid, _) = self.loop("demo", "--hw")
+        self.write(self.bin, "ui.mode", "silent")  # the launches after the first
+        with self.pause_restart():
+            r, calls = self.live(result=measures, ui_args=None, bare=True)
+        self.assertEqual((r.returncode, calls), (0, ["mho-start --snapshot %s --yes" % snap]), r.stdout + r.stderr)
+        self.assertIn("oos-ui launch 1 (pid %d) ended with status 0" % pid, r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-release.unresolved")))
+        # one that does not end: nothing started, and no release to confirm
+        pid, args = self.launched(2)
+        self.assertEqual(args, "--hw", "the snapshot's screen next")
+        r, calls = self.live(result=measures, ui_args=None, bare=True)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assertIn("oos-ui (pid %d) did not end within 2 s; nothing started" % pid, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-release.unresolved")))
+
+    def unresolved(self):
+        return self.read(self.run_dir, "oos-mho-release.unresolved").strip()
+
+    def assert_sticky(self, why):
+        """After a release that was not confirmed, off, the own start, the snapshot's and the one at boot refuse, with
+        the reason and nothing changed, until the unit starts again (the marker in RAM)."""
+        self.assertEqual(self.unresolved(), why)
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        self.write(self.data, "mho-own-start", "")
+        args = self.read(self.run_dir, "oos-ui.args")
+        for command in (("off",), ("--own",), (snap,), ("--boot",)):
+            r, calls = self.live(*command, ui_args=None, bare=True)
+            self.assertEqual((r.returncode, calls, self.board_calls), (1, [], []), command)
+            self.assertIn("an earlier release of the own acquisition is not confirmed (%s)" % why, r.stderr)
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), args, command)
+        os.remove(os.path.join(self.data, "mho-snapshot.txt"))
+        os.remove(os.path.join(self.data, "mho-own-start"))
+
+    # Break it catches: off or a start that goes on before the own screen's release is confirmed by rcS's supervisor,
+    # or on an outcome that is no release: a status other than 0 after a valid record, a record and then a kill, a
+    # failure, no end, a failed wait, a restart that took nothing standing in for a release (the record of its own
+    # process ID in another launch); a failure forgotten by the next off or start; a supervisor's lock that oos-ui
+    # passed on (G-ACQ-63).
+    def test_the_own_screen_must_leave_a_confirmed_release(self):
+        _, (pid, _) = self.loop("own", "--hw --mho-own")
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (0, []), r.stderr)
+        self.assertIn("launch 1 (pid %d) released the board in order and exited with status 0" % pid, r.stdout)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
+        demo, _ = self.launched(2)
+        with self.pause_restart():
+            r, calls = self.live("off", ui_args=None)
+            self.assertEqual((r.returncode, calls), (0, []), "the demo: restarted as before")
+            self.assertIn("oos-ui restarts in a few seconds", r.stdout)
+            # a restart after a release (as after a quit) takes nothing: the release of launch 1 still holds
+            self.write(self.bin, "ui.mode", "nothing")
+            self.write(self.run_dir, "oos-ui.args", "--hw --mho-own\n")
+        os.kill(self.launched(3)[0], signal.SIGTERM)
+        pid4, _ = self.launched(4)
+        with self.pause_restart():
+            r, calls = self.live("off", ui_args=None)
+            self.assertEqual((r.returncode, calls), (0, []), r.stderr)
+            self.assertIn("launch 4 (pid %d) ended with status 0; launch 1 (pid %d) released" % (pid4, pid), r.stdout)
+            # the same restart with a record of its own process ID in a launch that did not release: never confirmed
+            self.write(self.run_dir, "oos-ui.args", "--hw --mho-own\n")
+        os.kill(self.launched(5)[0], signal.SIGTERM)
+        pid6, _ = self.launched(6)
+        self.write(self.mho, "start.state", "oos-mho-start-released 2\nboot B\npid %d\ngeneration 1\n" % pid6)
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assert_sticky("rcS's supervisor has no exit status of launch 1 (pid %d), which the release record names" % pid6)
+
+    def test_a_failed_restart_cannot_report_an_earlier_release_as_success(self):
+        self.write(self.run_dir, "oos-ui.ended", "1 123 0\n")
+        self.write(self.run_dir, "oos-ui.launch", "1 123 --hw --mho-own\n")
+        self.write(self.mho, "start.state", "oos-mho-start-released 2\nboot B\npid 123\ngeneration 1\n")
+        _, (pid, _) = self.loop("failed", "--hw --mho-own", generation=2)
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (1, []), r.stderr)
+        self.assert_sticky("oos-ui launch 2 (pid %d) exited with status 1 after an earlier release" % pid)
+
+    def test_unconfirmed_releases(self):
+        for mode, why in [
+            ("status", "launch 1 (pid {pid}), which the release record names, exited with status 1"),
+            ("kill", "launch 1 (pid {pid}), which the release record names, exited with status 137"),
+            ("failed", "the hand-over is not the record of a release"),
+            ("silent", "oos-ui (pid {pid}) did not end within 2 s"),
+            ("own-wait", "oos-ui (pid {pid}) did not end within 2 s"),
+        ]:
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == "own-wait":
+                    # the supervisor saw it end, but the wait for that failed
+                    self.write(self.bin, "flock-fails", "")
+                p, (pid, _) = self.loop("own" if mode == "own-wait" else mode, "--hw --mho-own")
+                r, calls = self.live("--own", ui_args=None)
+                self.assertEqual((r.returncode, calls), (1, ["mho-start --own --check"]), r.stderr)
+                why = why.format(pid=pid)
+                self.assertIn(why + "; nothing started", r.stderr)
+                self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", "the demo's arguments")
+                if mode == "own-wait":
+                    os.remove(os.path.join(self.bin, "flock-fails"))
+                self.assert_sticky(why)
+                self.stop_loop(p)
+
+    def test_who_runs_must_be_known_before_anything_changes(self):
+        # an oos-ui the supervisor did not launch (another program's), a supervisor that holds its launch lock (a
+        # launch between reading the arguments and publishing it), a process that cannot be signalled
+        _, (pid, _) = self.loop("own", "--hw --mho-own")
+        stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(stranger.wait)
+        self.addCleanup(stranger.kill)
+        with open(os.path.join(self.bin, "pids"), "a") as f:
+            f.write("%d\n" % stranger.pid)
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assertIn("an oos-ui (pid %d) runs that is not rcS's running launch: its state is unknown" % stranger.pid, r.stderr)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
+        stranger.kill()
+        stranger.wait()
+        with open(os.path.join(self.run_dir, "oos-ui.launch.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assertIn("did not let go of its launch lock within 2 s", r.stderr)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-release.unresolved")))
+        self.assertEqual(self.exits(), [], "still running")
+        # nothing was changed or left behind: a retry once the state is known releases in order
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (0, []), r.stderr)
+        self.assertIn("launch 1 (pid %d) released the board in order" % pid, r.stdout)
+
+    def test_records_that_are_not_files_are_unknown(self):
+        os.symlink(os.path.join(self.tmp.name, "elsewhere"), os.path.join(self.run_dir, "oos-ui.launch"))
+        r, calls = self.live("off", ui_args="")
+        self.assertEqual((r.returncode, calls, self.board_calls), (1, [], []))
+        self.assertIn("rcS's record of the oos-ui launch cannot be read", r.stderr)
+        for name in ("oos-ui.launch", "oos-ui.args"):
+            os.remove(os.path.join(self.run_dir, name))
+        os.mkdir(os.path.join(self.run_dir, "oos-ui.args"))
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls, self.board_calls), (1, [], []))
+        self.assertIn("rcS's arguments of oos-ui cannot be read", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-release.unresolved")))
+
+    def test_a_signal_that_cannot_be_sent_is_no_release(self):
+        self.write(self.run_dir, "oos-ui.launch", "1 4194305 --hw --mho-own\n")
+        self.write(self.bin, "pids", "=4194305\n")
+        r, calls = self.live("off", ui_args="--hw --mho-own")
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assert_sticky("oos-ui (pid 4194305) cannot be asked to end")
+
+    def test_the_supervisor_passes_no_lock_on(self):
+        # oos-ui leaves a child behind and the supervisor is gone: neither lock stays held, so the wait ends at once
+        p, (pid, _) = self.loop("grandchild", "--hw --mho-own")
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait()
+        t = time.monotonic()
+        r, calls = self.live("off", ui_args=None)
+        self.assertLess(time.monotonic() - t, 1.5, r.stderr)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assert_sticky("rcS's supervisor has no exit status of oos-ui launch 1 (pid %d)" % pid)
+
+    def test_the_release_is_confirmed_beside_the_exit_ledger_and_with_safe_settings(self):
+        # without a writable /oos the exit ledger is /tmp/oos-ui.exits; after three abnormal exits oos-ui starts --safe
+        ledger = "exit B 100 1\n" * 3
+        self.write(self.run_dir, "oos-ui.exits", ledger)
+        _, (pid, args) = self.loop("own", "--hw --mho-own", abnormal=3)
+        self.assertEqual(args, "--hw --mho-own --safe")
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (0, []), r.stderr)
+        self.assertIn("launch 1 (pid %d) released the board in order and exited with status 0" % pid, r.stdout)
+        self.assertEqual(self.exits(), ["1 %d 0" % pid])
+        self.assertEqual(self.read(self.run_dir, "oos-ui.exits"), ledger, "the ledger is not the launches' ends")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "oos-mho-release.unresolved")))
+
+    def test_a_line_in_the_exit_ledger_is_no_end_of_a_launch(self):
+        _, (pid, _) = self.loop("kill", "--hw --mho-own")
+        self.write(self.run_dir, "oos-ui.exits", "1 %d 0\n" % pid)
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assert_sticky("launch 1 (pid %d), which the release record names, exited with status 137" % pid)
+
+    def test_a_start_by_hand_refuses_while_oos_ui_is_stopped(self):
+        # /tmp/oos-ui.off: rcS's supervisor launches nothing, so no screen would take the board
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        self.write(self.run_dir, "oos-ui.off", "")
+        for command in (("--own",), ("--own", "--channel", "4"), (snap,), ("--no-bringup", snap)):
+            r, calls = self.live(*command, ui_args="", bare=True)
+            self.assertEqual((r.returncode, calls, self.board_calls), (1, [], []), command)
+            self.assertIn("oos-ui is stopped (%s/oos-ui.off): no screen would take the board; nothing started"
+                          % self.run_dir, r.stderr)
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", command)
+        # the start at boot runs as before
+        self.write(self.data, "mho-own-start", "")
+        r, calls = self.live("--boot", ui_args="")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes"])
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
+
+    def test_a_stop_during_a_start_by_hand_keeps_the_board_from_the_screen(self):
+        r, calls = self.live(fail_publish="stop", ui_args="")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes",
+                                 "mho-start --own --power-off --yes"])
+        self.assertIn("oos-ui is stopped (%s/oos-ui.off): no screen would take the board" % self.run_dir, r.stderr)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", "the demo's arguments stay")
+        self.assertIn("could not hand the board to oos-ui", self.read(self.run_dir, "oos-mho-start.result"))
+        os.remove(os.path.join(self.run_dir, "oos-ui.off"))
+        snap = self.write(self.data, "mho-snapshot.txt", "")
+        measures = "RESULT: IT MEASURES: the probe compensation signal on CH1"
+        r, calls = self.live(snap, result=measures, fail_publish="stop", ui_args="")
+        self.assertEqual((r.returncode, calls), (1, ["mho-start --snapshot %s --yes" % snap]), r.stdout + r.stderr)
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
+
+    def test_the_boot_start_hands_the_screen_over_through_the_supervisor(self):
+        self.write(self.data, "mho-own-start", "")
+        _, (demo, _) = self.loop("demo", "")
+        r, calls = self.live("--boot", ui_args=None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes"])
+        self.assertEqual(self.launched(2)[1], "--hw --mho-own")
+        self.assertEqual(self.exits()[0], "1 %d 0" % demo)
 
     def test_one_at_a_time(self):
         with open(os.path.join(self.run_dir, "oos-mho-live.lock"), "w") as held:
@@ -569,8 +938,9 @@ class MhoLive(Base):
         self.assertEqual(r.returncode, 1, "a snapshot start is judged by its own tokens")
 
     def test_off_and_unknown_arguments(self):
-        r, calls = self.live("off", ui_args="--hw")
-        self.assertEqual((r.returncode, calls), (0, []))
+        self.loop("demo", "--hw")
+        r, calls = self.live("off", ui_args=None)
+        self.assertEqual((r.returncode, calls), (0, []), r.stderr)
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
         r, calls = self.live("/oos/mho-snapshot.txt")
         self.assertEqual((r.returncode, calls), (2, []))

@@ -569,13 +569,25 @@ fn write_text(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// The first line of a hand-over its taker released in order (`release`).
-pub const RELEASED: &str = "oos-mho-start-released 1";
+pub const RELEASED: &str = "oos-mho-start-released 2";
 
-/// Replaces the state at `path` with the record that the process `pid` released the board in order in the boot
-/// `boot`, its supplies left on: no oos-ui takes it again (`take` refuses it), and one started again with the same
-/// arguments finds it (`released`) and leaves the board alone. A new start or the power-off removes it (`remove`).
-pub fn release(path: &Path, boot: &str, pid: u32) -> Result<(), String> {
-    write_text(path, &format!("{RELEASED}\nboot {boot}\npid {pid}\n"))
+/// The variable in which rcS's supervisor (`oos-ui-loop`) gives oos-ui the generation of its launch: a whole number,
+/// unique in the boot, under which the supervisor publishes the launch and, after its wait, the exit status.
+pub const GENERATION_ENV: &str = "OOS_UI_GENERATION";
+
+/// The generation of this launch from `GENERATION_ENV`'s value: `none` for an oos-ui the supervisor did not start (or
+/// anything but a whole number), which no caller takes for a confirmed release.
+pub fn generation(value: Option<&str>) -> String {
+    value.filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit())).unwrap_or("none").into()
+}
+
+/// Replaces the state at `path` with the record that the process `pid` of the supervisor's launch `generation`
+/// released the board in order in the boot `boot`, its supplies left on: no oos-ui takes it again (`take` refuses
+/// it), and one started again with the same arguments finds it (`released`) and leaves the board alone. A caller
+/// (`oos-mho-live`) confirms the release with the supervisor's exit status of that generation. A new start or the
+/// power-off removes it (`remove`).
+pub fn release(path: &Path, boot: &str, pid: u32, generation: &str) -> Result<(), String> {
+    write_text(path, &format!("{RELEASED}\nboot {boot}\npid {pid}\ngeneration {generation}\n"))
 }
 
 /// Whether `path` holds the record of an orderly release (`release`) in the boot `boot`. Not there, another file, a
@@ -588,9 +600,11 @@ pub fn released(path: &Path, boot: &str) -> Result<bool, String> {
     };
     let mut lines = t.lines();
     let pid = |l: Option<&str>| l.and_then(|l| l.strip_prefix("pid ")).is_some_and(|p| p.parse::<u32>().is_ok());
+    let gen = |l: Option<&str>| l.and_then(|l| l.strip_prefix("generation ")).is_some_and(|g| generation(Some(g)) == g);
     Ok(lines.next() == Some(RELEASED)
         && lines.next().and_then(|l| l.strip_prefix("boot ")) == Some(boot)
         && pid(lines.next())
+        && gen(lines.next())
         && lines.next().is_none())
 }
 
@@ -1007,16 +1021,29 @@ mod tests {
         assert!(!released(&path, BOOT).unwrap(), "the state");
         let result = format!("{}\n", result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL));
         take(&path, BOOT, &result, 9).unwrap();
-        release(&path, BOOT, 9).unwrap();
+        release(&path, BOOT, 9, "3").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(released(&path, BOOT).unwrap());
         assert!(!released(&path, "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap(), "another boot");
         assert!(take(&path, BOOT, &result, 10).is_err(), "never taken again");
-        for bad in ["oos-mho-start-released 1\nboot x\n", "oos-mho-start-released 2\nboot x\npid 9\n"] {
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{RELEASED}\nboot {BOOT}\npid 9\ngeneration 3\n"));
+        release(&path, BOOT, 9, "none").unwrap();
+        assert!(released(&path, BOOT).unwrap(), "an oos-ui the supervisor did not start releases too");
+        assert_eq!(
+            [generation(Some("12")), generation(None), generation(Some("")), generation(Some("1 2"))],
+            ["12", "none", "none", "none"]
+        );
+        assert_eq!(generation(Some(&"9".repeat(21))), "none");
+        for bad in [
+            "oos-mho-start-released 2\nboot x\npid 9\n",
+            "oos-mho-start-released 1\nboot x\npid 9\ngeneration 3\n",
+            "oos-mho-start-released 2\nboot x\npid 9\ngeneration 3x\n",
+            "oos-mho-start-released 2\nboot x\npid 9\ngeneration 3\nmore\n",
+        ] {
             std::fs::write(&path, bad.replace('x', BOOT)).unwrap();
             assert!(!released(&path, BOOT).unwrap(), "{bad}");
         }
-        release(&path, BOOT, 9).unwrap();
+        release(&path, BOOT, 9, "3").unwrap();
         remove(&path).unwrap();
         assert!(!released(&path, BOOT).unwrap(), "a new start removes it");
         std::fs::remove_dir_all(&d).unwrap();

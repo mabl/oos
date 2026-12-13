@@ -28,14 +28,26 @@
 # One oos-mho-live runs at a time (a lock in /tmp); another one refuses. The start's RESULT line, and its WARNING lines
 # before it, also go to /tmp/oos-mho-start.result, where System info shows a failed start's reason and the warnings.
 #
+# A screen on the board lets go of it before anything else (`let_go`), through rcS's supervisor of oos-ui
+# (oos-ui-loop): an oos-ui with --mho-own must have released it in order, as the supervisor's exit status of the
+# launch named in the release record shows. A release that is not confirmed leaves /tmp/oos-mho-release.unresolved
+# with its reason, and from then on every oos-mho-live refuses until the unit starts again. A start by hand refuses
+# while oos-ui is stopped (/tmp/oos-ui.off), before anything and again before the hand-over: no screen would take the
+# board.
+#
 # The snapshot's start also takes, when they are in /oos, the capture of the stock system's cold start
 # (mho-capture.txt), the front ends' set-up (mho-afe-init.txt) and a recipe (mho-recipe.txt); oos-ui the unit's
 # recorded settings (mho-settings.txt, mho-settings.py), with which the screen's keys set the board; and a newer
 # oos-fpgad in /oos/bin is used instead of the image's, for an owner who tries one with one scp (the own start always
-# runs the image's). OOS_DATA, OOS_TMP, OOS_FPGAD and OOS_BOARD_BIN stand for /oos, /tmp, the image's oos-fpgad and
-# /bin/oos-board (tests).
+# runs the image's). OOS_DATA, OOS_TMP, OOS_RUN, OOS_BOOT_ID, OOS_FPGAD and OOS_BOARD_BIN stand for /oos, /tmp,
+# /run/oos-mho, the kernel's boot ID, the image's oos-fpgad and /bin/oos-board, OOS_RELEASE_WAIT for the 30 s a step
+# of rcS's supervisor or an oos-ui's end may take (tests).
 data=${OOS_DATA:-/oos}
 tmp=${OOS_TMP:-/tmp}
+run=${OOS_RUN:-/run/oos-mho}
+BOOT_ID=${OOS_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+WAIT=${OOS_RELEASE_WAIT:-30}
+UNRESOLVED=$tmp/oos-mho-release.unresolved
 OWNFILE=$data/mho-own-start
 NL='
 '
@@ -59,10 +71,192 @@ own_result() {
 	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s %s, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$inputs" "$1" "$t" "$d" "$points" "$5"
 }
 
-# oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
+# oos-ui runs under rcS's supervisor (oos-ui-loop), which starts it again 2 s after it ended, with the arguments in
+# /tmp/oos-ui.args, and publishes every launch and its exit status
+ui_args() {
+	printf '%s\n' "$1" > "$tmp/oos-ui.args.new" && mv -T "$tmp/oos-ui.args.new" "$tmp/oos-ui.args"
+}
+
+# small FILE: FILE's text when it is a regular file (no link) of at most 4096 bytes; 1 otherwise
+small() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c < "$1")" -le 4096 ] && cat "$1"
+}
+
+# the supervisor's launch lock, held while the screen's arguments change (fd 7, at most $WAIT s to take): nothing
+# launches meanwhile. Neither lock is passed on to a program started here.
+launch_lock() {
+	exec 7>> "$tmp/oos-ui.launch.lock" && timeout "$WAIT" flock 7 9>&- </dev/null >/dev/null 2>&1 || {
+		launch_unlock
+		why="rcS's supervisor of oos-ui did not let go of its launch lock within $WAIT s"
+		return 1
+	}
+}
+launch_unlock() {
+	flock -u 7 2>/dev/null
+	exec 7>&-
+}
+
+# exit_of GEN PID: the supervisor's exit status of its launch GEN with process PID; 1 when it has none
+exit_of() {
+	[ -f "$tmp/oos-ui.ended" ] && [ ! -L "$tmp/oos-ui.ended" ] || return 1
+	x=$(sed -n "s/^$1 $2 //p" "$tmp/oos-ui.ended") || return 1
+	case "$x" in '' | *[!0-9]*) return 1;; esac
+	echo "$x"
+}
+
+# screen, under the launch lock: the supervisor's last launch, $gen (empty: none yet), $upid and $uargs, with $ended
+# and $ustatus once its exit status is published; $next, the arguments of the next launch. 1 with $why when it cannot
+# be known: a record that is not one, or an oos-ui process that is not the running launch (another program's).
+screen() {
+	gen= upid= uargs= ended= ustatus=
+	next=$(small "$tmp/oos-ui.args") || { why="rcS's arguments of oos-ui cannot be read"; return 1; }
+	if [ -e "$tmp/oos-ui.launch" ] || [ -L "$tmp/oos-ui.launch" ]; then
+		l=$(small "$tmp/oos-ui.launch") || { why="rcS's record of the oos-ui launch cannot be read"; return 1; }
+		gen=${l%% *} upid=${l#* }
+		uargs=${upid#* } upid=${upid%% *}
+		case "$l" in *" "*" "*) ;; *) gen=x;; esac
+		case "$gen:$upid" in :* | *: | *[!0-9:]* | *:*:* | 0* | *:0*) why="rcS's record of the oos-ui launch is not one"; return 1;; esac
+		ustatus=$(exit_of "$gen" "$upid") && ended=1
+	fi
+	running=
+	for p in $(pidof oos-ui); do
+		if [ -n "$gen" ] && [ -z "$ended" ] && [ "$p" = "$upid" ]; then
+			running=1
+		else
+			why="an oos-ui (pid $p) runs that is not rcS's running launch: its state is unknown"
+			return 1
+		fi
+	done
+	if [ -n "$gen" ] && [ -z "$ended" ] && [ -z "$running" ]; then
+		why="rcS's oos-ui launch $gen (pid $upid) neither runs nor has ended"
+		return 1
+	fi
+}
+
+# confirmed: the hand-over holds the record of an orderly release in this boot (oos_hal::mho::handover::release) by a
+# launch that the supervisor saw exit with status 0; $report says which. 1 with $why otherwise. A launch that found
+# the record and took nothing never qualifies itself: only the launch the record names does.
+confirmed() {
+	rec=$(small "$run/start.state") || { why="the hand-over is not the record of a release"; return 1; }
+	this_boot=$(small "$BOOT_ID") || { why="the boot's ID cannot be read"; return 1; }
+	set -f
+	# shellcheck disable=SC2086 # the record's words
+	set -- $rec
+	set +f
+	if [ $# -ne 8 ] || [ "$1 $2" != "oos-mho-start-released 2" ] || [ "$3 $4" != "boot $this_boot" ] ||
+		[ "$5" != pid ] || [ "$7" != generation ] || [ "$rec" != "$1 $2${NL}$3 $4${NL}$5 $6${NL}$7 $8" ]; then
+		why="the hand-over is not the record of a release in this boot"
+		return 1
+	fi
+	case "$6$8" in *[!0-9]* | '') why="the release record names no launch of rcS's supervisor"; return 1;; esac
+	s=$(exit_of "$8" "$6") || { why="rcS's supervisor has no exit status of launch $8 (pid $6), which the release record names"; return 1; }
+	[ "$s" = 0 ] || { why="launch $8 (pid $6), which the release record names, exited with status $s"; return 1; }
+	# A restart can leave an earlier release intact. It must itself have ended cleanly too.
+	[ "$ustatus" = 0 ] || { why="oos-ui launch $gen (pid $upid) exited with status $ustatus after an earlier release"; return 1; }
+	[ "$8" -le "$gen" ] || { why="the release record is newer than rcS's last launch"; return 1; }
+	report="launch $8 (pid $6) released the board in order and exited with status 0"
+}
+
+# unresolved REASON: the release is not confirmed, for every later oos-mho-live until the unit starts again
+unresolved() {
+	printf '%s\n' "$1" > "$UNRESOLVED.new" && mv -f "$UNRESOLVED.new" "$UNRESOLVED"
+}
+
+# let_go: a screen on the board lets go of it; on return the launch lock is let go. Its arguments become the demo's
+# (nothing launches with the old ones again), and the running launch is asked to end (SIGTERM) and waited for, at
+# most $WAIT s, through the supervisor's run lock. An own screen (--mho-own, running or the last launch) must leave a
+# confirmed release (`confirmed`), else 1 and the reason in $UNRESOLVED; the snapshot's screen has no orderly release
+# and must only have ended. Nothing on the board (the demo): 0, nothing changed. $released_hw: a screen on the board ran.
+let_go() {
+	released_hw= report=
+	launch_lock || return 1
+	screen || { launch_unlock; return 1; }
+	if [ -z "$gen" ] || [ -n "$ended" ]; then
+		case " $next " in *" --hw "*)
+			launch_unlock
+			why="rcS is about to launch oos-ui on the board ($next): try again once it runs"
+			return 1;;
+		esac
+	fi
+	is_own= onboard=
+	case " $uargs " in *" --mho-own "*) is_own=1;; esac
+	[ -z "$ended" ] && case " $uargs " in *" --hw "*) onboard=1;; esac
+	if [ -z "$is_own" ] && [ -z "$onboard" ]; then
+		launch_unlock
+		return 0
+	fi
+	if [ -n "$is_own" ]; then
+		unresolved "the release of rcS's oos-ui launch $gen (pid $upid) was asked and is not confirmed" || {
+			launch_unlock
+			why="$UNRESOLVED cannot be written: nothing changed"
+			return 1
+		}
+	fi
+	why=
+	if ! demo=$("$board" ui-args); then
+		why="the demo's arguments of oos-ui cannot be had"
+	elif ! ui_args "$demo"; then
+		why="oos-ui's arguments cannot be written"
+	elif [ -n "$onboard" ]; then
+		released_hw=yes
+		if ! kill -TERM "$upid"; then
+			why="oos-ui (pid $upid) cannot be asked to end"
+		elif ! timeout "$WAIT" flock -s "$tmp/oos-ui.run.lock" true 7>&- 9>&- </dev/null >/dev/null 2>&1; then
+			why="oos-ui (pid $upid) did not end within $WAIT s"
+		elif ! ustatus=$(exit_of "$gen" "$upid"); then
+			why="rcS's supervisor has no exit status of oos-ui launch $gen (pid $upid)"
+		fi
+	fi
+	if [ -z "$why" ] && [ -n "$is_own" ]; then
+		if confirmed; then
+			rm -f "$UNRESOLVED" || why="$UNRESOLVED cannot be removed"
+		fi
+	fi
+	launch_unlock
+	if [ -n "$why" ]; then
+		[ -z "$is_own" ] || unresolved "$why" || echo "oos-mho-live: $UNRESOLVED cannot be written" >&2
+		return 1
+	fi
+	[ -z "$is_own$onboard" ] || report="oos-ui launch $gen (pid $upid) ended${ustatus:+ with status $ustatus}${report:+; $report}"
+}
+
+# stopped: oos-ui is kept off (/tmp/oos-ui.off, oos-update's or a deploy's stop): rcS's supervisor launches nothing
+stopped() {
+	[ -e "$tmp/oos-ui.off" ] || [ -L "$tmp/oos-ui.off" ]
+}
+
+# ui_with ARGS [start]: ARGS for rcS's next launch of oos-ui, and the running launch asked to end so that it comes;
+# never a screen on the board (`let_go` first). With `start` (a start's hand-over), not while oos-ui is stopped,
+# except at boot
 ui_with() {
-	printf '%s\n' "$1" > "$tmp/oos-ui.args.new" && mv -T "$tmp/oos-ui.args.new" "$tmp/oos-ui.args" || return 1
-	killall oos-ui 2>/dev/null
+	launch_lock || return 1
+	if ! screen; then
+		launch_unlock
+		return 1
+	fi
+	if [ -n "${2:-}" ] && [ -z "$boot" ] && stopped; then
+		launch_unlock
+		why="oos-ui is stopped ($tmp/oos-ui.off): no screen would take the board"
+		return 1
+	fi
+	if [ -n "$gen" ] && [ -z "$ended" ]; then
+		case " $uargs " in *" --hw "*)
+			launch_unlock
+			why="oos-ui runs on the board ($uargs)"
+			return 1;;
+		esac
+	fi
+	if ! ui_args "$1"; then
+		launch_unlock
+		why="oos-ui's arguments cannot be written"
+		return 1
+	fi
+	if [ -n "$gen" ] && [ -z "$ended" ] && ! kill -TERM "$upid"; then
+		launch_unlock
+		why="oos-ui (pid $upid) cannot be asked to end"
+		return 1
+	fi
+	launch_unlock
 	echo "oos-mho-live: oos-ui restarts in a few seconds${1:+ with: $1}"
 }
 
@@ -113,13 +307,25 @@ exec 9> "$tmp/oos-mho-live.lock" && flock -n 9 || {
 	echo "oos-mho-live: another oos-mho-live runs" >&2
 	exit 2
 }
+if [ -e "$UNRESOLVED" ] || [ -L "$UNRESOLVED" ]; then
+	why=$(small "$UNRESOLVED") || why="its record cannot be read"
+	echo "oos-mho-live: an earlier release of the own acquisition is not confirmed ($why): nothing is done until the unit starts again" >&2
+	exit 1
+fi
 
 boot=
 mode=snapshot
 case "${1:-}" in
 off)
 	[ $# -eq 1 ] || { echo "$USAGE" >&2; exit 2; }
-	ui_with "$("$board" ui-args)"
+	let_go || { echo "oos-mho-live: off: $why" >&2; exit 1; }
+	[ -z "$report" ] || echo "oos-mho-live: $report"
+	if [ -n "$released_hw" ]; then
+		echo "oos-mho-live: rcS starts oos-ui again with the demo signal"
+		exit 0
+	fi
+	demo=$("$board" ui-args) || { echo "oos-mho-live: off: the demo's arguments of oos-ui cannot be had" >&2; exit 1; }
+	ui_with "$demo" || { echo "oos-mho-live: off: $why" >&2; exit 1; }
 	exit;;
 --boot)
 	boot=1
@@ -171,6 +377,13 @@ off)
 -*)
 	[ "$1" = --no-bringup ] || { echo "$USAGE" >&2; exit 2; };;
 esac
+
+# a start by hand while oos-ui is stopped: nothing would take the board, so nothing starts (the start at boot runs
+# as before)
+if [ -z "$boot" ] && stopped; then
+	echo "oos-mho-live: oos-ui is stopped ($tmp/oos-ui.off): no screen would take the board; nothing started" >&2
+	exit 1
+fi
 
 if [ "$mode" = own ]; then
 	# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the board
@@ -230,14 +443,14 @@ else
 fi
 echo "oos-mho-live: $FPGAD $*; in $data: $(cd "$data" 2>/dev/null && ls mho-*.txt 2>/dev/null | tr '\n' ' ')"
 # a screen on the board must let go of it first: loading the FPGA while it reads the board locks the scope up (an
-# MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended (which lets go of the board's lock), and the time
-# for rcS to start it again; oos-fpgad refuses while the lock is still held.
-released_hw=
-if [ -z "$boot" ] && grep -q -- '--hw' "$tmp/oos-ui.args" 2>/dev/null; then
-	ui_with "$("$board" ui-args)" || exit 1
-	released_hw=yes
-	sleep 4
-fi
+# MHO98, mho-dev-26, issue #491). `let_go`: ended, as rcS's supervisor saw, and an own screen's release confirmed;
+# oos-fpgad still refuses while the board's lock is held
+let_go || {
+	echo "oos-mho-live: $why; nothing started" >&2
+	[ -z "$boot" ] || result "RESULT: refused: $why; nothing switched on"
+	exit 1
+}
+[ -z "$report" ] || echo "oos-mho-live: $report"
 # the run's report in RAM first, its exit status beside it
 rm -f "$RUN" "$RUN.rc"
 {
@@ -295,8 +508,8 @@ result "${warnings:+$warnings
 	exit 1
 }
 # the screen on the board: oos-ui's acquisition thread of the MHO900 takes the own start's hand-over, or the snapshot
-ui_with "$hw" || {
-	echo "oos-mho-live: oos-ui's arguments could not be written: it stays on the demo signal" >&2
+ui_with "$hw" start || {
+	echo "oos-mho-live: oos-ui's arguments could not be given ($why): it stays on the demo signal" >&2
 	if [ "$mode" = own ]; then
 		supplies_off "the own start could not hand the board to oos-ui"
 		result "${warnings:+$warnings

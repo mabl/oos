@@ -1415,8 +1415,10 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     session.require_power_cleanup().expect("new session");
     let result = Path::new(acq::START_RESULT);
     let invalidate = || handover::remove(state_path);
+    // the supervisor's launch, for the caller's confirmation with its exit status (`oos-mho-live`, G-ACQ-63)
+    let generation = handover::generation(std::env::var(handover::GENERATION_ENV).ok().as_deref());
     let mark_released =
-        || handover::boot_id().and_then(|boot| handover::release(state_path, &boot, std::process::id()));
+        || handover::boot_id().and_then(|boot| handover::release(state_path, &boot, std::process::id(), &generation));
     let refused = |session: &mut ff::Session, e: &str| {
         fail(session, None::<&mut OwnIo>, out, e, result, invalidate, supplies_off)
     };

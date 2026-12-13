@@ -507,6 +507,18 @@ does the same before the command to the panel's MCU. Switch the supplies off wit
 `oos-fpgad mho-start --own --power-off --yes` or a power-off
 ([protocols/mho-acquisition.md](protocols/mho-acquisition.md), "An orderly exit"). Not yet verified on hardware.
 
+A start by hand refuses while `/tmp/oos-ui.off` keeps the screen stopped. Before `oos-mho-live` can switch the
+board off or start another acquisition, the screen on the board must let go of it,
+through rcS's supervisor of oos-ui, `oos-ui-loop`. An oos-ui with `--mho-own` must leave a confirmed release: the
+hand-over holds this boot's release record, and the supervisor saw both the launch that the record names and
+the current own screen exit with status 0. An oos-ui on the snapshot's start only has to end. Each step that waits
+(the supervisor's launch lock, the end of oos-ui) gives up after 30 s with its reason. A release that is not
+confirmed leaves `/tmp/oos-mho-release.unresolved` with the reason, and every later `oos-mho-live` refuses with it
+until the unit starts again; nothing in it switches a supply. An oos-ui that the supervisor did not launch, or
+records that cannot be read, make the state unknown: `oos-mho-live` then changes nothing
+([protocols/mho-acquisition.md](protocols/mho-acquisition.md), "The caller's confirmation"). Not yet verified on
+hardware.
+
 The diagnostic `oos-fpgad bringup --until first-frame` tests one input with the probe compensation signal.
 Use `--channel N` to select an input the model has; otherwise it uses the saved setup's trigger input, as the own
 start takes it, or the CH1 fallback.

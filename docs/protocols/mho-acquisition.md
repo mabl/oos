@@ -637,6 +637,29 @@ line not written, and a thread that ended without acknowledging or that panicked
 oos-ui then never exits with status 0. A failure the owner meets before it sees the request keeps the failure cleanup
 with both supply requests.
 
+**The caller's confirmation.** rcS runs oos-ui under `oos-ui-loop`, its parent, which alone knows which oos-ui it
+launched and how that one ended. Under its launch lock (`/tmp/oos-ui.launch.lock`) it reads `/tmp/oos-ui.args`,
+launches oos-ui with the launch's generation (a count of the boot) in `OOS_UI_GENERATION`, and publishes
+`GENERATION PID ARGS` in `/tmp/oos-ui.launch`; it then lets the lock go and waits. It holds `/tmp/oos-ui.run.lock`
+from the launch until it has appended `GENERATION PID STATUS`, the status from its wait, to `/tmp/oos-ui.ended`.
+The crash ledger can use `/tmp/oos-ui.exits` when `/oos` is not writable. Its entries cannot confirm a release.
+oos-ui inherits neither lock. The release record names the generation as well as the process
+(`handover::release`). `oos-mho-live` takes the launch lock (at most 30 s), so nothing launches while it changes the
+screen, and reads who runs: a record that is not a small regular file, or an oos-ui process other than the running
+launch, is an unknown state, and nothing changes. With the launch of an own screen it first writes
+`/tmp/oos-mho-release.unresolved`, then the demo's arguments, sends SIGTERM to that launch's process and waits for
+the run lock (at most 30 s). The release is confirmed only when the hand-over is this boot's release record and the
+supervisor saw both the launch the record names and the current own screen exit with status 0. Only then is the
+marker removed. An oos-ui started again
+after an earlier release takes nothing and never confirms anything itself: the record still names the launch that
+released. A record and then another status or a kill, no end, a failed wait, a signal that cannot be sent or no
+such record leave the marker with the reason; every later `oos-mho-live` refuses with it until the unit starts
+again. An oos-ui on the snapshot's start has no orderly release; it only has to end the same way. To put a screen on
+the board, `oos-mho-live` writes the arguments under the launch lock and ends only a running launch that is not on
+the board. A start by hand checks `/tmp/oos-ui.off` before starting and again under the launch lock before
+hand-over. A stop after that check can leave the arguments in place without a launch. A stop after the launch's
+last check, just before `exec`, can still let that one screen start.
+
 **Started again after an orderly exit.** rcS starts oos-ui again with the same arguments, also `--mho-own` after a
 quit, the memory recovery's exit or a SIGTERM sent to oos-ui itself. That owner takes the board lock, finds the record
 of this boot's release and ends at once: nothing taken, no board I/O, the record left as it is, no supply request.
