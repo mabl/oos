@@ -17,6 +17,9 @@ OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
 OWN = OWN_AT.replace("%d", "50", 1)
 NOT_AN_OPTION = "a word that is not --channel LIST, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
 BAD_CHANNELS = "--channel takes a comma-separated list of unique channels 1 to 4 in ascending order"
+# the selection the check took without --channel (oos-fpgad's SELECTION line: the saved setup's, or CH1 alone), given
+# to the start
+SAVED = " --channel 1 --trigger-channel 1"
 
 
 class Base(unittest.TestCase):
@@ -81,6 +84,7 @@ class MhoLive(Base):
         off_rc=0,
         check="mho-start --own --check: within the first target's limits",
         check_rc=0,
+        selection="1 1",
         boot_allowed=True,
         fail_publish=None,
         bare=False,
@@ -93,9 +97,17 @@ class MhoLive(Base):
             self.bin,
             "oos-fpgad",
             '#!/bin/sh\necho "$*" >> %s\ncase "$*" in *--power-off*) printf "%%s\\n" "%s"; exit %d;; esac\n'
-            'case "$*" in *--check*) printf "%%s\\n" "%s"; exit %d;; esac\n'
+            # the selection the check takes, as oos-fpgad prints it: the list given and its first input, else the
+            # saved setup's (SELECTION)
+            'case "$*" in *--check*)\n'
+            '  a=" $* "; case $a in *" --channel "*) l=${a#*--channel }; l=${l%%%% *}; echo "SELECTION: $l ${l%%%%,*}";;\n'
+            '  *) [ -z "%s" ] || echo "SELECTION: %s";; esac\n'
+            '  printf "%%s\\n" "%s"; exit %d;; esac\n'
             'echo "---- power"\nprintf "%%s\\n" "%s"\nexit %d\n'
-            % (log, off.replace('"', '\\"'), off_rc, check.replace('"', '\\"'), check_rc, result.replace('"', '\\"'), rc),
+            % (
+                log, off.replace('"', '\\"'), off_rc, selection, selection, check.replace('"', '\\"'), check_rc,
+                result.replace('"', '\\"'), rc,
+            ),
             stat.S_IRWXU,
         )
         board_log = os.path.join(self.tmp.name, "board.log")
@@ -156,7 +168,7 @@ class MhoLive(Base):
     def test_the_own_start_and_the_screen_on_the_board_after_it(self):
         r, calls = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(calls, ["mho-start --own --yes"])
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes"])
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
         self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), OWN % 1 + "\n")
         self.assertIn("---- power", self.read(self.data, "mho-start.txt"))
@@ -295,7 +307,7 @@ class MhoLive(Base):
     def test_a_start_that_died_is_followed_by_the_supplies_off(self):
         r, calls = self.live(result="---- clock", rc=134)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes", "mho-start --own --power-off --yes"])
         result = self.read(self.run_dir, "oos-mho-start.result")
         self.assertEqual(result, "RESULT: the own start ended without a result (exit 134); the own start's supplies: off\n")
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
@@ -308,7 +320,7 @@ class MhoLive(Base):
         )
         r, calls = self.live(result="---- clock", rc=134, off="RESULT: " + why, off_rc=1)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
+        self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes", "mho-start --own --power-off --yes"])
         self.assertIn("switching the supplies off failed (exit 1)", r.stderr)
         result = self.read(self.run_dir, "oos-mho-start.result")
         self.assertEqual(
@@ -331,7 +343,7 @@ class MhoLive(Base):
         for failure in ("result", "args"):
             r, calls = self.live(fail_publish=failure)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
+            self.assertEqual(calls, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes", "mho-start --own --power-off --yes"])
             if failure == "result":
                 os.rmdir(os.path.join(self.run_dir, "oos-mho-start.result.new"))
             else:
@@ -354,8 +366,8 @@ class MhoLive(Base):
         )
         env.pop("OOS_FPGAD", None)
         r = subprocess.run(["sh", LIVE, "--own"], env=env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("oos-mho-live: /bin/oos-fpgad mho-start --own --yes", r.stdout)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("/bin/oos-fpgad", r.stderr, "the image's runs the check")
         self.assertFalse(os.path.exists(marker), "the bench's /oos/bin/oos-fpgad is not run by the own start")
 
     def test_the_starts_warnings_go_to_system_info_with_its_result(self):
@@ -393,36 +405,48 @@ class MhoLive(Base):
         r, calls = self.live("--boot", boot_allowed=False)
         self.assertEqual((r.returncode, calls), (2, []))
         r, calls = self.live("--boot")
-        self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
+        self.assertEqual((r.returncode, calls), (0, ["mho-start --own --check", "mho-start --own" + SAVED + " --yes"]))
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
 
 
     def test_manual_default_and_boot_use_the_same_restored_mask_and_source(self):
         self.write(self.data, "mho-own-start", "")
-        self.write(self.run_dir, "oos-mho-selection", "1,3,4 4\n")
         expected = (OWN % 1).replace("acquiring CH1", "acquiring CH1+CH3+CH4").replace(
             "points, edge trigger on CH1", "points/channel, edge trigger on CH4"
         )
-        command = "mho-start --own --channel 1,3,4 --trigger-channel 4"
         for option in ("--own", "--boot"):
-            r, calls = self.live(option, result=expected)
+            r, calls = self.live(option, result=expected, selection="1,3,4 4")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(calls, [command + " --check", command + " --yes"])
-        self.write(self.run_dir, "oos-mho-selection", "none\n")
-        r, calls = self.live("--own", result=expected)
-        self.assertEqual((r.returncode, calls), (2, []))
+            self.assertEqual(
+                calls, ["mho-start --own --check", "mho-start --own --channel 1,3,4 --trigger-channel 4 --yes"]
+            )
+        # the record is oos-fpgad's to judge: the script never reads it
+        self.write(self.run_dir, "oos-mho-selection", "2 2\n")
+        r, calls = self.live("--own", result=expected, selection="1,3,4 4")
+        self.assertEqual(calls[-1], "mho-start --own --channel 1,3,4 --trigger-channel 4 --yes")
+        # a check that refuses the saved selection (none, stale, not of this model) or names none: nothing switched on
+        why = "RESULT: refused: the saved setup's selection is not ready; use --channel LIST; nothing switched on"
+        r, calls = self.live("--own", ui_args="--hw --mho-own", selection="", check=why, check_rc=2)
+        self.assertEqual((r.returncode, calls), (2, ["mho-start --own --check"]))
+        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), why + "\n")
+        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "the screen stays on the board")
+        for selection in ("", "1,3,4", "1,3 4", "4,1 4", "1 1 1", "5 5"):
+            r, calls = self.live("--own", ui_args="--hw --mho-own", selection=selection)
+            self.assertEqual((r.returncode, calls), (2, ["mho-start --own --check"]), selection)
+            self.assertIn("named no input selection", self.read(self.run_dir, "oos-mho-start.result"))
+            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", selection)
 
     def test_the_own_start_takes_the_offset_and_level_by_hand(self):
         r, calls = self.live("--offset-mv", "-150", "--level-mv", "150")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         own = "mho-start --own --offset-mv -150 --level-mv 150"
-        self.assertEqual(calls, [own + " --check", own + " --yes"])
+        self.assertEqual(calls, [own + " --check", own + SAVED + " --yes"])
         r, calls = self.live("--level-mv", "0")
-        self.assertEqual(calls, ["mho-start --own --level-mv 0 --check", "mho-start --own --level-mv 0 --yes"])
+        self.assertEqual(calls, ["mho-start --own --level-mv 0 --check", "mho-start --own --level-mv 0" + SAVED + " --yes"])
         r, calls = self.live("--scale-mv", "100", "--offset-mv", "-150", result=OWN_AT % (100, 1))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         own = "mho-start --own --scale-mv 100 --offset-mv -150"
-        self.assertEqual(calls, [own + " --check", own + " --yes"])
+        self.assertEqual(calls, [own + " --check", own + SAVED + " --yes"])
         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "another scale's RESULT line")
         r, _ = self.live("--scale-mv", "100", result=OWN % 1)
         self.assertEqual((r.returncode, self.read(self.run_dir, "oos-ui.args")), (1, "\n"), "the RESULT of another scale")
@@ -462,7 +486,7 @@ class MhoLive(Base):
             r, calls = self.live(*args, result=OWN_TB % (50, tb, depth, 1))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             own = "mho-start --own " + " ".join(args)
-            self.assertEqual(calls, [own + " --check", own + " --yes"])
+            self.assertEqual(calls, [own + " --check", own + SAVED + " --yes"])
             self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", args)
         # a start that handed the board over at another setting: no screen takes it, its supplies off
         for args, other in [
@@ -481,7 +505,7 @@ class MhoLive(Base):
         r, calls = self.live("--boot", result=OWN_TB % (20, "2 us/div", "1k", 1))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         own = "mho-start --own --timebase-ns 2000 --depth 1000 --scale-mv 20"
-        self.assertEqual(calls, [own + " --check", own + " --yes"])
+        self.assertEqual(calls, [own + " --check", own + SAVED + " --yes"])
 
     def test_values_beyond_the_limits_leave_the_screen_on_the_board(self):
         why = "RESULT: refused: the trigger level is outside -225 to 225 mV at the offset 0 mV; nothing switched on"
@@ -497,7 +521,7 @@ class MhoLive(Base):
         r, calls = self.live("--boot", result=OWN_AT % (20, 1))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         own = "mho-start --own --scale-mv 20 --offset-mv -150 --level-mv 150"
-        self.assertEqual(calls, [own + " --check", own + " --yes"])
+        self.assertEqual(calls, [own + " --check", own + SAVED + " --yes"])
         r, calls = self.live("--boot", "--offset-mv", "5")
         self.assertEqual((r.returncode, calls), (2, []))
         self.assertIn("usage", r.stderr)

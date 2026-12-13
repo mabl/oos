@@ -73,6 +73,13 @@ pub fn parse_setup_lenient(text: &str) -> (Model, Vec<String>) {
     oos_store::parse_setup_lenient(text, &Modules)
 }
 
+/// A setup file on top of the default set-up, with the key and reason of each line it could not take
+/// (`oos_store::parse_setup_keyed`).
+#[cfg(oos_board = "mho")]
+pub fn parse_setup_keyed(text: &str) -> (Model, Vec<(String, String)>) {
+    oos_store::parse_setup_keyed(text, &Modules)
+}
+
 /// Parses a setup file on top of the default set-up (keys missing in the file keep their defaults). Errors name the
 /// line and the key; unknown keys are ignored.
 #[cfg(test)] // the strict form, for the tests

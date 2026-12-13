@@ -475,8 +475,10 @@ impl Own {
         }
     }
 
-    /// Refuse a hand-over if the current calibration does not reproduce the startup DAC and gain.
+    /// Refuse a hand-over of an input the model does not have, or if the current calibration does not reproduce the
+    /// startup DAC and gain.
     fn check_handover(s: &handover::State, book: &ff::Book, books: [Option<ff::Book>; 4]) -> Result<Prepared, String> {
+        oos_hal::mho::start_inputs::fitted(s.scope.shape, crate::model::n_ch())?;
         let cal = book.cal(&s.settings.vertical)?;
         let w = ff::wpu(cal.record.gain);
         let shape = s.scope.shape;

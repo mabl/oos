@@ -443,10 +443,18 @@ yet known why. Take 10k points or more meanwhile.
 
 **What it covers:** hardware code 3 only, 1 MOhm Normal acquisition at rates up to 500 MSa/s.
 `--channel LIST` accepts one to four comma-separated channels in ascending order, with no
-duplicates. Without it, a manual or enabled boot start uses the saved setup's restored analog
-channel set and edge source. A saved source outside that set is refused. No stock cold
-power-on selection has been established; without a saved setup, OOS falls back to CH1 alone.
-With an explicit list, the lowest selected input is the initial source. Any selected input
+duplicates. Without it, a manual or enabled boot start uses the saved setup's analog
+channel set and edge source. The screen publishes them beside the setup in
+`/tmp/oos-mho-selection`, with the SHA-256 of the setup it read, whenever it restores or saves the
+setup, and at boot before it starts. The start takes them only for the setup as it then is.
+`oos-mho-live` starts with the selection its `--check` took (the line `SELECTION: LIST SOURCE`).
+Each of these is refused, never replaced by another selection: a source that is off or not analog,
+an input's `on`, the source or a non-analog source line the setup does not give validly, an
+input the model does not have (CH3 or CH4 on a 2-channel model), and a selection not yet
+published or published for another setup. Other setup lines that this build cannot take do not
+matter here. No stock cold power-on selection has been established; without a saved setup, OOS
+falls back to CH1 alone. With an explicit list, the lowest selected input is the initial source;
+the list must name inputs the model has. Any selected input
 can trigger after startup. All inputs in the frame share the time base but have their own
 scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The unextended
 Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
@@ -490,7 +498,8 @@ This command requires the board lock but not a saved input selection. It accepts
 and performs no release without `--yes`.
 
 The diagnostic `oos-fpgad bringup --until first-frame` tests one input with the probe compensation signal.
-Use `--channel N` to select it; otherwise it uses the restored trigger input or the CH1 fallback.
+Use `--channel N` to select an input the model has; otherwise it uses the saved setup's trigger input, as the own
+start takes it, or the CH1 fallback.
 
 The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
 FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). If the

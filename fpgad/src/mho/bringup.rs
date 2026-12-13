@@ -145,7 +145,8 @@ fn first_frame_channel(args: &[String]) -> Result<ff::AnalogChannel, String> {
         return Err("--channel given twice".into());
     }
     if let Some(ch) = super::opt(args, "--channel") {
-        start_inputs::channel(ch)
+        let ch = start_inputs::channel(ch)?;
+        start_inputs::on_unit(ff::AcquisitionShape::Single(ch)).map(|s| s.trigger())
     } else {
         Ok(start_inputs::read()?.trigger())
     }

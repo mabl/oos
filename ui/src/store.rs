@@ -19,6 +19,8 @@ mod tests;
 // the picture files (PNG, PPM) are base (gfx::png); a setup or a screenshot saved by store writes them
 pub use crate::gfx::png::*;
 // in place of the readers of oos-store that take what modules.rs passes in
+#[cfg(oos_board = "mho")]
+pub use modules::parse_setup_keyed;
 pub use modules::{parse_ff, parse_setup_lenient, set};
 #[cfg(test)]
 pub use modules::{parse_setup, parse_wave_bin};

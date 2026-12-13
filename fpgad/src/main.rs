@@ -22,12 +22,16 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     // the unit (docs/models.md): model from vendor.bin, standard limits plus /oos/limits.conf; read only
-    let opt_arg = |k: &str| opt(&args, k).cloned();
-    let platform = oos_hal::model::Platform::detect(
-        &cal_dir(),
-        &opt_arg("--limits").unwrap_or_else(|| oos_hal::model::LIMITS_CONF.into()),
-        opt_arg("--model").as_deref(),
-    );
+    let force = opt(&args, "--model").map(String::as_str);
+    let limits = opt(&args, "--limits").map(String::as_str);
+    let platform = match limits {
+        #[cfg(oos_board = "mho")]
+        Some(path) => board::with_limits(path, force).unwrap_or_else(|why| {
+            eprintln!("oos-fpgad {}: {}", cmd, why);
+            std::process::exit(2)
+        }),
+        path => oos_hal::model::Platform::detect(&cal_dir(), path.unwrap_or(oos_hal::model::LIMITS_CONF), force),
+    };
     oos_hal::model::init(platform);
     if cmd == "model" {
         print_model();

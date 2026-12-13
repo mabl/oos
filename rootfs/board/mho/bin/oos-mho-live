@@ -173,39 +173,31 @@ off)
 esac
 
 if [ "$mode" = own ]; then
-	channel=1 source=1
-	case " $own " in
-	*" --channel "*) channel=${own#*--channel }; channel=${channel%% *}; source=${channel%%,*};;
-	*)
-		if [ -e "$tmp/oos-mho-selection" ]; then
-			if ! read -r channel source rest < "$tmp/oos-mho-selection" || ! channel_list "$channel" ||
-				[ -n "$rest" ] || ! { case "$source" in [1-4]) true;; *) false;; esac; }; then
-				result "RESULT: refused: the saved setup has no supported analog selection; use --channel LIST; nothing switched on"
-				exit 2
-			fi
-			case ",$channel," in
-			*",$source,"*) ;;
-			*)
-				result "RESULT: refused: the saved trigger input is not enabled; use --channel LIST; nothing switched on"
-				exit 2;;
-			esac
-			own="${own:+$own }--channel $channel --trigger-channel $source"
-		elif [ -e "$tmp/oos-ui.setup" ]; then
-			result "RESULT: refused: the screen has not published its restored selection; use --channel LIST or retry after restoration; nothing switched on"
-			exit 2
-		fi;;
+	# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the board
+	# and switches nothing. Without --channel the check takes the saved setup's selection (only one whose record is of
+	# the setup as it is, `oos_hal::mho::start_inputs`), and the start is given the selection the check took.
+	# shellcheck disable=SC2086 # $own: checked options, split into words
+	check=$("$FPGAD" mho-start --own $own --check 2>&1) || {
+		why=$(printf '%s\n' "$check" | grep '^RESULT:' | tail -n 1)
+		printf '%s\n' "$check" >&2
+		result "${why:-RESULT: refused: mho-start --own --check failed; nothing switched on}"
+		exit 2
+	}
+	selection=$(printf '%s\n' "$check" | sed -n 's/^SELECTION: //p')
+	channel=${selection% *} source=${selection#* }
+	case "$selection" in
+	*" "*) ;;
+	*) channel= ;;
 	esac
-	if [ -n "$own" ]; then
-		# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the
-		# board and switches nothing
-		# shellcheck disable=SC2086 # $own: checked options, split into words
-		check=$("$FPGAD" mho-start --own $own --check 2>&1) || {
-			why=$(printf '%s\n' "$check" | grep '^RESULT:' | tail -n 1)
-			printf '%s\n' "$check" >&2
-			result "${why:-RESULT: refused: mho-start --own --check failed; nothing switched on}"
-			exit 2
-		}
+	if ! channel_list "$channel" || ! { case ",$channel," in *",$source,"*) true;; *) false;; esac; }; then
+		printf '%s\n' "$check" >&2
+		result "RESULT: refused: mho-start --own --check named no input selection; nothing switched on"
+		exit 2
 	fi
+	case " $own " in
+	*" --channel "*) ;;
+	*) own="${own:+$own }--channel $channel --trigger-channel $source";;
+	esac
 	# shellcheck disable=SC2086 # $own: checked options, split into words
 	set -- mho-start --own $own --yes
 	# the scale, time base and depth asked for (checked whole numbers), else the first target's: the start hands over
