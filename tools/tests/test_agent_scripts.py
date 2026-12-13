@@ -61,12 +61,13 @@ class Target(unittest.TestCase):
     def test_the_paths_that_need_a_unit_come_last(self):
         title, text = self.task({
             "fpgad": {"clippy::a": {"fpgad/src/main.rs": 1}},
-            "hal": {"clippy::b": {"hal/src/dho/seq.rs": 2, "hal/src/fsutil.rs": 1}},
+            "hal": {"clippy::b": {"hal/src/dho/seq.rs": 2, "hal/src/panelframe.rs": 3, "hal/src/fsutil.rs": 1}},
             "ui": {"clippy::c": {"ui/src/board/dho/hw.rs": 9, "ui/src/ui.rs": 4}},
         })
         self.assertEqual(title, "Lints: clippy::b in hal (1)", "the one finding outside the unit paths, not fpgad")
         self.assertIn("fsutil.rs", text)
         self.assertNotIn("seq.rs", text)
+        self.assertNotIn("panelframe.rs", text)
         title, _ = self.task({"fpgad": {"clippy::a": {"fpgad/src/main.rs": 1}},
                               "hal": {"clippy::b": {"hal/src/dho/seq.rs": 2}}})
         self.assertEqual(title, "Lints: clippy::a in fpgad (1)", "only unit paths left: the smallest of them")

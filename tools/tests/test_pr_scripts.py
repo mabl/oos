@@ -436,7 +436,8 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.gate()["owner"], "pending", "a file that is no workflow")
 
     def test_what_needs_a_scope(self):
-        for path in ("hal/src/dho/seq.rs", "ui/src/board/dho/hw.rs", "fpgad/src/main.rs", "boot/x.sh", "rootfs/init"):
+        for path in ("hal/src/dho/seq.rs", "ui/src/board/dho/hw.rs", "fpgad/src/main.rs", "boot/x.sh", "rootfs/init",
+                     "hal/src/panelframe.rs"):
             self.pull([path])
             self.assertEqual(self.gate()["unit"], "pending", path)
         self.pull(["hal/src/dho/seq.rs"], labels=["unit-tested"])
@@ -532,7 +533,8 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.gate()["unit"], "pending", "it does not say unchanged")
         for live in ("ui/src/board/dho/hw.rs", "hal/src/dho/bus.rs", "hal/src/dho/selfcal.rs",
                      "hal/src/dho/boot/mod.rs", "hal/src/update/pkg.rs", "fpgad/src/bin/oos-update.rs",
-                     "fpgad/src/main.rs", "fpgad/src/dho/mod.rs", "fpgad/src/dho/board.rs", "rootfs/init", "hal/src/dho/seq/exec.rs"):
+                     "fpgad/src/main.rs", "fpgad/src/dho/mod.rs", "fpgad/src/dho/board.rs", "rootfs/init", "hal/src/dho/seq/exec.rs",
+                     "hal/src/panelframe.rs"):
             self.pull(regs + [live], title="Refactor: x", body=unchanged)
             self.assertEqual(self.gate()["unit"], "pending", f"{live}: timing, start or update need a unit")
         self.pull(["rust-toolchain.toml"], title="Refactor: x", body=unchanged)
@@ -585,6 +587,10 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.labels(), {"area/docs", "type/docs"})
         self.pull(["rust-toolchain.toml"], title="CI: something")
         self.assertIn("risk/hardware", self.labels(), "the compiler builds every program for the scope")
+        # Break it catches: the front panel's frames, which every family's programs speak (`oos_hal::panelframe`),
+        # labelled as no risk to the hardware
+        self.pull(["hal/src/panelframe.rs"], title="Panel: something")
+        self.assertEqual(self.labels(), {"area/hal", "risk/hardware"})
 
     def test_unit_tested_holds_for_the_commits_it_was_given_for(self):
         # ADR 0069: a commit of the branch's own after the label takes it away; a merge of main does not

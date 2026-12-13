@@ -21,7 +21,7 @@
 # never its code. Needs gh (GH_TOKEN) and jq. OOS_REPO names another repository (default $GITHUB_REPOSITORY).
 set -eu
 repo=${OOS_REPO:-${GITHUB_REPOSITORY:-dekajoule/oos}}
-hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
+hardware='^(hal/src/dho/|hal/src/mho/|hal/src/panelframe\.rs$|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
 dry=0
 
 one() {
