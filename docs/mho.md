@@ -538,7 +538,20 @@ the label but keeping `k/A` when space is tight. It publishes only the final fra
 accepts a counted shot, changing Averages or the live trigger source on the panel or over SCPI cancels it
 and leaves the scope in STOP. The cancelled shot cannot complete a pending `*OPC?`. Press Single or send
 `:SINGle` to start another shot. STOP, a new Single or a clear also cancels an in-flight shot.
-Display-only changes that leave the acquisition request intact do not interrupt it. The qualified-cell table is empty.
+Display-only changes that leave the acquisition request intact do not interrupt it.
+
+The qualified-cell table holds one cell (G-ACQ-33), measured on unit 2: an MHO984 with hardware code 3 and FPGA
+version `0x20260110`, as the start's hand-over names them (the screen reads neither again). CH1+CH4 with a real
+CH1 Edge, rising or falling, at +150 mV with DC trigger coupling, noise rejection off and the minimum holdoff, in
+NORMAL; both inputs at 1 MΩ, DC, full bandwidth, probe ×1, 100 mV/div and −150 mV offset; 200 µs/div, 10k points,
+centred, native 5 MSa/s, uncompressed, FIR bypassed; A a power of two from 2 to 65,536. Every part must match,
+both in the request and in what the owner applied (NORMAL, the requested slope). Only a Single the screen armed
+(Single pressed or `:SINGle`, the scope running) is counted. Every other Single stops at its first readable record:
+one outside the cell, one in AUTO, one a software (zone) trigger qualifies, one a FORCE started (from STOP, by the
+panel or `:TFORce`) or with a FORCE pending when the owner takes it, and the Single sweep of a stopped screen still
+waiting for its first record. RUN averages on as before. A FORCE after the owner took a counted shot is not taken.
+The count was measured at A = 2, 16 and 64 on both slopes, with 1024 as support; the other powers of two follow
+from the FPGA's single weight counter, within this cell only. It is no claim about noise or weights.
 
 To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
 picks the calibration records by the model, which it takes from the unit's vendor.bin alone ("Model identity"

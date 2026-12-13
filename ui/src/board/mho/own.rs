@@ -462,6 +462,8 @@ struct Own {
     average_clear: u64,
     counted_consumed: Option<u64>,
     bench_average: average_single::Bench,
+    /// the unit as the hand-over names it, for the qualified counted cells (`average_single::Unit`)
+    average_unit: average_single::Unit,
     /// the unit's limits as the hand-over was taken: the record ceiling of the layout (`DepthCeiling`)
     unit_limits: oos_hal::model::Limits,
 }
@@ -498,6 +500,7 @@ impl Own {
     ) -> Own {
         Own {
             session,
+            average_unit: average_single::Unit::of(s),
             view,
             settings: s.settings,
             cal,
@@ -1017,7 +1020,9 @@ impl Own {
             return Ok(Pass::Held);
         }
         if let Some(admission) = self.admit_average_single(now, sweep)? {
-            return self.counted_single(io, out, watch, now, admission);
+            if let Some(pass) = self.counted_single(io, out, watch, now, admission)? {
+                return Ok(pass);
+            }
         }
         let capture_settings = |s: &Self| (s.session.trigger(), s.scope(), s.view, s.frame_settings());
         let before = capture_settings(self);
@@ -1670,6 +1675,7 @@ mod tests {
     mod effective;
     mod lifecycle;
     mod native_record;
+    mod qualified;
     mod requests;
     mod stop;
 
@@ -1846,6 +1852,7 @@ mod tests {
             la: None,
             auto,
             single,
+            single_armed: single,
             holdoff: 0.0,
             delay: 0.0,
             own_seeded: true,
@@ -1988,6 +1995,7 @@ mod tests {
             average_clear: 0,
             counted_consumed: None,
             bench_average: average_single::Bench::Off,
+            average_unit: average_single::Unit::default(),
             unit_limits: oos_hal::model::Limits::standard(),
         }
     }
@@ -2150,7 +2158,7 @@ mod tests {
         {
             let mut out = lock(&out);
             let w = out.want.as_mut().unwrap();
-            w.single = true;
+            (w.single, w.single_armed) = (true, true);
             w.auto = false;
         }
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
@@ -2172,7 +2180,7 @@ mod tests {
 
     fn counted_fixture(count: u32) -> (Own, HwShared, Board) {
         let mut w = want_at(false, 0.0, 0.0);
-        w.single = true;
+        (w.single, w.single_armed) = (true, true);
         w.processing = ff::Processing::Average(count);
         let out = shared(w);
         let mut o = own();
@@ -2183,13 +2191,13 @@ mod tests {
     #[test]
     fn counted_single_publishes_only_the_last_exact_read() {
         let (mut o, out, mut b) = counted_fixture(2);
-        lock(&out).force = true;
         let mut progress = Vec::new();
         let mut watch = || {
-            let g = lock(&out);
+            let mut g = lock(&out);
             assert!(g.queue.is_empty());
             if let Some((_, count, _)) = g.mho_raw.average_progress {
                 progress.push(count);
+                g.force = true; // a FORCE after the claim is not taken
             }
             Ok(())
         };
@@ -2296,7 +2304,7 @@ mod tests {
         let old = asked(&out, o.scope(), o.primary).unwrap();
         let admission = o.admit_average_single(old, Sweep::Normal).unwrap().unwrap();
         lock(&out).want = None;
-        assert_eq!(o.counted_single(&mut b, &out, &mut ok, old, admission).unwrap(), Pass::Rearm);
+        assert_eq!(o.counted_single(&mut b, &out, &mut ok, old, admission).unwrap(), Some(Pass::Rearm));
         assert!(b.log.is_empty());
         assert!(lock(&out).mho_raw.average_generation.is_none());
     }

@@ -3,25 +3,144 @@
 
 //! One finite FPGA Average shot. Only the last exact read can reach the screen.
 
-use super::{asked_locked, ff, lock, Asked, HwShared, Own, Pass, Slope, Sweep};
+use super::{asked_locked, ff, handover, lock, Asked, HwShared, Own, Pass, Slope, Sweep, Wanted};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TriggerPath {
-    RealEdge,
+/// The unit as the own start's hand-over names it: the model, the hardware code and the FPGA's version word, read
+/// once by the start and never again here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Unit {
+    pub(super) model: String,
+    pub(super) hw_code: u32,
+    pub(super) fpga_version: u32,
 }
 
-struct Cell {
-    count: NonZeroU32,
-    shape: ff::AcquisitionShape,
-    rates: RangeInclusive<u64>,
-    depths: RangeInclusive<u32>,
-    trigger: TriggerPath,
+impl Unit {
+    pub(super) fn of(s: &handover::State) -> Self {
+        Unit { model: s.model.clone(), hw_code: s.hw_code, fpga_version: s.fpga_version }
+    }
+}
+
+/// The vertical setting of every input of a cell, at 1 MOhm.
+#[derive(Debug, PartialEq)]
+pub(super) struct Input {
+    pub(super) scale_nv: i64,
+    pub(super) offset_nv: i64,
+    pub(super) coupling: ff::Coupling,
+    pub(super) band: ff::Band,
+    pub(super) probe: f64,
+}
+
+/// A real edge on the cell's source, at a level at the input, with only the slopes measured.
+#[derive(Debug, PartialEq)]
+pub(super) struct Edge {
+    pub(super) level_nv: i64,
+    pub(super) filter: ff::EdgeFilter,
+    pub(super) slopes: &'static [Slope],
+    pub(super) holdoff_fs: i64,
+}
+
+/// One bench-qualified setting of the counted Single: the unit it was measured on, the capture mask and trigger
+/// source, every input's vertical setting, the edge, the horizontal setting (the view it gives at the count, so
+/// rate, depth, position and compression with it) and the counts, powers of two within `counts`. The FIR stays
+/// bypassed (Average selects no FIR profile).
+#[derive(Debug, PartialEq)]
+pub(super) struct Cell {
+    pub(super) model: &'static str,
+    pub(super) hw_code: u32,
+    pub(super) fpga_version: u32,
+    pub(super) mask: u32,
+    pub(super) source: ff::AnalogChannel,
+    pub(super) input: Input,
+    pub(super) edge: Edge,
+    pub(super) horizontal: ff::Horizontal,
+    pub(super) counts: RangeInclusive<u32>,
 }
 
 // Add only bench-qualified cells. Do not treat a successful read as qualification.
-const QUALIFIED: &[Cell] = &[];
+// G-ACQ-33, unit 2 (an MHO984, hardware code 3), 2026-12-12 and 2026-12-13: one recursive update per capture and read
+// at A = 2, 16 and 64 on both slopes, 1024 supporting; the screen and Single lifecycle on the rising edge. The count
+// transfers to the other powers of two through the FPGA's one weight counter, within this cell only; no claim on noise
+// or weights.
+pub(super) const QUALIFIED: &[Cell] = &[Cell {
+    model: "MHO984",
+    hw_code: 3,
+    fpga_version: 0x2026_0110,
+    mask: 0b1001,
+    source: ff::AnalogChannel::Ch1,
+    input: Input {
+        scale_nv: 100_000_000,
+        offset_nv: -150_000_000,
+        coupling: ff::Coupling::Dc,
+        band: ff::Band::Full,
+        probe: 1.0,
+    },
+    edge: Edge {
+        level_nv: 150_000_000,
+        filter: ff::EdgeFilter { coupling: ff::EdgeCoupling::Dc, noise_reject: false },
+        slopes: &[Slope::Rising, Slope::Falling],
+        holdoff_fs: ff::HOLDOFF_FS,
+    },
+    horizontal: ff::Horizontal { timebase_fs: 200_000_000_000, depth: 10_000, delay_fs: 0 },
+    counts: 2..=65_536,
+}];
+
+impl Cell {
+    fn counts(&self, count: u32) -> bool {
+        count.is_power_of_two() && self.counts.contains(&count)
+    }
+
+    fn unit(&self, unit: &Unit) -> bool {
+        unit.model == self.model && unit.hw_code == self.hw_code && unit.fpga_version == self.fpga_version
+    }
+
+    fn vertical(&self) -> ff::Vertical {
+        ff::Vertical { scale_nv: self.input.scale_nv, coupling: self.input.coupling, band: self.input.band }
+    }
+
+    /// The request asks for exactly this cell on this unit, `view` being the request's.
+    fn asked(&self, own: &Own, count: u32, now: &Asked, view: ff::View) -> bool {
+        let wanted = |ch: ff::AnalogChannel| if ch == own.primary { now.vertical } else { now.others[ch.index()] };
+        let input = |w: Wanted| {
+            w.pulse.is_none()
+                && w.scale_nv == Some(self.input.scale_nv)
+                && w.offset_nv == self.input.offset_nv
+                && w.coupling == Some(self.input.coupling)
+                && w.band == Some(self.input.band)
+                && w.probe() == self.input.probe
+        };
+        let edge = |w: Wanted| {
+            self.edge.slopes.contains(&w.slope) && w.filter == self.edge.filter && w.level_nv == self.edge.level_nv
+        };
+        self.unit(&own.average_unit)
+            && self.counts(count)
+            && now.shape.mask() == self.mask
+            && now.shape.trigger() == self.source
+            && now.shape.active().all(|(_, ch)| wanted(ch).is_some_and(input))
+            && wanted(self.source).is_some_and(edge)
+            && now.holdoff == Ok(self.edge.holdoff_fs)
+            && now.shape.view(&self.horizontal, ff::Processing::Average(count)).is_ok_and(|v| v == view)
+    }
+
+    /// The board's shadows hold this cell, NORMAL and the requested `slope`, after the request was applied.
+    pub(super) fn applied(&self, own: &Own, slope: Slope) -> bool {
+        let scope = own.scope();
+        let settings = own.frame_settings();
+        let input = |(s, probe): (ff::Settings, f64)| {
+            s.offset_nv == self.input.offset_nv && s.vertical == self.vertical() && probe == self.input.probe
+        };
+        scope.shape.mask() == self.mask
+            && scope.shape.trigger() == self.source
+            && scope.shape.active().all(|(_, ch)| settings[ch.index()].is_some_and(input))
+            && settings[self.source.index()].is_some_and(|(s, _)| s.level_nv == self.edge.level_nv)
+            && scope.edge_filter == self.edge.filter
+            && scope.holdoff.unwrap_or(ff::HOLDOFF_FS) == self.edge.holdoff_fs
+            && scope.s1098 & ff::spu::FIR_BYPASS != 0
+            && scope.s226c & ff::trig::AUTO_ENABLE == 0
+            && own.session.trigger() == ff::Trigger::Edge { slope, filter: self.edge.filter }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bench {
@@ -33,6 +152,9 @@ pub(super) enum Bench {
 pub(super) struct Admission {
     count: NonZeroU32,
     view: ff::View,
+    /// the qualified cell the request matched, None for the bench override
+    cell: Option<&'static Cell>,
+    slope: Slope,
 }
 
 struct Key {
@@ -94,26 +216,20 @@ impl Own {
             return Ok(None);
         };
         let Some(count) = w.processing.average_count().and_then(NonZeroU32::new) else { return Ok(None) };
-        if self.bench_average == Bench::Off && !QUALIFIED.iter().any(|c| c.count == count) {
+        if self.bench_average == Bench::Off && !QUALIFIED.iter().any(|c| c.counts(count.get())) {
             return Ok(None);
         }
         let Some(comparator) = now.others[now.shape.trigger().index()].or(now.vertical) else { return Ok(None) };
-        if !matches!(comparator.trigger()?, ff::Trigger::Edge { slope: Slope::Rising | Slope::Falling, .. }) {
+        let ff::Trigger::Edge { slope: slope @ (Slope::Rising | Slope::Falling), .. } = comparator.trigger()? else {
             return Ok(None);
-        }
+        };
         let view = now.shape.view(&self.requested_horizontal(&w)?, w.processing)?;
         // No paged, compressed, interleaved high-rate or deep transfer is qualified by this path.
         if view.compression != 1 || view.depth != view.points || view.rate > 500_000_000 {
             return Ok(None);
         }
-        let eligible = QUALIFIED.iter().any(|c| {
-            c.count == count
-                && c.shape == now.shape
-                && c.rates.contains(&view.rate)
-                && c.depths.contains(&view.depth)
-                && c.trigger == TriggerPath::RealEdge
-        });
-        Ok((eligible || self.bench_average != Bench::Off).then_some(Admission { count, view }))
+        let cell = QUALIFIED.iter().find(|c| c.asked(self, count.get(), &now, view));
+        Ok((cell.is_some() || self.bench_average != Bench::Off).then_some(Admission { count, view, cell, slope }))
     }
 
     pub(super) fn counted_single(
@@ -123,11 +239,17 @@ impl Own {
         watch: &mut impl FnMut() -> Result<(), String>,
         now: Asked,
         admission: Admission,
-    ) -> Result<Pass, String> {
+    ) -> Result<Option<Pass>, String> {
         {
             let mut g = lock(out);
             if asked_locked(&g, self.scope(), self.primary) != Some(now) {
-                return Ok(Pass::Rearm);
+                return Ok(Some(Pass::Rearm));
+            }
+            // A shot is counted only when the screen armed it as a Single: not one a FORCE started (from STOP, by
+            // the panel or `:TFORce`), nor a Single sweep the stopped screen takes as its first record. Those, and
+            // any FORCE pending at the claim, take the ordinary path; a FORCE after the claim is not taken.
+            if g.force || !g.want.as_ref().is_some_and(|w| w.single_armed) {
+                return Ok(None);
             }
             // Receipt is sticky even on a failed or cancelled shot; only a new Single stamp may start another.
             self.counted_consumed = Some(now.stamp);
@@ -136,7 +258,7 @@ impl Own {
             g.mho_raw.average_commit_revision = None;
             if g.mho_raw.average_stop == Some(now.stamp) {
                 g.mho_raw.average_abort = Some(now.stamp);
-                return Ok(Pass::Rearm);
+                return Ok(Some(Pass::Rearm));
             }
         }
         let result = self.run_counted_single(io, out, watch, now, admission);
@@ -155,7 +277,7 @@ impl Own {
                 g.status = "Average Single cancelled; press Single to start again".into();
             }
         }
-        result
+        result.map(Some)
     }
 
     fn run_counted_single(
@@ -174,7 +296,10 @@ impl Own {
         } else if let Some(v) = now.vertical {
             self.follow_after_boundary(io, out, v, true)?;
         }
-        if self.view != admission.view || self.scope().shape != now.shape {
+        if self.view != admission.view
+            || self.scope().shape != now.shape
+            || admission.cell.is_some_and(|c| !c.applied(self, admission.slope))
+        {
             return Err("Average Single: applied acquisition differs from the qualified cell".into());
         }
         let key =

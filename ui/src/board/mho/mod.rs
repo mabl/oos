@@ -53,6 +53,9 @@ pub struct Want {
     /// (`oos_hal::mho::sweep`)
     pub auto: bool,
     pub single: bool,
+    /// a Single the screen armed (SINGLE and running), not the Single sweep of a stopped screen waiting for its first
+    /// record; only such a Single can be counted (`own::average_single`)
+    pub single_armed: bool,
     pub holdoff: f64,
     /// the horizontal position: the screen's centre relative to the trigger in s (`Model::delay`), as the DHO800/DHO900
     /// take it (`hz::prep`): positive shows more after the trigger
@@ -195,6 +198,7 @@ impl Board for Mho {
             la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
             auto: m.trig_mode == TrigMode::Auto,
             single: m.trig_mode == TrigMode::Single,
+            single_armed: m.trig_mode == TrigMode::Single && m.run == crate::model::RunState::Run,
             holdoff: m.holdoff as f64,
             delay: m.delay as f64,
             own_seeded: own_seeded(),
