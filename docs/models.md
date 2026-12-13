@@ -173,7 +173,9 @@ screen records at a slow time base.
 So overclocking is not usable at the full rate, and 1.25 GHz stays the default. System > Overclock is only in the menu
 with `adc.overclock = on` in /oos/system.conf (ADR 0010), or while limits.conf already sets another clock, so the way
 back to 1.25 GHz stays; every step above 1.25 GHz is marked "(test)".
-A start with `adc.clock_hz` that does not reach its end sets the file aside at the next start (`limits.conf.failed`, rcS).
+A start with `adc.clock_hz` that does not reach its end sets the file aside at the next start (`limits.conf.failed`, rcS),
+on a board with the clock trial only (`OOS_CLOCK_TRIAL=yes` in `/etc/oos-board`, the DHO800/DHO900): the MHO900 has
+one clock, and there the file's other lines, its channel restrictions among them, always stay in force.
 
 Memory depths above 125 M need more entries in the depth list (`DEPTHS` in hal/src/dho/target.rs) and a check of the
 segment cap (`hal::dho::hz::MEM_BURSTS`).

@@ -52,9 +52,12 @@ class KexecInstallStart(unittest.TestCase):
         for result, restart_result, setting in itertools.product((0, 1, 10), (0, 1), ("", "off", "on", "true")):
             for word, install in INSTALL_CASES:
                 self.check_start(source, result, restart_result, word, setting, install)
+        # A stale trial marker must not set the MHO's channel and depth limits aside.
+        for result, stale in itertools.product((0, 1), (False, True)):
+            self.check_start(source, result, 0, "", "", False, board="mho", stale=stale)
 
-    def check_start(self, source, result, restart_result, word, setting, install):
-        with self.subTest(result=result, restart=restart_result, word=word, setting=setting), \
+    def check_start(self, source, result, restart_result, word, setting, install, board="dho", stale=False):
+        with self.subTest(result=result, restart=restart_result, word=word, setting=setting, board=board, stale=stale), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "bin").mkdir()
@@ -63,7 +66,11 @@ class KexecInstallStart(unittest.TestCase):
             (d / "oos").mkdir()
             (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
             limits = d / "oos/limits.conf"
-            limits.write_text("adc.clock_hz = 1300000000\n")
+            contents = "adc.clock_hz = 1300000000\nchannels = 2\n"
+            limits.write_text(contents)
+            marker = d / "oos/clock-try"
+            if stale:
+                marker.touch()
             calls = d / "calls"
             for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
                                ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0),
@@ -86,17 +93,20 @@ class KexecInstallStart(unittest.TestCase):
             script = script.replace("__LATER__", f'"{d}/bin/oos-board" early')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
-                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
+                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings),
+                                        OOS_BOARD_FILE=str(ROOT / "rootfs/board" / board / "etc/oos-board")))
             self.assertEqual(r.returncode, 0, r.stderr)
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
             restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
             # an install start never reaches the oos-ui loop
-            expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early", "oos-ui-loop"]
+            trial = board == "dho"
+            start = ["oos-mount-rigol", *(["sync"] if trial else []), "oos-board early", "oos-ui-loop"]
+            expected = [] if result == 10 or install else start
             opted_in = result == 10 and setting == "on"
             self.assertEqual(got[3:], ["oos-data-close close", *restart] if opted_in else expected)
-            self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
-            self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
+            self.assertEqual(marker.exists(), stale or (trial and result != 10 and not install))
+            self.assertEqual(limits.read_text(), contents)
             if opted_in and restart_result:
                 self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 

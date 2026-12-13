@@ -253,6 +253,8 @@ mod tests {
             assert_eq!(n(k), v, "{}: {}", t.name, k);
         }
         assert_eq!(f["OOS_CARD_CONTROLLER"], t.card_controller);
+        // rcS's clock trial, which sets limits.conf aside, only where System > Overclock has another clock
+        assert_eq!(f["OOS_CLOCK_TRIAL"], if t.clock_steps.len() > 1 { "yes" } else { "no" }, "{}", t.name);
         // the same marks both ways: a mark left out of the file would let the scripts take a card without it. `parm`
         // is the magic, which the scripts check apart.
         let mut file: Vec<&str> = f["OOS_PARM_MARKS"].split_whitespace().collect();
