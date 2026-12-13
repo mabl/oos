@@ -13,3 +13,6 @@ Changed:
   options for a model offline. `--model` and `--limits` given twice or as `--model=NAME` are refused.
   `oos-fpgad model` shows the model a start takes, or why there is none
   ([MHO900](docs/mho.md#ooss-own-start-without-a-recording-opt-in)).
+- On the MHO900, the screen takes the own start's hand-over only for the model, model selector and inputs it
+  resolves for the unit itself; otherwise it stops with the usual cleanup
+  ([MHO900 acquisition](docs/protocols/mho-acquisition.md)).

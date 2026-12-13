@@ -508,7 +508,7 @@ fn start(
         serial: i.serial,
         hw_code: i.code,
         model: i.model.clone(),
-        selector: if i.stray.is_some() { i.model_selector } else { primary.selection().selector },
+        selector: i.model_selector,
         cal: i.files.clone(),
         settings: i.settings,
         horizontal: i.horizontal,

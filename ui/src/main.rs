@@ -149,6 +149,12 @@ fn main() {
     for w in &p.warnings {
         eprintln!("oos-ui: {}", w);
     }
+    // the identity the own path binds its hand-over to (oos_hal::mho::identity), resolved before any setup is restored
+    #[cfg(oos_board = "mho")]
+    match oos_hal::mho::identity::resolve(&p, oos_hal::mho::identity::Purpose::Acquire) {
+        Ok(a) => eprintln!("oos-ui: analog {}", a.line()),
+        Err(e) => eprintln!("oos-ui: analog: no acquisition: {}", e),
+    }
     let experimental = p.experimental();
     let foreign = p.foreign.clone();
     let drives = p.drives_hardware();

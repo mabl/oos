@@ -28,7 +28,7 @@ use std::path::Path;
 /// The hand-over file.
 pub const STATE: &str = "/run/oos-mho/start.state";
 /// The first line, with the format's number.
-pub const FORMAT: &str = "oos-mho-start-state 6";
+pub const FORMAT: &str = "oos-mho-start-state 7";
 /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
 pub const AFE_REGS: [u8; 26] = [
     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
@@ -43,6 +43,8 @@ pub struct State {
     pub boot: String,
     pub serial: u64,
     pub hw_code: u32,
+    /// the model of the unit's identity (`identity::Analog::name`) and its full-bandwidth selector
+    /// (`identity::Analog::selector`), the one form of the selector here, whatever the setting's effective one
     pub model: String,
     pub selector: u32,
     /// the calibration files the start read
@@ -434,12 +436,20 @@ fn check_keys(seen: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The parsed state's parts agree: the offset DAC's record is of the setting's scale, the setting is within its
+/// The parsed state's parts agree: the model is a known profile (`identity`) and the selector its full-bandwidth one,
+/// the inputs of the shape are the model's; the offset DAC's record is of the setting's scale, the setting is within its
 /// limits, the horizontal setting one that `view` covers at position 0 (the start's, which the RESULT line does not
 /// name), the scope's shadows those of a stopped rising edge on the selected channel (`Scope::check_handover`), the
 /// channel's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to the channel at
 /// its offset.
 fn consistent(st: &State) -> Result<(), String> {
+    let profile = super::identity::profile(&st.model)
+        .filter(|p| p.name == st.model && p.standing == super::identity::Standing::Known)
+        .ok_or("the model is not one the own start takes")?;
+    if st.selector != profile.selector() {
+        return Err("the selector is not the model's full-bandwidth selector".into());
+    }
+    super::start_inputs::fitted(st.scope.shape, profile.channels)?;
     st.scope
         .shape
         .view(&st.horizontal, super::first_frame::Processing::Normal)
@@ -689,7 +699,7 @@ mod tests {
             serial: 0x0123_4567_89ab_cdef,
             hw_code: 3,
             model: "MHO984".into(),
-            selector: 14,
+            selector: 17,
             cal: vec!["/rigol/data/cal_vertical.hex".into(), "/rigol/data/cal_adc.hex".into()],
             settings: Settings {
                 offset_nv: -150_000_000,
@@ -966,6 +976,11 @@ mod tests {
             (replace("cal", "cal data/cal_adc.hex"), "absolute"),
             (good.clone() + "taken x\n", "process ID"),
             (good.replace("hw-code 3", "hw-code"), "no value"),
+            (replace("model", "model MHO982"), "not one the own start takes"),
+            (replace("model", "model MHO900"), "not one the own start takes"),
+            (replace("model", "model mho984"), "not one the own start takes"),
+            (replace("selector", "selector 14"), "not the model's full-bandwidth selector"),
+            (replace("model", "model MHO954"), "not the model's full-bandwidth selector"),
         ];
         for (t, why) in cases {
             let e = parse(&t).unwrap_err();
