@@ -537,11 +537,23 @@ impl Ui {
             }
             self.seen.level = (self.m.trig_level, self.m.trig_level2);
         }
+        #[cfg(oos_board = "mho")]
+        self.mho_single_qualifiers_edited();
         // SINGLE armed: from here on only what comes after the press counts
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
         if single && !self.single_armed {
             self.m.hw_stamp += 1;
             self.hw_avg_restart();
+            // on the MHO's own path a new SINGLE starts a new set of software segments, also one pressed while
+            // running or after a STOP this step did not see: no record of an older Single counts
+            #[cfg(oos_board = "mho")]
+            if self.src.mho_own() && !self.seg_hw_on() {
+                self.seg.n = 0;
+                if self.m.segments > 0 {
+                    self.history.recs.clear();
+                    self.history.pos = None;
+                }
+            }
         }
         self.single_armed = single;
         #[cfg(oos_board = "mho")]
@@ -559,6 +571,8 @@ impl Ui {
         #[cfg(oos_board = "mho")]
         {
             self.ops.single_before_step = false;
+            let own_single = self.single_armed && self.src.mho_own();
+            self.ops.single_qualifiers = own_single.then(|| (self.m.hw_stamp, self.m.segments, self.m.zones.to_vec()));
         }
         self.bus_candidate_guard_tick();
         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
@@ -581,6 +595,20 @@ impl Ui {
         self.auto_step();
         self.sysinfo_poll();
         self.cal_poll();
+    }
+
+    /// On the MHO's own path the segments and zones decide which candidate ends a Single: a change of either while
+    /// the Single runs, also from the panel (the segment picker, a zone drawn or cleared), is a settings edit of that
+    /// Single (`single_settings_edited`): a new receipt and stamp, and no segment or zone hit of the old one counts.
+    #[cfg(oos_board = "mho")]
+    fn mho_single_qualifiers_edited(&mut self) {
+        let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
+        let edited = self.ops.single_qualifiers.as_ref().is_some_and(|(stamp, segments, zones)| {
+            *stamp == self.m.hw_stamp && (*segments != self.m.segments || zones[..] != self.m.zones[..])
+        });
+        if single && self.single_armed && edited {
+            self.single_settings_edited();
+        }
     }
 
     /// RUN and STOP edges: segments, average restart, the final frame of a STOP; the segment switch and whether
@@ -655,6 +683,7 @@ impl Ui {
         let hold = {
             if !running && self.seen.running {
                 self.src.mho_stop_counted(self.m.hw_stamp);
+                self.src.mho_single_trials(None);
             }
             // a stored-reference or SIM session takes no live record: the own path stays held, nothing published
             hold || (!running && self.src.mho_counted_generation(self.m.hw_stamp))
@@ -1056,6 +1085,8 @@ impl Ui {
             let refused = |rec: &Record| {
                 zones && !crate::zone::pass(&m.zones, &crate::wave::extremes(rec, m)[..], rec.t0, rec.dt)
             };
+            #[cfg(oos_board = "mho")]
+            let candidate = r.is_some();
             match r {
                 Some(mut rec) if refused(&rec) => {
                     // zone trigger: not a qualifying record
@@ -1087,6 +1118,11 @@ impl Ui {
                     }
                 }
                 None => {}
+            }
+            // a candidate of the Single taken and not its end: the own path takes the next one, not before
+            #[cfg(oos_board = "mho")]
+            if candidate && self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
+                self.src.mho_single_trials(Some(self.m.hw_stamp));
             }
             if self.m.run == RunState::Stop && self.stop.final_until.is_none() {
                 break;

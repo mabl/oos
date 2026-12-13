@@ -32,6 +32,10 @@ pub(super) struct Ledger {
     /// An explicit Single has its receipt but has not reached the acquisition step yet.
     #[cfg(oos_board = "mho")]
     pub single_before_step: bool,
+    /// The running own-path Single's stamp with the segments and zones it was armed with, after the step's
+    /// `Board::hold_to` (`Ui::mho_single_qualifiers_edited`).
+    #[cfg(oos_board = "mho")]
+    pub single_qualifiers: Option<(u64, usize, Vec<crate::zone::Zone>)>,
     /// the receipts of the finished jobs, the latest 128
     pub completed: std::collections::VecDeque<OperationToken>,
     /// what the remote query being run found still to come for its record (`Ui::query_scope`)

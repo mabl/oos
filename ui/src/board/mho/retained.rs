@@ -43,6 +43,9 @@ pub(crate) struct Retained {
     pub(super) request: Option<super::own::Asked>,
     /// The generation `Shared::frame` was published in; its rate and depth describe the request only while current.
     pub frame_revision: Option<u64>,
+    /// An ordinary Single's stamp and how many of its candidates the screen consumed without ending it (a zone miss,
+    /// a segment of several): the owner publishes one candidate a trial and arms the next only when asked.
+    pub single_trials: Option<(u64, u64)>,
     /// Single stamp, completed updates, requested updates.
     pub average_progress: Option<(u64, u32, u32)>,
     pub average_abort: Option<u64>,

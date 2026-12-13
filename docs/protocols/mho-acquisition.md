@@ -580,6 +580,20 @@ a new receipt. The RUN that ends the STOP raises the final request again, also w
 between two of its steps, so that the next STOP is never answered by the acknowledgement of this one. A counted
 Average Single claimed by the owner keeps its own cancellation. A STOP with a record on the screen is unchanged.
 
+**A Single's candidates.** An ordinary Single (Edge, Pulse, uncounted Average) takes one frame per capture, a
+candidate; the screen accepts it, or rejects it on a software zone trigger, or keeps it as one segment of several.
+The owner publishes one candidate and then holds. Only when the screen has consumed that candidate and the Single
+goes on does the screen ask for the next trial of the same stamp; a trial is no new request, so the generation, the
+stamp and the remote receipt stay those of the Single. The Single ends at the accepted candidate (or the last
+segment); nothing is captured after it, and the stopped record is the final candidate's. A STOP the screen has seen
+withdraws an asked-for trial. The owner checks the hold and the trial again in the lock in which it arms, after its
+look at the request: a STOP that came in between arms nothing and leaves the stopped record of the accepted candidate
+in place. A new Single (pressed while running or after a STOP the screen did not see) has a new stamp and receipt,
+cancels the old receipt, and starts a fresh set of segments: no record of the old Single counts. A change of the
+segments or of a zone while the Single runs, also from the panel (the segment picker, a zone drawn or cleared), is a
+settings edit of the Single, with the same effect. A counted Average Single is never repeated by a trial; it claims no
+zone trigger and takes no segments.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's

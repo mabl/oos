@@ -752,6 +752,21 @@ impl Source {
         }
     }
 
+    /// `Some(stamp)`: the screen consumed a candidate of the ordinary Single `stamp` and the Single goes on (a zone
+    /// miss, a segment of several), so the own path may take the next candidate of the same stamp, one at a time
+    /// (`Retained::single_trials`). None: the Single ended, and no further candidate is asked for.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_single_trials(&self, next: Option<u64>) {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            if g.mho_raw.own {
+                g.mho_raw.single_trials = next.map(|stamp| {
+                    (stamp, g.mho_raw.single_trials.filter(|&(s, _)| s == stamp).map_or(0, |(_, n)| n) + 1)
+                });
+            }
+        }
+    }
+
     /// The MHO's own path drives the board.
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_own(&self) -> bool {

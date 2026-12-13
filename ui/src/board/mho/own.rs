@@ -160,15 +160,28 @@ pub(super) struct Asked {
     vertical: Option<Wanted>,
     others: [Option<Wanted>; 4],
     shape: ff::AcquisitionShape,
+    /// The ordinary Single's candidates the screen consumed without ending the Single (`Retained::single_trials`).
+    trial: u64,
 }
 
-/// What a completed ordinary Single was taken for: its stamp, Average request and generation. A frame of it that a
-/// later generation took out of the queue (`sync`) completes nothing, so the owner arms that Single again.
+/// What a published ordinary Single candidate was taken for: its stamp, Average request, generation and trial. A
+/// frame of it that a later generation took out of the queue (`sync`) completes nothing, so the owner arms that Single
+/// again; a candidate the screen consumed and did not accept (a zone miss, a segment of several) asks for the next
+/// trial of the same stamp.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SingleArm {
     stamp: u64,
     average: Option<(u32, u64)>,
     revision: u64,
+    trial: u64,
+}
+
+impl SingleArm {
+    /// Whether this published candidate still answers `now`: the same Single and no later trial asked for (a trial
+    /// withdrawn at STOP asks for none).
+    fn answers(&self, now: &SingleArm) -> bool {
+        SingleArm { trial: now.trial, ..*self } == *now && now.trial <= self.trial
+    }
 }
 
 impl Asked {
@@ -177,7 +190,12 @@ impl Asked {
     }
 
     fn single_arm(&self) -> Option<SingleArm> {
-        self.single.then(|| SingleArm { stamp: self.stamp, average: self.average_request(), revision: self.revision })
+        self.single.then(|| SingleArm {
+            stamp: self.stamp,
+            average: self.average_request(),
+            revision: self.revision,
+            trial: self.trial,
+        })
     }
 }
 
@@ -201,7 +219,11 @@ fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogC
     if g.hold {
         return Some(Asked { hold: true, revision, ..unasked(g, shape) });
     }
-    requested(g, shape).map(|a| Asked { revision, ..a })
+    // A next trial is no new request: it neither advances the generation (`sync`) nor stops a waiting capture.
+    requested(g, shape).map(|a| {
+        let trial = g.mho_raw.single_trials.filter(|&(stamp, _)| a.single && stamp == a.stamp).map_or(0, |(_, n)| n);
+        Asked { revision, trial, ..a }
+    })
 }
 
 fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
@@ -217,6 +239,7 @@ fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
         vertical: None,
         others: [None; 4],
         shape,
+        trial: 0,
     }
 }
 
@@ -362,7 +385,8 @@ pub(super) fn advance(g: &mut crate::board::Shared) {
 /// What one pass of the loop did.
 #[derive(Debug, PartialEq, Eq)]
 enum Pass {
-    /// nothing armed: STOP, or a SINGLE's frame taken and the screen not yet stopped
+    /// nothing armed: STOP, or a SINGLE's candidate published and the screen has neither stopped nor asked for the
+    /// next one
     Held,
     /// a capture read, its frames handed to the screen
     Published(u32),
@@ -908,7 +932,7 @@ impl Own {
         if now.single && self.counted_consumed.is_some_and(|generation| now.stamp <= generation) {
             return Ok(Pass::Held);
         }
-        if single_arm.is_some() && self.single_done == single_arm {
+        if single_arm.is_some_and(|arm| self.single_done.is_some_and(|done| done.answers(&arm))) {
             return Ok(Pass::Held);
         }
         if self.scope().lanes() != 1 && now.vertical.is_none() {
@@ -963,15 +987,7 @@ impl Own {
         };
         let range = ff::CaptureRange::new(v.cap, base, std::num::NonZeroU32::new(frames).ok_or("empty capture")?)?;
         let after = capture_settings(self);
-        let stamp = {
-            let mut g = lock(out);
-            sync(&mut g);
-            if before != after || g.mho_raw.record.is_some_and(|r| range.contains(r.slot)) {
-                g.mho_raw.record = None;
-            }
-            (g.mho_raw.revision == now.revision).then_some(g.stamp)
-        };
-        let Some(stamp) = stamp else { return Ok(Pass::Rearm) };
+        let Some(stamp) = self.claim(out, &now, before != after, range) else { return Ok(Pass::Rearm) };
         self.session.arm(io, range)?;
         let t0 = io.now_us();
         let n = loop {
@@ -1033,6 +1049,21 @@ impl Own {
             self.bank ^= 1;
         }
         Ok(Pass::Published(n))
+    }
+
+    /// Under the lock in which the owner arms: the screen's stamp for the capture, or None when `now`, this pass's
+    /// look, is no longer what the screen asks. STOP keeps the generation, and a STOP the screen saw withdraws a
+    /// Single's next trial: either arms nothing and keeps the stopped record of the accepted candidate, which the
+    /// capture would overwrite (unless the settings it was taken with are no longer on the board, `changed`).
+    fn claim(&self, out: &HwShared, now: &Asked, changed: bool, range: ff::CaptureRange) -> Option<u64> {
+        let mut g = lock(out);
+        sync(&mut g);
+        let current = asked_locked(&g, self.scope(), self.primary)
+            .is_some_and(|a| (a.hold, a.revision, a.trial) == (false, now.revision, now.trial));
+        if changed || (current && g.mho_raw.record.is_some_and(|r| range.contains(r.slot))) {
+            g.mho_raw.record = None;
+        }
+        current.then_some(g.stamp)
     }
 
     fn screen_frame(&self, f: &ff::Frame) -> Frame {
@@ -1423,6 +1454,7 @@ fn io_sleep(us: u64) {
 
 #[cfg(test)]
 mod tests {
+    mod candidates;
     mod requests;
     mod stop;
 
@@ -1482,6 +1514,8 @@ mod tests {
         counted_gate: bool,
         running: bool,
         after_read: Option<Box<dyn FnOnce()>>,
+        /// the first reads that answer every sample at code 12000 (a level far below the trigger) instead of the ramp
+        flat_reads: usize,
     }
 
     impl Board {
@@ -1553,9 +1587,10 @@ mod tests {
             if let Some(after) = self.after_read.take() {
                 after();
             }
+            let flat = self.reads.len() <= self.flat_reads;
             let mut frame = vec![0u8; 16];
             for i in 0..10_000u16 {
-                frame.extend((32768 + i % 7500).to_le_bytes());
+                frame.extend((if flat { 12000 } else { 32768 + i % 7500 }).to_le_bytes());
                 if self.pair {
                     frame.extend((32768 - i % 5000).to_le_bytes());
                 }
