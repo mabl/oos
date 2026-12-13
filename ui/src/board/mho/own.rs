@@ -106,9 +106,9 @@ impl Wanted {
 }
 
 /// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
-/// screen does not hold the start's yet, or CH4 is not on). `asked` gives None while the screen has published no
-/// settings since the thread entered STOP (`Shared::want` emptied there): RUN releases STOP before the screen
-/// publishes what changed in STOP, and nothing is armed on the settings from before it.
+/// screen does not hold the start's yet, or CH4 is not on). `asked` gives None before the screen's first request. RUN
+/// releases STOP in the same lock that publishes the screen's request and moves its stamp (`Source::hw_hold`,
+/// `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on the settings from before STOP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Asked {
     hold: bool,
@@ -357,7 +357,6 @@ impl Own {
             self.idle(io);
             let mut g = lock(out);
             g.final_ack = g.final_req;
-            g.want = None;
             self.single_done = false;
             return Ok(Pass::Held);
         }
@@ -1334,12 +1333,12 @@ mod tests {
         assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
         lock(&out).hold = true;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
-        assert!(lock(&out).want.is_none(), "STOP empties what the screen asked");
-        lock(&out).hold = false;
-        let n = b.log.len();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "released, nothing published yet");
-        assert_eq!(b.log.len(), n, "nothing armed on the settings from before STOP");
-        lock(&out).want = Some(want(false, true));
+        assert!(lock(&out).want.is_some(), "STOP leaves the screen's request to its one writer, `wave::publish_hw`");
+        // RUN releases STOP in the lock that publishes the screen's request and moves its stamp (`Source::hw_hold`)
+        {
+            let mut g = lock(&out);
+            (g.hold, g.stamp, g.want) = (false, g.stamp + 1, Some(want(false, true)));
+        }
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
     }
