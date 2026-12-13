@@ -58,7 +58,7 @@ pub struct Want {
     /// take it (`hz::prep`): positive shows more after the trigger
     pub delay: f64,
     /// the screen holds the own start's scale, offset and trigger level (`own::seed`): only then does the own start's
-    /// thread take the screen's
+    /// thread arm anything, and with the screen's settings
     pub own_seeded: bool,
 }
 

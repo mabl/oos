@@ -1755,6 +1755,7 @@ mod tests {
         use super::{acquire_hw, board, hw, Board};
         use crate::board::{Frame, HwShared, Shared};
         use crate::model::{AcqMode, Model, RunState, TrigMode};
+        crate::board::mho::test_own_seeded();
         for clear in [true, false] {
             let mut m = Model {
                 run: RunState::Run,

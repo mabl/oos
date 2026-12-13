@@ -70,8 +70,7 @@ pub(super) fn unstepped(out: &HwShared, kind: Kind) -> Screen {
     unseeded(out, kind)
 }
 
-/// `unstepped` with the screen not yet holding the start's settings (`Want::own_seeded`): the owner arms with the
-/// hand-over's.
+/// `unstepped` before the screen holds the start's settings (`Want::own_seeded`): the owner waits.
 pub(super) fn unseeded(out: &HwShared, kind: Kind) -> Screen {
     {
         let mut g = lock(out);
@@ -383,21 +382,60 @@ fn a_reference_session_keeps_the_own_path_held() {
     }
 }
 
-// Break it catches: a Single taken with the hand-over's settings before the screen held them, its frame taken out when
-// the screen's request came, and the Single then counted as done for good (the screen waits for ever).
+// Break it catches: a Single armed with the hand-over's settings before the screen held them (G-ACQ-58), and the
+// Single counted as done before the screen's request came (the screen waits for ever).
 #[test]
-fn a_single_whose_frame_a_new_generation_took_out_is_armed_again() {
-    let out = shared(want(false, true));
+fn a_single_is_armed_only_once_the_screen_holds_the_starts_settings() {
+    let mut early = want(false, true);
+    early.own_seeded = false;
+    let out = shared(early);
     let mut o = own();
     let mut b = Board { ready: 1, ..Default::default() };
-    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "one frame for the Single");
-    let mut seeded = want_at(false, 0.0, 0.0);
-    seeded.single = true;
-    lock(&out).want = Some(seeded);
-    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the same stamp, armed again");
+    for _ in 0..2 {
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "nothing before seeding");
+    }
+    assert!(b.reads.is_empty() && lock(&out).queue.is_empty() && !o.session.has_capture_or_playback());
+    lock(&out).want = Some(want(false, true));
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the Single of the seeded screen");
     assert_eq!(lock(&out).queue.len(), 1, "only the frame of the screen's request");
     assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+}
+
+// Break it catches: a hand-over of one input (or of any group) armed before the screen held the start's settings, in
+// AUTO, NORMAL or SINGLE, for every capture mask and comparator the own start can hand over (G-ACQ-58).
+#[test]
+fn no_layout_arms_before_the_screen_holds_the_starts_settings() {
+    for mask in 1u32..=15 {
+        for source in (0..4).filter(|i| mask & (1 << i) != 0) {
+            let primary = ff::AnalogChannel::from_index(source).unwrap();
+            let shape = ff::AcquisitionShape::from_mask(mask, primary).unwrap();
+            let mut o = own();
+            o.session = fixture_session(ff::Scope { shape, ..o.scope() });
+            o.primary = primary;
+            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+            for (_, ch) in shape.active() {
+                let book = book_for(ch.index());
+                let cal = book.cal(&ff::FIRST).unwrap();
+                let afe = ff::AfeShadow::new(ch, *o.afe.words());
+                if ch == primary {
+                    (o.book, o.cal, o.afe) = (book, cal, afe);
+                } else {
+                    o.others[ch.index()] = Some(Other { settings: o.settings, cal, book, afe, probe: 1.0 });
+                }
+            }
+            for (auto, single) in [(true, false), (false, false), (false, true)] {
+                let mut w = want(auto, single);
+                (w.own_seeded, w.trig.ch) = (false, source + 1);
+                let out = shared(w);
+                let mut b = Board { mask: Some(mask), ready: 1, ..Default::default() };
+                for _ in 0..2 {
+                    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "{mask:#x} CH{}", source + 1);
+                }
+                let armed = b.log.iter().any(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN != 0);
+                assert!(b.reads.is_empty() && !armed && lock(&out).queue.is_empty(), "{mask:#x} CH{}", source + 1);
+            }
+        }
+    }
 }
 
 // Break it catches: STOP and RUN with unchanged settings, both while an edge or pulse read is in flight, taking the

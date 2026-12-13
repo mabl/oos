@@ -517,8 +517,7 @@ fn an_empty_stop_withdraws_a_force_given_from_stop() {
     assert_eq!(s.borrow().ui.counts.records, 0);
 }
 
-// Break it catches: the STOP of a screen that does not hold the start's settings yet, whose owner arms with the
-// hand-over's, completing before the owner holds or taking the capture waiting at it.
+// Break it catches: an unseeded wait mistaken for the acknowledgement of a later STOP, or seeding releasing it.
 #[test]
 fn an_empty_stop_before_the_screen_is_seeded_holds_the_owner() {
     let out: HwShared = Default::default();
@@ -527,25 +526,21 @@ fn an_empty_stop_before_the_screen_is_seeded_holds_the_owner() {
     assert!(!lock(&out).want.as_ref().unwrap().own_seeded, "not seeded");
     let s = Rc::new(RefCell::new(screen));
     let mut o = owner(Kind::Edge);
-    let mut b = Board { ready: 1, gate_after: 2, ..Default::default() };
-    let stopping = s.clone();
-    let mut fence = None;
-    let mut looks = 0;
-    let mut watch = || {
-        looks += 1;
-        if looks == 3 {
-            let mut screen = stopping.borrow_mut();
-            fence = Some(stop(&mut screen, false));
-            screen.ui.step(0.02);
-        }
-        Ok(())
-    };
-    assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Rearm);
-    let mut fence = fence.unwrap();
+    let mut b = Board { ready: 1, ..Default::default() };
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+    assert!(!armed(&b, 0));
+    let mut fence = stop(&mut s.borrow_mut(), false);
     s.borrow_mut().ui.step(0.02);
     assert_eq!(fence.state(&mut s.borrow_mut()), OperationState::Pending);
     assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
     s.borrow_mut().ui.step(0.02);
     assert_eq!(fence.state(&mut s.borrow_mut()), OperationState::Complete);
     stays_held(&s, &mut o, &mut b, &out, "unseeded");
+    crate::board::mho::test_own_seeded();
+    stays_held(&s, &mut o, &mut b, &out, "seeded");
+    assert!(b.reads.is_empty());
+    s.borrow_mut().edit(":RUN");
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    s.borrow_mut().ui.step(0.02);
+    assert_eq!(s.borrow().ui.counts.records, 1);
 }

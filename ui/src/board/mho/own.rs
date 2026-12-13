@@ -26,7 +26,8 @@
 //! the next capture from bank 0 with the new view's frames), within the setting's limits, which `Mho::hold_to` keeps
 //! the screen in (a setting outside them or not covered reaching the thread is not applied, the last one stays and the
 //! status line says so). The screen starts from the start's scale, offset, level, time base and depth (`seed`), and the
-//! thread takes the screen's only once the screen holds them (`Want::own_seeded`). Only an acquired input can trigger.
+//! thread arms nothing, on one input or a group, a Single neither, until the screen holds them (`Want::own_seeded`).
+//! Only an acquired input can trigger.
 //! `Mho::hold_to` restores unsupported settings and says so. The FPGA's
 //! thermal zone is looked at once a second (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot
 //! trip). Where the stock system goes on, this thread stops: a read of another size, a gate outside the armed range,
@@ -142,11 +143,11 @@ impl Wanted {
     }
 }
 
-/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
-/// screen does not hold the start's yet, or CH4 is not on), with the generation of the request (`sync`). `asked` gives
-/// None while the screen has published no settings since the thread entered STOP (`Shared::want` emptied there): the
-/// screen releases STOP and publishes what changed in STOP under one lock (`Source::hw_hold`), and nothing is armed on
-/// the settings from before it.
+/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and each started input's setting (`Wanted`;
+/// None only with STOP), with the generation of the request (`sync`). `asked` gives None while the screen does not hold
+/// the start's settings yet (`seed`), a started input is off, or the screen has published no settings since the thread
+/// entered STOP (`Shared::want` emptied there): the screen releases STOP and publishes what changed in STOP under one
+/// lock (`Source::hw_hold`), and nothing is armed on the settings from before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Asked {
     hold: bool,
@@ -250,12 +251,14 @@ fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<As
     let channel = primary.index();
     let grouped = shape.lanes() != 1;
     let mut a = unasked(g, shape);
-    let w = g.want.as_ref()?;
-    if w.own_seeded && w.trig.pulse.is_some() && ((!grouped && w.trig.ch != channel + 1) || w.la.is_some()) {
+    // Nothing is armed, a Single neither, before the screen holds the start's settings (`seed`): its earlier request
+    // is its restored setup, not what it shows once the hand-over is seeded.
+    let w = g.want.as_ref().filter(|w| w.own_seeded)?;
+    if w.trig.pulse.is_some() && ((!grouped && w.trig.ch != channel + 1) || w.la.is_some()) {
         return None;
     }
     let want = |channel: usize| {
-        w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| {
+        w.chans.iter().find(|c| c.ch == channel + 1).map(|c| {
             let source = !grouped || c.ch == w.trig.ch;
             let pulse = if source { w.trig.pulse } else { None };
             let wanted = Wanted {
@@ -287,10 +290,7 @@ fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<As
             Wanted { delay_fs, ..wanted }
         })
     };
-    (a.auto, a.single, a.vertical) = (w.auto, w.single, want(channel));
-    if w.own_seeded && a.vertical.is_none() {
-        return None;
-    }
+    (a.auto, a.single, a.vertical) = (w.auto, w.single, Some(want(channel)?));
     if w.single {
         a.stamp = g.stamp;
     }
@@ -298,9 +298,9 @@ fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<As
     if w.processing.average_count().is_some() {
         a.average_clear = w.average_clear;
     }
-    if grouped && w.own_seeded {
+    if grouped {
         a.shape = shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
-        if w.chans.len() != shape.mask().count_ones() as usize || a.vertical.is_none() || w.la.is_some() {
+        if w.chans.len() != shape.mask().count_ones() as usize || w.la.is_some() {
             return None;
         }
         for (_, c) in shape.active().filter(|(_, c)| *c != primary) {
@@ -933,10 +933,6 @@ impl Own {
             return Ok(Pass::Held);
         }
         if single_arm.is_some_and(|arm| self.single_done.is_some_and(|done| done.answers(&arm))) {
-            return Ok(Pass::Held);
-        }
-        if self.scope().lanes() != 1 && now.vertical.is_none() {
-            self.idle(io);
             return Ok(Pass::Held);
         }
         self.single_done = None;
@@ -1613,9 +1609,18 @@ mod tests {
         }
     }
 
+    /// The screen's request once it holds the start's setting (`seed`): CH4 alone at the start's 50 mV/div, offset
+    /// and level 0, 200 us/div and 10k points.
     fn want(auto: bool, single: bool) -> super::super::Want {
         super::super::Want {
-            chans: Vec::new(),
+            chans: vec![super::super::Chan {
+                ch: 4,
+                scale: 0.05,
+                probe: 1.0,
+                vertical: oos_hal::mho::vertical::Vertical { offset: 0.0, ac: false, bw_mhz: 0 },
+                gnd: false,
+                fifty: false,
+            }],
             tdiv: 200e-6,
             trig: super::super::Trig {
                 ch: 4,
@@ -1633,23 +1638,15 @@ mod tests {
             single,
             holdoff: 0.0,
             delay: 0.0,
-            own_seeded: false,
+            own_seeded: true,
         }
     }
 
-    /// `want` with CH4 on at `offset` and the trigger at `level` (volts), the screen holding the start's (seeded).
+    /// `want` with CH4 at `offset` and the trigger at `level` (volts).
     fn want_at(auto: bool, offset: f64, level: f64) -> super::super::Want {
         let mut w = want(auto, false);
-        w.chans = vec![super::super::Chan {
-            ch: 4,
-            scale: 0.05,
-            probe: 1.0,
-            vertical: oos_hal::mho::vertical::Vertical { offset, ac: false, bw_mhz: 0 },
-            gnd: false,
-            fifty: false,
-        }];
+        w.chans[0].vertical.offset = offset;
         w.trig.level = level;
-        w.own_seeded = true;
         w
     }
 
@@ -2346,8 +2343,9 @@ mod tests {
         let out = shared(early);
         let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
         let mut o = own();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "not seeded: nothing armed");
         assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty(), "not seeded: the start's setting stays");
+        assert!(b.reads.is_empty() && lock(&out).queue.is_empty());
         lock(&out).want = Some(want_at(true, 1.5, 0.0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         let writes_before = b.log.len();
@@ -2408,9 +2406,6 @@ mod tests {
     fn held_quiesces_playback_once_without_changing_the_accepted_frame() {
         for pair in [false, true] {
             for refusal in ["invalid", "holdoff", "missing", "no channel", "before seeding"] {
-                if refusal == "before seeding" && !pair {
-                    continue; // An unseeded single takes the hand-over settings.
-                }
                 let mut o = own();
                 let mut w = want_at(true, 0.0, 0.0);
                 if pair {
