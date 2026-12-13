@@ -508,6 +508,20 @@ pub(crate) fn advance_own(g: &mut super::Shared) {
     let _ = g;
 }
 
+/// Whether `want`, with the software trigger flag `software_trigger`, asks the running own path for the same
+/// effective request as the one it has (`own::same_request`); false where no own path runs.
+pub(crate) fn same_own_request(g: &super::Shared, want: &super::Want, software_trigger: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        own::same_request(g, want, software_trigger)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (g, want, software_trigger);
+        false
+    }
+}
+
 /// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
 pub(crate) fn own_seeded() -> bool {
     #[cfg(test)]

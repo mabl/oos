@@ -493,7 +493,7 @@ impl Source {
             let own = own_path(&g);
             let held = own && hold;
             let changed = !held
-                && (request_moved(&g, m) || (!own && g.want.is_some() && g.needs_raw != needs_raw));
+                && (request_moved(&g, m, &board().want(m)) || (!own && g.want.is_some() && g.needs_raw != needs_raw));
             let released = g.hold && !hold;
             if (changed || released) && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
@@ -544,7 +544,7 @@ impl Source {
                 // a RUN of the held own path also after its owner withdrew the request in STOP, once it published a
                 // frame; a fresh source has neither
                 let published = g.want.is_some() || (own_path(&g) && g.frame.seq > 0);
-                request_moved(&g, m) || (published && g.hold && m.run == RunState::Run)
+                request_moved(&g, m, &board().want(m)) || (published && g.hold && m.run == RunState::Run)
             }
             _ => false,
         }
@@ -712,28 +712,30 @@ impl Source {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.average_generation == Some(stamp))
     }
 
-    /// Settings edits withdraw a cancelled or outdated shot under the same lock as its admission and publication.
+    /// Settings edits and the owner's counted admission/publication share the request lock. With `effective` an edit
+    /// that leaves the owner's effective request of the waiting Single as it is (`board::mho::same_own_request`)
+    /// keeps that Single, its receipt and a claimed counted shot; without it (a new trigger source, the segments or
+    /// zones that qualify its candidates) only an unchanged published request does. A kept Single keeps its stamp too:
+    /// the step's `hw_hold` compares the edit as the owner does (`want_moved`).
+    /// A cancelled or outdated shot is withdrawn immediately (`Publish::Withdraw`).
     #[cfg(oos_board = "mho")]
-    pub(crate) fn mho_single_edit(&self, m: &Model, explicit_pending: bool) -> SingleEdit {
+    pub(crate) fn mho_single_edit(&self, m: &Model, effective: bool) -> SingleEdit {
         let Source::Hw { shared, .. } = self else { return SingleEdit::Ordinary };
         let want = board().want(m);
         let mut g = hw(shared);
         if !g.mho_raw.own {
             return SingleEdit::Ordinary;
         }
-        // An explicit arm awaiting the next step already owns a new receipt, but the shared request is still old.
-        if explicit_pending {
-            return if want.processing.average_count().is_some() { SingleEdit::Keep } else { SingleEdit::Ordinary };
-        }
         let single = !g.hold && g.stamp == m.hw_stamp && g.want.as_ref().is_some_and(|w| w.single);
         let counted =
             single && g.mho_raw.average_generation == Some(m.hw_stamp) && g.mho_raw.average_stop != Some(m.hw_stamp);
-        let changed =
-            g.want.as_ref() != Some(&want) || g.mho_raw.average_software_trigger != mho_average_software_trigger(m);
+        let software_trigger = mho_average_software_trigger(m);
+        let published = g.want.as_ref() == Some(&want) && g.mho_raw.average_software_trigger == software_trigger;
+        let same = single && effective && crate::board::mho::same_own_request(&g, &want, software_trigger);
+        if (counted && published) || same {
+            return SingleEdit::Keep;
+        }
         if counted {
-            if !changed {
-                return SingleEdit::Keep;
-            }
             g.hold = true;
             g.force = false;
             publish_hw(&mut g, Publish::Withdraw);
@@ -1053,13 +1055,15 @@ fn current_frame(g: &crate::board::Shared) -> bool {
 }
 
 /// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
-/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
-fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
+/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step. `want` is the request of `m`.
+/// On the MHO's own path only what its owner acquires counts: the request and the slow mode, not the cores nor the
+/// generator.
+fn request_moved(g: &crate::board::Shared, m: &Model, want: &crate::board::Want) -> bool {
     if own_path(g) {
-        return g.want.is_some() && (g.want.as_ref() != Some(&board().want(m)) || g.slow != board().slow_mode(m));
+        return g.want.is_some() && (want_moved(g, m, want) || g.slow != board().slow_mode(m));
     }
     g.want.is_some()
-        && (g.want.as_ref() != Some(&board().want(m))
+        && (want_moved(g, m, want)
             || g.slow != board().slow_mode(m)
             || g.cores != m.cores
             || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))))
@@ -1073,6 +1077,22 @@ fn own_path(g: &crate::board::Shared) -> bool {
     }
     let _ = g;
     false
+}
+
+/// `want`, the request of `m`, is not the one published last. On the MHO's own path a request that its running owner
+/// takes as the one it has (`board::mho::same_own_request`: a position within the same sample, a band the 1 GSa/s
+/// hold resolves to the same one) is no move: the stamp stays, and with it a Single's capture and receipt
+/// (`Source::mho_single_edit`) and the generation of a waiting capture. In STOP, before the owner's first look and once
+/// it ended, it compares as published.
+fn want_moved(g: &crate::board::Shared, m: &Model, want: &crate::board::Want) -> bool {
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own {
+        let software_trigger = mho_average_software_trigger(m);
+        let published = g.want.as_ref() == Some(want) && g.mho_raw.average_software_trigger == software_trigger;
+        return !published && !crate::board::mho::same_own_request(g, want, software_trigger);
+    }
+    let _ = m;
+    g.want.as_ref() != Some(want)
 }
 
 /// What `publish_hw` hands to the acquisition thread.

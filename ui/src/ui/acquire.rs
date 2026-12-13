@@ -617,7 +617,7 @@ impl Ui {
         {
             self.ops.single_before_step = false;
             let own_single = self.single_armed && self.src.mho_own();
-            self.ops.single_qualifiers = own_single.then(|| (self.m.hw_stamp, self.m.segments, self.m.zones.to_vec()));
+            self.ops.single_qualifiers = own_single.then(|| self.mho_single_qualifiers());
         }
         self.bus_candidate_guard_tick();
         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
@@ -642,18 +642,40 @@ impl Ui {
         self.cal_poll();
     }
 
-    /// On the MHO's own path the segments and zones decide which candidate ends a Single: a change of either while
-    /// the Single runs, also from the panel (the segment picker, a zone drawn or cleared), is a settings edit of that
-    /// Single (`single_settings_edited`): a new receipt and stamp, and no segment or zone hit of the old one counts.
+    /// On the MHO's own path the segments and zones decide which candidate ends a Single, and the source names its
+    /// trigger: a change of any while the Single runs, also from the panel (the segment picker, a zone drawn or
+    /// cleared), is a settings edit of that Single (`single_settings_edited`): a new receipt and stamp, and no segment
+    /// or zone hit of the old one counts. A command edit is compared at once (`mho_single_current`); this check
+    /// catches the panel's.
     #[cfg(oos_board = "mho")]
     fn mho_single_qualifiers_edited(&mut self) {
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
-        let edited = self.ops.single_qualifiers.as_ref().is_some_and(|(stamp, segments, zones)| {
-            *stamp == self.m.hw_stamp && (*segments != self.m.segments || zones[..] != self.m.zones[..])
+        let now = self.mho_single_qualifiers();
+        let edited = self.ops.single_qualifiers.as_ref().is_some_and(|q| {
+            q.stamp == now.stamp && (q.segments != now.segments || q.zones != now.zones || q.source != now.source)
         });
         if single && self.single_armed && edited {
             self.single_settings_edited();
         }
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn mho_single_qualifiers(&self) -> super::scpi_operations::SingleQualifiers {
+        super::scpi_operations::SingleQualifiers {
+            stamp: self.m.hw_stamp,
+            receipt: self.ops.single,
+            segments: self.m.segments,
+            zones: self.m.zones.to_vec(),
+            source: (self.m.trigger_wave(), self.m.trig_la),
+        }
+    }
+
+    /// Whether the running Single is the one the last step armed on the own path, with its receipt and qualifiers: only
+    /// then may an edit that leaves the owner's request as it is keep it. A Single entered again between two steps
+    /// (`:SYSTem:SET`) or got back from a session (`leave_session`) is armed anew, with a receipt of its own.
+    #[cfg(oos_board = "mho")]
+    pub(super) fn mho_single_current(&self) -> bool {
+        self.single_armed && self.ops.single_qualifiers.as_ref() == Some(&self.mho_single_qualifiers())
     }
 
     /// RUN and STOP edges: segments, average restart, the final frame of a STOP; the segment switch and whether

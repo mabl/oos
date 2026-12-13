@@ -220,7 +220,7 @@ fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogC
     let shape = request_shape(scope, primary);
     let revision = g.mho_raw.revision;
     if g.hold {
-        return Some(Asked { hold: true, revision, ..unasked(g, shape) });
+        return Some(Asked { hold: true, revision, ..unasked(shape, g.mho_raw.average_software_trigger) });
     }
     // A next trial is no new request: it neither advances the generation (`sync`) nor stops a waiting capture.
     requested(g, shape).map(|a| {
@@ -229,7 +229,7 @@ fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogC
     })
 }
 
-fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
+fn unasked(shape: ff::AcquisitionShape, software_trigger: bool) -> Asked {
     Asked {
         hold: false,
         auto: false,
@@ -238,7 +238,7 @@ fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
         average_clear: 0,
         stamp: 0,
         revision: 0,
-        software_trigger: g.mho_raw.average_software_trigger,
+        software_trigger,
         vertical: None,
         others: [None; 4],
         shape,
@@ -249,13 +249,20 @@ fn unasked(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Asked {
 /// The request as the owner takes it, without STOP and the generation: each input's position in whole samples of its
 /// view (`requested_horizontal`), so that a position within the same sample is the same request.
 fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<Asked> {
+    effective(shape, g.want.as_ref()?, g.stamp, g.mho_raw.average_software_trigger)
+}
+
+/// Normalize either a published request or a proposed edit without changing the shared request.
+fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, software_trigger: bool) -> Option<Asked> {
     let primary = shape.trigger();
     let channel = primary.index();
     let grouped = shape.lanes() != 1;
-    let mut a = unasked(g, shape);
+    let mut a = unasked(shape, software_trigger);
     // Nothing is armed, a Single neither, before the screen holds the start's settings (`seed`): its earlier request
     // is its restored setup, not what it shows once the hand-over is seeded.
-    let w = g.want.as_ref().filter(|w| w.own_seeded)?;
+    if !w.own_seeded {
+        return None;
+    }
     if w.trig.pulse.is_some() && ((!grouped && w.trig.ch != channel + 1) || w.la.is_some()) {
         return None;
     }
@@ -294,7 +301,7 @@ fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<As
     };
     (a.auto, a.single, a.vertical) = (w.auto, w.single, Some(want(channel)?));
     if w.single {
-        a.stamp = g.stamp;
+        a.stamp = stamp;
     }
     a.holdoff = super::own_holdoff(w.holdoff);
     if w.processing.average_count().is_some() {
@@ -368,6 +375,15 @@ pub(super) fn sync(g: &mut crate::board::Shared) {
     }
     g.mho_raw.request = request;
     advance(g);
+}
+
+/// Whether the screen's `want`, with its software trigger flag, asks for the request the owner takes now
+/// (`requested`): a position within the same sample, or a band request the 1 GSa/s hold resolves to the same band, is
+/// no new request. False before the owner's first look, in STOP, and while no input's setting is asked for.
+pub(super) fn same_request(g: &crate::board::Shared, want: &crate::board::Want, software_trigger: bool) -> bool {
+    let Some(shape) = g.mho_raw.shape.filter(|_| !g.hold && !g.mho_raw.owner.ended()) else { return false };
+    let Some(now) = requested(g, shape) else { return false };
+    Some(now) == effective(shape, want, g.stamp, software_trigger)
 }
 
 /// A new generation of the request whatever it asks: a changed request (`sync`), the release of STOP (a new
@@ -1585,6 +1601,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod candidates;
+    mod effective;
     mod lifecycle;
     mod native_record;
     mod requests;
@@ -2633,12 +2650,17 @@ mod tests {
         assert!(!o.interleave_uncorrected());
         assert_eq!(writes(&b, 0x1574).last(), Some(&0x11));
 
-        let stream = oos_hal::dho::calfile::build(&[0; 3648], (2026, 12, 6, 12, 0, 0));
-        o.stray = StrayTable::from_stream(o.primary, &stream).map_err(|e| e.to_string());
+        valid_stray(&mut o);
         o.follow(&mut b, &out, high).unwrap();
         assert_eq!(o.view.rate, ff::SINGLE_HIGH_RATE);
         assert!(!o.interleave_uncorrected(), "a valid stream is not the no-file path");
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A valid Stray stream for `o`'s input: 1 GSa/s admitted.
+    fn valid_stray(o: &mut Own) {
+        let stream = oos_hal::dho::calfile::build(&[0; 3648], (2026, 12, 6, 12, 0, 0));
+        o.stray = oos_hal::mho::calfiles::StrayTable::from_stream(o.primary, &stream).map_err(|e| e.to_string());
     }
 
     // Break it catches: the screen's time base, depth or position not on the board before the next capture, written

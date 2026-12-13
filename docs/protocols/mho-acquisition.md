@@ -554,7 +554,20 @@ stored-reference or SIM session takes no live record and keeps the own path held
 the effective request from it with one function: the settings the owner would apply (the edge slope not for a pulse
 trigger), the sweep, the Single stamp, the Average clear and the position in whole samples of the requested view. At
 2 us/div and 1k points (20 ns a sample), -4.009 us is the same request as -4 us, so a waiting capture keeps waiting,
-and -4.02 us is a new one. Each change of the effective request, each release of STOP (also with the settings
+and -4.02 us is a new one. A settings edit (from the menu or the remote session) during a Single is compared the same
+way, against the request published for that Single: one that leaves the effective request as it is (such a position,
+or 20 MHz or Full picked while the 1 GSa/s hold acquires every input at 20 MHz) keeps the Single, its stamp, its
+generation and its `*OPC?`, and a capture waiting, in its read or queued completes it; a claimed counted Average
+Single keeps its shot. A real change starts the Single again with a new receipt, as does a new trigger source (also
+one the step puts back to the own path's input) or a change of the segments or of a zone (below), whatever the owner
+is asked; a command's change of these is compared at the command, so an `*OPC?` after it waits for the new Single,
+and a change back before the next step leaves the old capture out too. A claimed counted Average Single is cancelled
+by a real change. Only the Single the last step armed is kept: a Single given again (also in the same line as the
+edit), one left and entered again before the next step (`:RUN` and a setup key that sets Single), and a running Single
+the live screen gets back from a reference or SIM session are new Singles with their own receipts. An edit while such
+an arm waits for its step, also the step's own correction of a setting the own path does not take, is part of that
+arm: no second receipt or stamp.
+Each change of the effective request, each release of STOP (also with the settings
 unchanged) and CLEAR advance a generation and remove the queued frames of the old one. The owner arms with the
 generation of its request and checks it again in the lock that publishes each frame of a capture, including each
 frame of a batch and the stopped record behind the last; a frame of an older generation is not published, the rest

@@ -29,13 +29,14 @@ pub(super) struct Ledger {
     pub serial: u64,
     /// the number of the SINGLE capture armed last
     pub single: u64,
-    /// An explicit Single has its receipt but has not reached the acquisition step yet.
+    /// A Single armed explicitly or again after an edit has its receipt but has not reached the acquisition step yet:
+    /// that step publishes the settings as they are then, under a new stamp.
     #[cfg(oos_board = "mho")]
     pub single_before_step: bool,
-    /// The running own-path Single's stamp with the segments and zones it was armed with, after the step's
-    /// `Board::hold_to` (`Ui::mho_single_qualifiers_edited`).
+    /// The running own-path Single as the last step armed it, after its `Board::hold_to`
+    /// (`Ui::mho_single_qualifiers`).
     #[cfg(oos_board = "mho")]
-    pub single_qualifiers: Option<(u64, usize, Vec<crate::zone::Zone>)>,
+    pub single_qualifiers: Option<SingleQualifiers>,
     /// the receipts of the finished jobs, the latest 128
     pub completed: std::collections::VecDeque<OperationToken>,
     /// what the remote query being run found still to come for its record (`Ui::query_scope`)
@@ -54,15 +55,28 @@ impl Ledger {
     /// A SINGLE capture is armed: it gets the next number.
     pub fn arm_single(&mut self) {
         self.arm_single_for_edit();
+    }
+
+    pub fn arm_single_for_edit(&mut self) {
+        self.single = self.next();
         #[cfg(oos_board = "mho")]
         {
             self.single_before_step = true;
         }
     }
+}
 
-    pub fn arm_single_for_edit(&mut self) {
-        self.single = self.next();
-    }
+/// What identifies a running own-path Single besides the owner's request: its stamp and receipt, and what qualifies its
+/// candidates on the screen (the segments, the zones) or names its trigger (the source), which the owner's request of
+/// a single input does not carry.
+#[cfg(oos_board = "mho")]
+#[derive(Clone, PartialEq)]
+pub(super) struct SingleQualifiers {
+    pub stamp: u64,
+    pub receipt: u64,
+    pub segments: usize,
+    pub zones: Vec<crate::zone::Zone>,
+    pub source: (WaveId, Option<u8>),
 }
 
 /// Exact finite jobs at the barrier. Later captures never complete a cancelled job.
