@@ -457,7 +457,8 @@ than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).
 
 Average Single on the own path stops at the first readable result unless the applied acquisition matches a
-qualified counted cell. For a qualified cell, Single publishes only the final frame as
+qualified counted cell. For a qualified cell, Single shows `Average Single: k/A` in the top bar, shortening
+the label but keeping `k/A` when space is tight. It publishes only the final frame as
 **A updates** of the FPGA's recursive average. This does not imply equal shares or settled noise. After the owner
 accepts a counted shot, changing Averages or the live trigger source on the panel or over SCPI cancels it
 and leaves the scope in STOP. The cancelled shot cannot complete a pending `*OPC?`. Press Single or send

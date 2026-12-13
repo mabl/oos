@@ -641,6 +641,15 @@ impl Source {
     }
 
     #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_average_progress(&self, stamp: u64) -> Option<(u32, u32)> {
+        if let Source::Hw { shared, .. } = self {
+            let g = hw(shared);
+            return g.mho_raw.average_progress.filter(|p| p.0 == stamp).map(|(_, done, count)| (done, count));
+        }
+        None
+    }
+
+    #[cfg(oos_board = "mho")]
     pub(crate) fn mho_average_aborted(&self, stamp: u64) -> bool {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.average_abort == Some(stamp))
     }
