@@ -1141,9 +1141,12 @@ and output saturation. They do not distinguish a separate signed clamp before wa
 OOS's host model has not run on a scope.
 
 The HighRes choices use a windowed sinc with a symmetric 50 dB Dolph-Chebyshev
-window and a two-stage quantizer:
+window. HighRes and the two-tap adjacent mean use a two-stage quantizer:
 normalize at DC, round to ten-thousandths (nearest even), then rescale by the
-sum of those integers with a final floor. These
+sum of those integers with a final floor. The special-range reference shapes
+instead interpolate gains on a 64-knot grid, starting the stopband at a named
+zero knot. They use a 1024-point inverse with 31.5 samples of phase, then a
+symmetric Hamming window and a single floor after DC normalization. These
 constructions reproduce the reference quantization, including a small DC
 deficit. A reference is not permission to load a filter with insufficient
 accumulator headroom.
