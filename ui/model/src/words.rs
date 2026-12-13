@@ -43,10 +43,20 @@ pub fn num64(s: &str) -> Option<f64> {
 
 /// Rigol number format: 7 significant digits, two-digit exponent ("2.000000E-04").
 pub fn e(v: f64) -> String {
+    e_digits(v, 6)
+}
+
+/// `v` in the Rigol format of `e`, with more digits only where its 7 do not read back as `v` (`num`): at most 9, which
+/// every binary32 reads back from. For a binary32 setting whose reply is written back as it is.
+pub fn e_exact(v: f32) -> String {
+    (6..8).map(|d| e_digits(v as f64, d)).find(|s| num(s) == Some(v)).unwrap_or_else(|| e_digits(v as f64, 8))
+}
+
+fn e_digits(v: f64, decimals: usize) -> String {
     if !v.is_finite() {
         return "9.9E37".into();
     }
-    let s = format!("{:.6E}", v);
+    let s = format!("{:.*E}", decimals, v);
     match s.split_once('E') {
         Some((m, x)) => {
             let n: i32 = x.parse().unwrap_or(0);

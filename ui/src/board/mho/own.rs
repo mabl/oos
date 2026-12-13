@@ -109,7 +109,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     m.trig_coup = crate::model::TrigCoup::Dc;
     m.trig_nrej = false;
     m.holdoff = 0.0;
-    super::set_horizontal(m, &s.horizontal);
+    super::set_horizontal(m, &s.horizontal, super::own_shape(s.mask, channel));
     true
 }
 
@@ -1674,6 +1674,7 @@ mod tests {
     mod effective;
     mod lifecycle;
     mod native_record;
+    mod position;
     mod qualified;
     mod requests;
     mod stop;

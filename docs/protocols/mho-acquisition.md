@@ -709,6 +709,17 @@ to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us
 20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, as the stock system writes them for that setting.
 
+The screen holds its position in binary32 seconds, and the owner takes it in whole samples of the view, so the hold of
+a position beyond the record and the start's seed judge a binary32 by the position it reads back as. A binary32 does not
+reach every sample of a deep record: at 20 ms/div with 100M (2 ns a sample) the limit is ±99999.998 us, and the
+binary32 nearest it reads back as ±100000.002 us. The hold therefore takes the binary32 that reads back nearest the
+limit and within it (±99999.994 us there), the centre's side where two are as near (99999.990 us is held as
+99999.986 us, not 99999.994 us). The seed takes the binary32 that reads back as the start's position, or the nearest
+within the record where none does; the start and the hand-over refuse a position other than 0 today, so the seed of
+one is covered by host tests with synthetic starts only. `:TIMebase:OFFSet?` answers such a position with the digits
+that read back as it (`9.9999994E-02`, where the usual seven, `9.999999E-02`, are 99999.986 us), so its answer written
+back is the same request and keeps a pending Single and its `*OPC?` (the build's gap G-ACQ-71). Host tests only.
+
 **The unit's memory limit.** Below those caps a unit's profile can lower the deepest record per input: `mem.1ch`,
 `mem.2ch` and `mem.4ch` of [models.md](../models.md) section 4 (the logic analyser's keys play no part: the own path
 runs with it off), taken for the layout's wire lanes, so that three inputs take the four-lane limit

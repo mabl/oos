@@ -695,8 +695,14 @@ fn take_board_lock() -> Result<oos_hal::mho::lock::Lock, String> {
 /// The offset limits of the grid's scales at full bandwidth and with the 20 MHz limit (`first_frame::Book::offset_limits`).
 pub(super) type OffsetLimits = [Vec<(i64, Option<i64>)>; 2];
 
-/// The screen at the horizontal setting `h`: its time base's step, its depth's entry of the menu and its position.
-pub(super) fn set_horizontal(m: &mut Model, h: &oos_hal::mho::first_frame::Horizontal) {
+/// The screen at the horizontal setting `h` of `shape`: its time base's step, its depth's entry of the menu and its
+/// position, as the binary32 seconds that read back as `h`'s position or, where none does, the nearest within the
+/// record (`screen_delay`); a setting `shape` does not cover keeps the nearest binary32, for the screen's holds to judge.
+pub(super) fn set_horizontal(
+    m: &mut Model,
+    h: &oos_hal::mho::first_frame::Horizontal,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+) {
     use oos_hal::mho::first_frame as ff;
     if let Some(i) = crate::model::tscales().iter().position(|&t| ff::timebase_key(t as f64) == Some(h.timebase_fs)) {
         m.tscale = i;
@@ -704,7 +710,10 @@ pub(super) fn set_horizontal(m: &mut Model, h: &oos_hal::mho::first_frame::Horiz
     if let Some(i) = crate::model::mdepths().iter().position(|d| d.1 == h.depth as u64) {
         m.mdepth = i;
     }
-    m.delay = (h.delay_fs as f64 / 1e15) as f32;
+    m.delay = match shape.view(h, ff::Processing::Normal) {
+        Ok(v) => screen_delay(h.delay_fs, v.dt, v.delay_limit()),
+        Err(_) => (h.delay_fs as f64 / 1e15) as f32,
+    };
 }
 
 /// `delay_fs` to the nearest whole multiple of `dt` (half away from 0; a `dt` below 1 taken as 1), saturated: the
@@ -713,6 +722,49 @@ pub(super) fn whole_samples(delay_fs: i64, dt: i64) -> i64 {
     let (d, t) = (delay_fs as i128, dt.max(1) as i128);
     let n = (d.abs() + t / 2) / t * d.signum();
     (n * t).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// The position the own path takes from the screen's binary32 seconds `delay`: its femtoseconds as the request reads
+/// them (`Want::delay`, binary64 of the binary32), in whole sample periods of `dt` (`whole_samples`).
+fn screen_position(delay: f32, dt: i64) -> i64 {
+    whole_samples((f64::from(delay) * 1e15).round() as i64, dt)
+}
+
+/// The screen's binary32 seconds for the position `delay_fs` in a record of sample period `dt` whose positions lie
+/// within ±`limit` (`View::delay_limit`). Binary32 seconds do not reach every sample of a deep record, and the one
+/// nearest a whole-sample position can round to the next sample outward (20 ms/div, 100M: 99999.998 us is nearest
+/// 0.1000000015 s, read as 100000.002 us). So: the whole-sample position of `delay_fs` within ±`limit`; the binary32
+/// nearest it where that reads back as it; otherwise, of the two adjacent binary32 around it, the one that reads back
+/// within ±`limit` nearest it, the centre's side on a tie.
+pub(super) fn screen_delay(delay_fs: i64, dt: i64, limit: i64) -> f32 {
+    let limit = limit.max(0);
+    let target = whole_samples(delay_fs, dt).clamp(-limit, limit);
+    let at = |x: f32| screen_position(x, dt);
+    let nearest = (target as f64 / 1e15) as f32;
+    let (below, above) = match at(nearest).cmp(&target) {
+        std::cmp::Ordering::Equal => return nearest,
+        // The position is monotonic in the seconds: step to the first binary32 on the target's other side.
+        std::cmp::Ordering::Less => {
+            let mut above = nearest.next_up();
+            while at(above) < target {
+                above = above.next_up();
+            }
+            (above.next_down(), above)
+        }
+        std::cmp::Ordering::Greater => {
+            let mut below = nearest.next_down();
+            while at(below) > target {
+                below = below.next_down();
+            }
+            (below, below.next_up())
+        }
+    };
+    [below, above]
+        .into_iter()
+        .filter(|&x| at(x).abs() <= limit)
+        .min_by_key(|&x| ((at(x) - target).unsigned_abs(), at(x).unsigned_abs()))
+        // Two adjacent binary32 cannot both read back outside ±`limit` on either side of a target within it.
+        .unwrap_or(0.0)
 }
 
 /// The screen's CH4 at the scale `nv` (nV/div at the input): the 1-2-5 step at or below it and the fine factor to it,
@@ -931,9 +983,9 @@ fn own_target_within(
     hold_inputs(m, limits, active, high, &mut pin);
     if let Some(v) = at(m.tscale) {
         let limit = v.delay_limit();
-        let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
+        let delay = screen_position(m.delay, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
-            m.delay = (limit as f64 / 1e15) as f32 * m.delay.signum();
+            m.delay = screen_delay(delay, v.dt, limit);
         }
     }
     let processing = own_processing(m);
