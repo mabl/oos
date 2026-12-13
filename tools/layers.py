@@ -87,7 +87,7 @@ OWN_FOLDER = ("main", "lib", "mod")  # files that are the module of their folder
 UI_LAYERS = (
     ("base", "ui-base-up", "",
      "base64 bootcard clock clockfloor drm ethlink font gadget gfx hid hostname json layout mdns net net6 netacl pacing"
-     " placement remote report scanout shots shutdown sntp ssh stages sysconf system usbtmc vpu"),
+     " placement remote report retirement scanout shots shutdown sntp ssh stages sysconf system usbtmc vpu"),
     ("model", "ui-model-up", "base", "decode logic math model words zone"),
     ("settings", "ui-settings-up", "base model", "settings"),
     ("board", "ui-board-up", "base model", "board"),
@@ -97,7 +97,7 @@ UI_LAYERS = (
     ("screen", "ui-screen-up", "base model settings board signal store", "ui"),
     ("command", "ui-command-up", "base model settings board signal store screen", "cmd scpi site"),
     ("transport", "ui-transport-skip", "base command", "announce hislip http vxi11"),
-    ("main", None, None, "gpu input"),
+    ("main", None, None, "gpu input script"),
 )
 WIRING = UI_LAYERS[-1][0]
 UNPLACED = "ui-unplaced"  # the count of the files whose module has no row
