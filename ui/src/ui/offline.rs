@@ -252,14 +252,31 @@ impl Ui {
     /// the board's (G-ACQ-69). The own path withdraws the shared frame's numbers with each new generation, so a Single
     /// cancelled over the held record left it without numbers; and a frame published in the current generation is not
     /// a record the screen accepted: one in the queue at the STOP, one the zones refused, a counted result left out.
+    /// A record of the history viewed has no frame (the history drops it): it is stated as the rate and depth kept
+    /// with it when it was taken (G-ACQ-72).
     /// None (no say) while running, where the latest frame of the request is stated, in a stored-reference or SIM
     /// session, and on every other path.
     pub(super) fn held_rate_depth(&self) -> Option<Option<(f64, usize)>> {
         #[cfg(oos_board = "mho")]
         if self.m.run == RunState::Stop && !self.record_mode() && self.src.mho_own() {
-            let raw = self.last[0].as_ref().and_then(|r| r.raw.as_ref());
-            return Some(raw.and_then(|raw| crate::wave::frame_rate_depth(&raw.frame)));
+            let shown = self.last[0].as_ref();
+            return Some(match shown.and_then(|r| r.raw.as_ref()) {
+                Some(raw) => crate::wave::frame_rate_depth(&raw.frame),
+                None => shown.and(self.history.viewed_acq()),
+            });
         }
+        None
+    }
+
+    /// The sample rate and points per channel a live record of the MHO's own path was taken at, from its frame
+    /// (`wave::frame_rate_depth`), kept with its history entry (G-ACQ-72); None on every other path and in a
+    /// stored-reference or SIM session.
+    pub(super) fn own_record_rate_depth(&self, rec: &Record) -> Option<(f64, usize)> {
+        #[cfg(oos_board = "mho")]
+        if !self.record_mode() && self.src.mho_own() {
+            return rec.raw.as_ref().and_then(|raw| crate::wave::frame_rate_depth(&raw.frame));
+        }
+        let _ = rec;
         None
     }
 

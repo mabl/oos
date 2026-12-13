@@ -62,9 +62,38 @@ pub(super) fn drawn_by_workers(rec: Option<&Record>) -> Option<u64> {
 /// or as many as the segments of a software segmented recording when that is more (`step_commit`).
 #[derive(Default)]
 pub(super) struct History {
-    pub recs: std::collections::VecDeque<Record>,
+    pub recs: std::collections::VecDeque<HistoryEntry>,
     /// position in `recs` while viewing it (None = live)
     pub pos: Option<usize>,
+}
+
+/// A record of the history, kept without its frame, and the sample rate and points per channel it was taken at where
+/// it is a live record of the MHO's own path (`Ui::own_record_rate_depth`): its points are those of the screen's
+/// projection, not the acquisition's (G-ACQ-72).
+pub(super) struct HistoryEntry {
+    pub rec: Record,
+    #[cfg(oos_board = "mho")]
+    acq: Option<(f64, usize)>,
+}
+
+impl HistoryEntry {
+    pub fn new(rec: Record, acq: Option<(f64, usize)>) -> Self {
+        #[cfg(not(oos_board = "mho"))]
+        let _ = acq;
+        Self {
+            rec,
+            #[cfg(oos_board = "mho")]
+            acq,
+        }
+    }
+}
+
+impl History {
+    /// The rate and depth the record viewed was taken at; None while live or for a record without them.
+    #[cfg(oos_board = "mho")]
+    pub fn viewed_acq(&self) -> Option<(f64, usize)> {
+        self.recs.get(self.pos?)?.acq
+    }
 }
 
 /// Segmented recording (ADR 0062): the records since the acquisition started (in software); for hardware segments the
@@ -460,7 +489,7 @@ impl Ui {
         let cur = self.history.pos.unwrap_or(n - 1) as i32;
         let i = if d == 0 { n as i32 - 1 } else { (cur + d).clamp(0, n as i32 - 1) } as usize;
         self.history.pos = Some(i);
-        self.last[0] = Some(self.history.recs[i].clone());
+        self.last[0] = Some(self.history.recs[i].rec.clone());
         self.measure_last();
         self.toast(&format!("History {}/{}", i + 1, n));
     }

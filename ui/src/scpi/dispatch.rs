@@ -98,6 +98,9 @@ impl Scpi {
                 if nodes.len() == 1 && kw(nodes[0], "STOP") {
                     ui.own_stop(was_running);
                 }
+                if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) {
+                    ui.live_run_accepted();
+                }
                 #[cfg(any(target_os = "linux", test))]
                 if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) && ui.m.run == RunState::Run {
                     ui.memory_run_requested();
@@ -229,6 +232,9 @@ impl Scpi {
                 None
             };
             if command.is_some_and(|command| ui.mixed_bus_command(command)) {
+                if command != Some(0) {
+                    ui.live_run_accepted();
+                }
                 #[cfg(any(target_os = "linux", test))]
                 if command != Some(0) && ui.m.run == RunState::Run {
                     ui.memory_run_requested();

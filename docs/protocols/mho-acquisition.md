@@ -602,11 +602,18 @@ unit's memory limit the screen holds it to), position and acquisition mode in th
 it, not the model's stock-system choice, which differs at many settings (CH1 and CH4 at 200 us/div: 4 MSa/s for
 5 MSa/s at 10k points, 400 MSa/s and 800k for Auto's 500 MSa/s and 1M; G-ACQ-70, host test only). The Acquire menu's
 alias warning takes the same preview, against the layout's ADC rate (4, 2 or 1 GSa/s for one, two or more lanes),
-and none in Peak, also Peak as the holds leave it. STOP itself is no new generation: an edge capture read while STOP
-stays held is
-published for its final request, while a pulse or Average capture read across it is not, as before. A held owner
-answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
-stopped page read are still current after it.
+and none in Peak, also Peak as the holds leave it.
+
+History keeps the rate and depth of each own-path record alongside the points drawn on the screen. It drops the
+native frame. At 200 us/div the screen can show 3600 points from a 10k record. Playback reports 10k. The depth menu
+shows the requested depth and adds the held depth when it is smaller. CLEAR, an accepted live RUN or Single, or a
+screen step that finds acquisition running ends playback. Even `:RUN;:STOP` in one line returns to the preview
+when no new record arrives (G-ACQ-72, host test only).
+
+STOP itself is no new generation: an edge capture read while STOP stays held is published for its final request,
+while a pulse or Average capture read across it is not, as before. A held owner answers a final-frame request and
+withdraws the request only if the hold and the final request it saw before a stopped page read are still current after
+it.
 
 **An explicit STOP with nothing shown.** A screen started in STOP takes its first record. An explicit STOP (the
 RUN/STOP key or `:STOP`) given while the own path shows no record is a different case: at the command the screen

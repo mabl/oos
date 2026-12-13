@@ -925,6 +925,108 @@ fn a_query_in_the_editing_line_states_the_held_request() {
     assert_eq!(s.ui.alias_above(), v.1, "Peak as the holds leave it");
 }
 
+/// How a playback of the history is left.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    /// CLEAR over it
+    Clear,
+    /// `:RUN` and `:STOP` in separate steps
+    RunThenStop,
+    /// `:RUN;:STOP` in one command line, before any step sees the RUN
+    RunStopLine,
+    /// entered while running (NAV_BACK) and left by the RUN/STOP key before the next step, which sees no start
+    RunKeyUnseen,
+    /// as `RunKeyUnseen`, by `:RUN`
+    RunCommandUnseen,
+    /// as `RunKeyUnseen`, by Force, which starts acquisition without the RUN path
+    ForceUnseen,
+}
+
+/// The screen and the owner after a completed Single of 10k at 200 us/div, CLEAR and 100 us/div; running again when
+/// `running`. The new request takes 10k at 10 MSa/s.
+fn after_a_single(running: bool) -> Rc<RefCell<Screen>> {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+    let out: HwShared = Default::default();
+    let s = screen(&out, Kind::Edge, false);
+    let mut o = owner(Kind::Edge);
+    let mut b = Board { ready: 1, ..Default::default() };
+    s.borrow_mut().edit(":SINGLE");
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    {
+        let mut screen = s.borrow_mut();
+        screen.ui.step(0.02);
+        screen.ui.step(0.02);
+        assert_eq!((screen.ui.m.run, screen.ui.counts.records), (RunState::Stop, 1));
+        assert_eq!(stated_rate_depth(&mut screen), ((5e6, 10_000), (5e6, 10_000)), "the Single held");
+        screen.edit(":CLEar");
+        assert_eq!(screen.lit(), (0, 0), "cleared");
+        screen.edit(":TIM:SCAL 1e-4");
+        if running {
+            screen.edit(":RUN");
+            assert_eq!(screen.ui.m.run, RunState::Run);
+        }
+    }
+    s
+}
+
+// Break it catches (G-ACQ-72): a record of the history played back in STOP stated at the request's preview (the
+// history keeps no frame), or at its projection on the screen (1.80 MSa/s and 3600), instead of the rate and depth it
+// was taken at; the depth menu not marking the held depth below a deeper request. And the kept numbers outliving the
+// playback: after CLEAR, after a RUN in the same command line as the STOP, or after a RUN given between two running
+// steps around NAV_BACK, which no step sees as a start, each followed by STOP without a new record.
+#[test]
+fn a_history_record_states_the_rate_and_depth_it_was_taken_at() {
+    let taken = (5e6, 10_000);
+    for leave in [
+        Leave::Clear,
+        Leave::RunThenStop,
+        Leave::RunStopLine,
+        Leave::RunKeyUnseen,
+        Leave::RunCommandUnseen,
+        Leave::ForceUnseen,
+    ] {
+        let unseen = matches!(leave, Leave::RunKeyUnseen | Leave::RunCommandUnseen | Leave::ForceUnseen);
+        let s = after_a_single(unseen);
+        let preview = (10e6, 10_000);
+        let mut screen = s.borrow_mut();
+        if !unseen {
+            assert_eq!(stated_rate_depth(&mut screen), (preview, preview), "{leave:?}: nothing held");
+        }
+        screen.ui.panel_key(crate::ui::key::NAV_BACK);
+        assert_eq!(screen.ui.m.run, RunState::Stop, "{leave:?}: playback stops");
+        assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "{leave:?}: the history record as taken");
+        match leave {
+            Leave::Clear => screen.edit(":CLEar"),
+            Leave::RunThenStop => {
+                screen.edit(":RUN");
+                screen.edit(":STOP");
+            }
+            Leave::RunStopLine => screen.edit(":RUN;:STOP"),
+            Leave::RunKeyUnseen | Leave::RunCommandUnseen | Leave::ForceUnseen => {
+                match leave {
+                    Leave::RunKeyUnseen => screen.ui.panel_key(crate::ui::key::RUNSTOP),
+                    Leave::RunCommandUnseen => screen.scpi_line(":RUN"),
+                    _ => screen.ui.panel_key(crate::ui::key::FORCE),
+                }
+                assert_eq!(screen.ui.m.run, RunState::Run, "{leave:?}");
+                screen.ui.step(0.02);
+                screen.edit(":STOP");
+            }
+        }
+        screen.ui.step(0.02);
+        assert_eq!((screen.ui.m.run, screen.ui.counts.records), (RunState::Stop, 1), "{leave:?}: no new record");
+        assert_eq!(stated_rate_depth(&mut screen), (preview, preview), "{leave:?}: left, the preview");
+    }
+    // the depth menu names the request and marks only a held depth below it
+    let s = after_a_single(false);
+    let mut screen = s.borrow_mut();
+    screen.ui.panel_key(crate::ui::key::NAV_BACK);
+    assert_eq!(screen.ui.depth_shown(), "10k", "the request's depth, as held");
+    screen.edit(":ACQ:MDEP 100k");
+    assert_eq!(stated_rate_depth(&mut screen), (taken, taken), "a deeper request over the playback");
+    assert_eq!(screen.ui.depth_shown(), "100k -> 10k");
+}
+
 // Break it catches: an unseeded wait mistaken for the acknowledgement of a later STOP, or seeding releasing it.
 #[test]
 fn an_empty_stop_before_the_screen_is_seeded_holds_the_owner() {

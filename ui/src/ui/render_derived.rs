@@ -126,7 +126,7 @@ impl Ui {
 
     pub(super) fn ff_save(&mut self) {
         let recs: Vec<Record> = if !self.history.recs.is_empty() {
-            self.history.recs.iter().cloned().collect()
+            self.history.recs.iter().map(|e| e.rec.clone()).collect()
         } else if let Some(rec) = self.last[0].as_ref() {
             vec![rec.clone()]
         } else {
@@ -148,10 +148,10 @@ impl Ui {
         };
         match crate::store::parse_ff(&data) {
             Ok(recs) if !recs.is_empty() => {
-                self.history.recs = recs.into();
+                self.history.recs = recs.into_iter().map(|rec| super::records::HistoryEntry::new(rec, None)).collect();
                 let n = self.history.recs.len();
                 self.history.pos = Some(n - 1);
-                self.last[0] = Some(self.history.recs[n - 1].clone());
+                self.last[0] = Some(self.history.recs[n - 1].rec.clone());
                 self.m.run = RunState::Stop;
                 self.measure_last();
                 self.toast(&format!("Loaded {} frames from {}", n, crate::store::file_name(&p)));
