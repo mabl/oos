@@ -146,7 +146,8 @@ fn channel_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
         }
         kv(&p("offset"), ch.offset.to_string());
         kv(&p("coupling"), name(ch.coupling));
-        crate::settings::write(&crate::settings::channel::BW, m, c, kv);
+        let (key, bw) = crate::settings::channel::bw_line(m, c);
+        kv(&key, bw);
         kv(&p("probe"), ch.probe.to_string());
         crate::settings::write(&crate::settings::channel::INVERT, m, c, kv);
     }

@@ -493,6 +493,8 @@ impl Ui {
                 self.toast("Auto set-up: no steady period");
             }
         }
+        // the board holds the result before this step publishes it (`step_guards` held the search's setting)
+        self.hold_to_board();
         self.dirty_map = true;
         self.mark_changed();
     }
@@ -565,6 +567,33 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches (G-ACQ-59): an auto set-up whose result is 1 GSa/s, after a search below it, published for a
+    // step with each input's request instead of the 20 MHz hold, and the request published again when the hold came.
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn an_autoset_ending_at_1_gsas_publishes_the_held_band() {
+        use crate::ui::mho_band_tests::{published_mhz, screen};
+        for i in 0..NCH {
+            let (mut ui, shared, ..) = screen(i);
+            ui.auto_start();
+            ui.step(0.02);
+            assert!(!ui.m.bw_held, "the search below 1 GSa/s");
+            let mut a = ui.auto.run.take().unwrap();
+            (a.stage, a.plan, a.since) = (Stage::Search(0), vec![(1e-6, 10_000)], f64::NEG_INFINITY);
+            (a.want[i], a.period[i], a.lv[i], a.full[i]) = (true, Some(3e-6), (-0.5, 0.5), 1.0);
+            ui.auto.run = Some(a);
+            ui.step(0.02);
+            assert!(ui.auto.run.is_none(), "ended in that step");
+            assert_eq!((tscales()[ui.m.tscale], mdepths()[ui.m.mdepth].1), (1e-6, 10_000), "CH{}", i + 1);
+            assert_eq!((ui.m.ch[i].bw, ui.m.bw_held), (BW_AUTO, true));
+            let revision = shared.lock().unwrap().mho_raw.revision;
+            assert_eq!(published_mhz(&shared), 20, "CH{}: the first publication", i + 1);
+            assert_eq!(crate::settings::channel::BW[0].query(&ui.m, i), "20M");
+            ui.step(0.02);
+            assert_eq!(shared.lock().unwrap().mho_raw.revision, revision, "CH{}: no second request", i + 1);
+        }
+    }
 
     #[test]
     fn reference_autoset_reuses_samples_and_recenters_a_record_away_from_zero() {

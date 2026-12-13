@@ -233,6 +233,16 @@ impl Model {
         }
     }
 
+    /// The bandwidth limit channel `c` acquires with, index into BWS: 20 MHz while the board holds every input there
+    /// (`bw_held`), else the requested `ch[c].bw`. The menu, the channel card and the query show it.
+    pub fn effective_bw(&self, c: usize) -> usize {
+        if self.bw_held {
+            BW_20M
+        } else {
+            self.ch[c].bw
+        }
+    }
+
     /// Unit of channel `c`.
     pub fn unit(&self, c: usize) -> &'static str {
         self.ch[c.min(NCH - 1)].unit.name()

@@ -533,6 +533,16 @@ impl Ui {
         self.m.clamp_offsets();
     }
 
+    /// A board that applies only some settings puts the others back and says which (`Board::hold_to`).
+    pub(super) fn hold_to_board(&mut self) {
+        if self.src.is_hw() {
+            if let Some(why) = board().hold_to(&mut self.m) {
+                self.mark_changed();
+                self.toast(&why);
+            }
+        }
+    }
+
     /// Trigger level changes, SINGLE arming, the channels of the platform and the sources that point at them.
     fn step_guards(&mut self) {
         if (self.m.trig_level, self.m.trig_level2) != self.seen.level {
@@ -566,13 +576,7 @@ impl Ui {
             self.m.run = RunState::Stop;
             self.toast("Average Single ended without a result; press Single to start again");
         }
-        // a board that applies only some settings puts the others back and says which (`Board::hold_to`)
-        if self.src.is_hw() {
-            if let Some(why) = board().hold_to(&mut self.m) {
-                self.mark_changed();
-                self.toast(&why);
-            }
-        }
+        self.hold_to_board();
         #[cfg(oos_board = "mho")]
         {
             self.ops.single_before_step = false;

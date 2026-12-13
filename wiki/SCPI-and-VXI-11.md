@@ -134,7 +134,7 @@ print(scope.query('*IDN?'))
 | `:CHANnel<n>:OFFSet[?]` | volts, within the range of the scale |
 | `:CHANnel<n>:POSition[?]` | divisions |
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |
-| `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu |
+| `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu; the MHO900 at 1 GSa/s answers `20M` and keeps a setting for afterwards |
 | `:CHANnel<n>:PROBe[?]` | attenuation factor |
 | `:CHANnel<n>:CLIPping?` | `1` while the channel is on and its record reaches an end of the converter's range, else `0`; `0` in record mode and without a range (demo, replay); query only |
 | `:CHANnel<n>:INVert[?]`, `:VERNier[?]` | on/off |

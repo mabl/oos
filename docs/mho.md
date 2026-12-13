@@ -452,6 +452,12 @@ scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. T
 Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
 three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply.
 Change the mask by starting again: the screen restores live mask changes with a toast.
+At 1 GSa/s (one input, Normal, an edge trigger) every input acquires with the 20 MHz limit: the channel cards, the
+menu and `:CHANnel<n>:BWLimit?` show 20 MHz. The offset and the trigger level are checked against the 20 MHz limits.
+The limit each input asked for, inactive inputs included, stays its setting: a saved setup keeps it, and it applies
+again below 1 GSa/s. A limit picked at 1 GSa/s, 20 MHz too, is kept for afterwards. A wider request is named when
+1 GSa/s starts, not again after a recall during it; an auto set-up that ends at 1 GSa/s is held before its setting is
+published.
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).
