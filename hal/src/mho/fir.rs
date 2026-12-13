@@ -7,6 +7,7 @@ pub mod construction;
 pub mod design;
 mod generated;
 pub mod plan;
+pub mod readout;
 pub mod selection;
 pub mod support;
 

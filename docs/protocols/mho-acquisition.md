@@ -1394,6 +1394,19 @@ tests cover the constant lattice; a stopped-record A/B and verified
 restoration on each waveform path are required before these choices can be
 offered on the scope.
 
+The host `SplitReadout` models one held candidate readout. The bank gain
+and offset would be `G = 512`, `O = 16384`, which maps each even code to
+`32768 + q / 2` if no clamp acts before waveform gain. The model
+restores the code with the input's written gain and signed offset words
+and one floor. The words are not replaced by an ideal origin. Codes are
+accepted only within the extremes of the design's taps on the input lattice:
+`[-59008, 58994]` for ordinary 350 MHz and `[-58576, 58564]` for special
+500 MHz. Both lie inside the output word. `NormalPlan::split_readout`
+returns this candidate only for a sampled input that uploads a split
+design. Nothing writes these words. Clipping before gain, compression,
+Average and the record ends are not modelled. A word altered by any of
+them cannot be inverted.
+
 #### Normal FIR selection
 
 The host map returns the effective analogue triplet and vertical
