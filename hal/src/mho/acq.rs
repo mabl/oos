@@ -211,6 +211,16 @@ pub mod afe {
         })
     }
 
+    /// The front ends' overload inputs, CH1 first: GPIO4_D5 to GPIO4_D2, offsets 29 to 26 of GPIO4. **Assumed**: as
+    /// the stock software associates them with the channels; the mapping is not verified electrically. The stock
+    /// software asks for them to be sampled every `OVERLOAD_SAMPLE_US` and reacts to a fall from high to low. Not
+    /// known: their level at 1 MOhm, the delay from an overload to a fall, whether a level shows an input safe
+    /// (protocols/mho-acquisition.md, section 8.1). OOS only reads them, by these names in its device tree.
+    pub const OVERLOAD: [u32; 4] = [157, 156, 155, 154];
+    pub const OVERLOAD_NAMES: [&str; 4] =
+        ["afe_overload_ch1", "afe_overload_ch2", "afe_overload_ch3", "afe_overload_ch4"];
+    pub const OVERLOAD_SAMPLE_US: u64 = 100;
+
     /// Bits of a write frame, sent MSB first: the driver sets the data line, then the clock low and high, so a bit is
     /// valid at the rising edge.
     pub const FRAME_BITS: u32 = 24;
@@ -390,6 +400,30 @@ mod tests {
         }
     }
 
+    /// The names of bank `bank`'s lines in the device tree, offset 0 first.
+    fn line_names(dts: &str, bank: u32) -> Vec<&str> {
+        let node = &dts[dts.find(&format!("&gpio{} {{", bank)).expect("the bank's node")..];
+        let list = &node[node.find("gpio-line-names").expect("its line names")..];
+        list[..list.find(';').expect("the list's end")].split('"').skip(1).step_by(2).collect()
+    }
+
+    // Break it catches: an overload input named at the wrong offset or for the wrong channel, or named twice
+    #[test]
+    fn overload_inputs_are_named_at_their_offsets() {
+        let dts = include_str!("../../../kernel/dts/rk3399-rigol-mho900.dts");
+        let gpio4 = line_names(dts, 4);
+        assert_eq!(gpio4.len(), 32);
+        // GPIO4_D5 (CH1) down to GPIO4_D2 (CH4): bank 4, port D (offset 24), pins 5 to 2
+        assert_eq!(afe::OVERLOAD, [5, 4, 3, 2].map(|pin| 4 * 32 + 24 + pin));
+        for (ch, (&gpio, name)) in afe::OVERLOAD.iter().zip(afe::OVERLOAD_NAMES).enumerate() {
+            assert_eq!(name, format!("afe_overload_ch{}", ch + 1));
+            assert_eq!(gpio4[(gpio - 4 * 32) as usize], name, "gpio {}", gpio);
+            assert_eq!(dts.matches(&format!("\"{}\"", name)).count(), 1, "{} named once", name);
+        }
+        assert_eq!(&gpio4[26..30], ["afe_overload_ch4", "afe_overload_ch3", "afe_overload_ch2", "afe_overload_ch1"]);
+        assert_eq!(afe::OVERLOAD_SAMPLE_US, 100);
+    }
+
     #[test]
     fn a_front_end_frame_is_address_then_data() {
         // MHO934 --afe: CH1's offset at -0.3 V and DC coupling at 1 V/div, as sent on the bus
@@ -406,8 +440,8 @@ mod tests {
         assert_eq!((value(0x0c40ff), value(0x0440ff)), (0x0c40, 0x0440));
         assert_eq!((0x0c40 & afe::STATUS_FIFTY, 0x0440 & afe::STATUS_FIFTY), (afe::STATUS_FIFTY, 0));
         assert_eq!(0x0440 & afe::STATUS_BEFORE_SET_UP, afe::STATUS_BEFORE_SET_UP);
-        let mut lines: Vec<u32> =
-            afe::CS.iter().chain(&afe::SELECT_A).chain(&afe::SELECT_B).chain(&afe::SELECT_C).copied().collect();
+        let named = afe::CS.iter().chain(&afe::SELECT_A).chain(&afe::SELECT_B).chain(&afe::SELECT_C);
+        let mut lines: Vec<u32> = named.chain(&afe::OVERLOAD).copied().collect();
         lines.extend([afe::SCLK, afe::MOSI, afe::MISO]);
         let n = lines.len();
         lines.sort_unstable();

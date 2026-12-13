@@ -1747,6 +1747,20 @@ nothing of it driven by OOS:
 - 0x4008 changes between two values while nothing is changed (0x08805181 and 0xc880b1a1 at 1 us/div): it holds state
   bits besides the channel mask, so `--map` lists it at steps that do not touch it.
 
+### 8.1 The front ends' overload inputs
+
+Four GPIO inputs, GPIO4_D2 to GPIO4_D5 (gpio 154 to 157, offsets 26 to 29 of GPIO4), one per channel: OOS's device
+tree names them `afe_overload_ch4`, `afe_overload_ch3`, `afe_overload_ch2` and `afe_overload_ch1` in that order
+(`acq::afe::OVERLOAD`). **Assumed**: the channel of each line is the one the stock software associates with it (the
+front-end overload inputs of section 1, step 11); the mapping is not verified electrically, no unit has had a line read
+while one input was driven into overload. The stock software asks for the lines to be sampled every 100 us and reacts
+to a fall from high to low.
+
+Not known: a line's level while its input is at 1 MOhm and not overloaded, the delay from an overload at the input to
+the line's fall, whether the 100 us are met, and whether any level shows that an input is safe. So no level of these
+lines is taken as protection or as a proof of safety, and no deadline is derived from the 100 us. OOS does not read
+them yet.
+
 ## 9. Open at the bench
 
 - the LMK04826 settings (what each register of the unit's table sets) and the ADC register set and masks (sections 1

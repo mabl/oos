@@ -161,12 +161,15 @@
 		"", "", "afe_sel_a_ch4", "afe_sel_b_ch4", "afe_sel_c_ch4", "afe_sel_a_ch3", "afe_sel_b_ch3", "afe_sel_c_ch3";
 };
 
+/* and the front ends' overload inputs, CH4 to CH1 on GPIO4_D2..D5, as the stock software associates them; the
+ * mapping is not verified electrically (protocols/mho-acquisition.md, section 8.1) */
 &gpio4 {
 	gpio-line-names =
 		"", "afe_sel_a_ch2", "afe_sel_b_ch2", "afe_sel_c_ch2", "", "", "", "",
 		"", "", "", "", "", "", "", "",
 		"", "", "", "", "", "afe_sel_a_ch1", "", "",
-		"afe_sel_b_ch1", "afe_sel_c_ch1", "", "", "", "", "", "";
+		"afe_sel_b_ch1", "afe_sel_c_ch1", "afe_overload_ch4", "afe_overload_ch3",
+		"afe_overload_ch2", "afe_overload_ch1", "", "";
 	/delete-node/ fan-power-hog;
 };
 
