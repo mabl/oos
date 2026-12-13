@@ -959,6 +959,21 @@ impl Scpi {
         arg: &str,
     ) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
+        #[cfg(oos_board = "mho")]
+        if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "HRESolution") && kw(nodes[2], "PROFile") {
+            if !src.is_hw() || !crate::board::mho::own_seeded() || m.acq != crate::model::AcqMode::HiRes {
+                return self.refused("Select High res on the MHO900 own path first");
+            }
+            if query {
+                return Some(t(if m.mho_hires_eight { "8" } else { "6" }));
+            }
+            match arg.trim() {
+                "6" => m.mho_hires_eight = false,
+                "8" => m.mho_hires_eight = true,
+                _ => return self.refused(arg),
+            }
+            return Some(None);
+        }
         if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "ULTRa") && kw(nodes[2], "MAXFrame") {
             if query {
                 return Some(t(&m.segments.to_string()));

@@ -575,14 +575,15 @@ impl Own {
         if let Some(other) = &self.other {
             scales[ff::CHANNEL] = Some(scale(other.settings, other.probe));
         }
-        lock(out).mho_raw.record = (v.peak() || v.depth > 1_000_000).then_some(retained::Record {
-            seq: self.seq,
-            slot,
-            depth: v.depth,
-            dt: v.dt as f64 / 1e15,
-            t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
-            scale: scales,
-        });
+        lock(out).mho_raw.record = (v.peak() || (v.processing == ff::Processing::Normal && v.depth > 1_000_000))
+            .then_some(retained::Record {
+                seq: self.seq,
+                slot,
+                depth: v.depth,
+                dt: v.dt as f64 / 1e15,
+                t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
+                scale: scales,
+            });
     }
 
     fn serve_page(&mut self, io: &mut impl ff::Io, out: &HwShared) -> Result<(), String> {

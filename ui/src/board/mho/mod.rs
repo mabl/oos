@@ -95,6 +95,7 @@ pub const OWN_ARG: &str = "--mho-own";
 /// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
 /// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
 static HELD_TSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static HELD_ACQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AcqMode::Normal as u8);
 /// Last accepted holdoff in the screen's units (f32 seconds).
 static HELD_HOLDOFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -221,6 +222,7 @@ impl Board for Mho {
         #[cfg(target_os = "linux")]
         if own::seed(&own::START, m) {
             HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
+            HELD_ACQ.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
@@ -232,6 +234,9 @@ impl Board for Mho {
         let pair = own::PAIR.load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(target_os = "linux"))]
         let pair = false;
+        if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed) {
+            own_mode_entry(m);
+        }
         #[cfg(target_os = "linux")]
         let mut back = own_target_from(
             m,
@@ -250,9 +255,10 @@ impl Board for Mho {
             }
         }
         HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
+        HELD_ACQ.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             format!(
-                "MHO900: own start on {} (1 MOhm, Normal acquisition, up to 500 MSa/s); not applied: {}",
+                "MHO900: own start on {} (1 MOhm, up to 500 MSa/s); not applied: {}",
                 if pair { "CH1+CH4".to_string() } else { format!("CH{} alone", channel + 1) },
                 back.join(", ")
             )
@@ -438,7 +444,7 @@ impl Board for Mho {
 }
 
 /// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
-fn own_seeded() -> bool {
+pub(crate) fn own_seeded() -> bool {
     #[cfg(target_os = "linux")]
     return own::SEEDED.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(target_os = "linux"))]
@@ -612,13 +618,23 @@ fn own_target_from(
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
     }
+    if pin(m.segments != 0 && m.acq == AcqMode::HiRes, "segmented acquisition") {
+        m.segments = 0;
+    }
     back
 }
 
+fn own_mode_entry(m: &mut Model) {
+    if m.acq == AcqMode::HiRes && m.mdepth == 0 {
+        m.mdepth = crate::model::mdepths().iter().position(|d| d.1 == 1000).unwrap_or(0);
+    }
+}
+
 fn own_processing(m: &Model) -> oos_hal::mho::first_frame::Processing {
-    use oos_hal::mho::first_frame::Processing;
+    use oos_hal::mho::first_frame::{HighRes, Processing};
     match m.acq {
         AcqMode::Peak => Processing::Peak,
+        AcqMode::HiRes => Processing::HighRes(if m.mho_hires_eight { HighRes::Eight } else { HighRes::Six }),
         _ => Processing::Normal,
     }
 }
@@ -823,6 +839,22 @@ mod tests {
         assert_eq!(m.acq, AcqMode::Peak);
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
+    }
+
+    #[test]
+    fn high_res_entry_from_auto_uses_1k_and_keeps_both_profiles() {
+        use oos_hal::mho::first_frame::{HighRes, Processing};
+        let mut m = Model::default();
+        own_target(&mut m, None);
+        m.mdepth = 0;
+        m.acq = AcqMode::HiRes;
+        own_mode_entry(&mut m);
+        assert_eq!(crate::model::mdepths()[m.mdepth].1, 1000);
+        for (eight, profile) in [(false, HighRes::Six), (true, HighRes::Eight)] {
+            m.mho_hires_eight = eight;
+            assert!(!own_target(&mut m, None).contains(&"the acquisition mode"));
+            assert_eq!(own_processing(&m), Processing::HighRes(profile));
+        }
     }
 
     #[test]

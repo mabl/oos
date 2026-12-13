@@ -262,6 +262,7 @@ pub enum Processing {
     #[default]
     Normal,
     Peak,
+    HighRes(HighRes),
 }
 
 /// The view of a horizontal setting `h`, as the stock preparation computes it: the rate and sample period; the screen

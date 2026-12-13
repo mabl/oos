@@ -96,6 +96,7 @@ scpi $S/scpi-answers.txt :CHANnel1:BIAS?
 scpi $S/scpi-answers.txt :CHANnel1:EXPand?
 scpi $S/scpi-answers.txt :CHANnel1:LABel:SHOW?
 scpi $S/scpi-answers.txt :ACQuire:TYPE?
+scpi /dev/null :ACQuire:HRESolution:PROFile?;:SYSTem:ERRor?
 scpi $S/scpi-answers.txt :ACQuire:AVERages?
 scpi $S/scpi-answers.txt :ACQuire:CORes?
 scpi $S/scpi-answers.txt :ACQuire:AVERages:HARDware?

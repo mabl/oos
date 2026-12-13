@@ -63,6 +63,7 @@ use super::{acq, afe_init};
 
 mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
+mod fir;
 mod mode;
 mod pair;
 mod retained;
@@ -169,6 +170,10 @@ pub fn channel_delay_code(coarse_fs: i64) -> u32 {
 /// `(7 * dt + post_fine + residual) / dt`.
 pub fn fine_code(v: &View, residual: i64) -> u32 {
     let numerator = 7 * v.dt + v.post_fine + residual;
+    // At these rates the bandwidth-specific filter fraction is zero. HighRes
+    // still subtracts half the main point period before assigning fine codes.
+    let numerator =
+        if matches!(v.processing, Processing::HighRes(_)) { ((numerator - v.dt / 2) as f32) as i64 } else { numerator };
     (numerator / v.dt) as u32
 }
 
@@ -858,6 +863,7 @@ pub mod spu {
     pub const FIR: u32 = 0x1098;
     pub const FIR_BYPASS: u32 = 1 << 0;
     pub const FIR_LOAD: u32 = 1 << 1;
+    pub const FIR_COEFFICIENT: u32 = 0x109c;
     pub const FIR_OUTPUT: u32 = 0x10a0;
     pub const FIR_OUTPUT_COUNT: u32 = 64;
     /// The Sinc input lengths of main and zoom (the memory length + `SINC_INPUT_EXTRA`), their controls, and the
@@ -1248,13 +1254,7 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::MAIN_WINDOW_START, v.memory_start);
         self.w(spu::ZOOM_WINDOW_LENGTH, zoom_len);
         self.w(spu::ZOOM_WINDOW_START, v.memory_start);
-        // 2: the FIR bypassed for the four channels (each request off), each control write followed by its output
-        // count
-        for _ in 0..4 {
-            self.s.s1098 = (self.s.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | spu::FIR_BYPASS;
-            self.w(spu::FIR, self.s.s1098);
-            self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
-        }
+        self.configure_fir(v.processing);
         // 3: the Sinc input length and control of zoom, then main: factor 1, off, no coefficients
         for (len, ctl) in [(spu::SINC_LENGTH_ZOOM, spu::SINC_ZOOM), (spu::SINC_LENGTH_MAIN, spu::SINC_MAIN)] {
             self.w(len, v.memory_length + spu::SINC_INPUT_EXTRA);

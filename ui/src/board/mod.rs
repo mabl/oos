@@ -285,6 +285,7 @@ pub struct Frame {
     /// the points are min/max pairs (FPGA compression, roll): never sinc-interpolate them
     pub envelope: bool,
     /// Peak provenance of the own FPGA acquisition, independent of the current menu selection.
+    /// `None` leaves software acquisition-mode processing to the UI.
     pub hw_peak: Option<bool>,
     /// scan mode: the points are the screen from left to right (the sweep writes over the previous one)
     pub scan: bool,

@@ -104,7 +104,12 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::FINE_DELAY_MAIN, self.s.delay);
         if self.s.pair() {
             for (i, r) in residual.into_iter().enumerate() {
-                self.delay_word(spu::FINE_DELAY_MAIN, i as u32 + 1, pair_fine_code(v, r));
+                // HighRes deliberately biases the fine numerator by half a
+                // point. Do not round that bias away with the ordinary pair
+                // alignment correction: these modes use different timing.
+                let code =
+                    if matches!(v.processing, Processing::HighRes(_)) { fine_code(v, r) } else { pair_fine_code(v, r) };
+                self.delay_word(spu::FINE_DELAY_MAIN, i as u32 + 1, code);
             }
         } else {
             self.delay_word(spu::FINE_DELAY_MAIN, spu::FINE_LANE, fine_code(v, residual[0]));

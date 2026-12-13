@@ -65,6 +65,7 @@ impl Default for Model {
             run: RunState::Run,
             status: TrigStatus::Wait,
             acq: AcqMode::Normal,
+            mho_hires_eight: false,
             cores: true,
             avg_count: 16,
             avg_hw: false,
