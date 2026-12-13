@@ -321,8 +321,8 @@ pub struct Frame {
     pub nominal_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
-    /// MHO900 own-path Average: requested count and clear generation, not a contributor count.
-    pub own_average: Option<(u32, u64)>,
+    /// MHO900 own-path Average: requested count, clear generation, and verified updates for counted Single only.
+    pub own_average: Option<(u32, u64, Option<u32>)>,
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
     /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
     pub reread: bool,

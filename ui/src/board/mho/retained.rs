@@ -33,6 +33,14 @@ pub(crate) struct Retained {
     pub inflight: bool,
     pub record: Option<Record>,
     pub page: Option<Page>,
+    pub revision: u64,
+    /// Single stamp, completed updates, requested updates.
+    pub average_progress: Option<(u64, u32, u32)>,
+    pub average_abort: Option<u64>,
+    pub average_generation: Option<u64>,
+    pub average_stop: Option<u64>,
+    pub average_commit_revision: Option<u64>,
+    pub average_software_trigger: bool,
 }
 
 /// One page, with no UI/board lock held over the wait. The deadline only abandons the reply.

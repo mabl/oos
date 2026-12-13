@@ -912,7 +912,7 @@ fn left_out(g: &mut crate::board::Shared, f: &crate::board::Frame) {
 pub(crate) fn current_own_average(m: &Model, f: &crate::board::Frame) -> bool {
     let active = m.acq == AcqMode::Average && f.hw_peak.is_some();
     if active {
-        f.own_average == Some((m.avg_count, m.hw_avg_clear))
+        f.own_average.is_some_and(|(requested, clear, _)| (requested, clear) == (m.avg_count, m.hw_avg_clear))
     } else {
         f.own_average.is_none()
     }

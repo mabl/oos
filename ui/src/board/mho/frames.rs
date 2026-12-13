@@ -12,17 +12,21 @@ pub(super) const QUEUE_MAX: usize = 4;
 /// Hands a frame to the screen with the screen's stamp `stamp` (`Shared::stamp`) of the request the frame was armed
 /// for, counted in the process's pipeline counters (`publish_counted`).
 pub(super) fn publish_as(out: &HwShared, f: Frame, seq: u64, stamp: u64) {
-    publish_counted(out, f, seq, stamp, crate::board::pipe::counters())
+    publish_locked(&mut lock(out), f, seq, stamp);
+}
+
+/// The same publication under the lock in which the caller accepted the frame.
+pub(super) fn publish_locked(g: &mut crate::board::Shared, f: Frame, seq: u64, stamp: u64) {
+    publish_counted(g, f, seq, stamp, crate::board::pipe::counters());
 }
 
 /// `publish_as` with the pipeline's counters `c` (ADR 0088): the frame acquired into the thread's intake,
 /// queued as the newest (charged by the queue, which counts a frame the ledger refuses itself: `Queue::full`, not in
 /// `dropped`), the oldest beyond `QUEUE_MAX` left out under `QueueFull` and in `dropped` where the queue counts them
 /// (`Frame::queue_counts`), then the frame out of the intake: the queue holds it or a cause counts it.
-fn publish_counted(out: &HwShared, mut f: Frame, seq: u64, stamp: u64, c: &Counters) {
+fn publish_counted(g: &mut crate::board::Shared, mut f: Frame, seq: u64, stamp: u64, c: &Counters) {
     (f.seq, f.stamp) = (seq, stamp);
     c.acquire(1);
-    let mut g = lock(out);
     g.decoded += 1;
     g.frame = f.clone();
     g.queue.push_back(f);
@@ -58,11 +62,11 @@ mod tests {
         let c = Counters::default();
         lock(&out).stamp = 9;
         for k in 0..QUEUE_MAX as u64 {
-            publish_counted(&out, Frame::default(), k + 1, 3, &c);
+            publish_counted(&mut lock(&out), Frame::default(), k + 1, 3, &c);
         }
         let mut idle = [0; Cause::ALL.len()];
         assert_eq!(read(&c, &out), (4, idle, 0, 0, 4));
-        publish_counted(&out, Frame::default(), 5, 3, &c);
+        publish_counted(&mut lock(&out), Frame::default(), 5, 3, &c);
         idle[Cause::QueueFull as usize] = 1;
         assert_eq!(read(&c, &out), (5, idle, 1, 0, 4), "the oldest made room");
         let g = lock(&out);
@@ -73,7 +77,7 @@ mod tests {
         lock(&out).queue = Default::default();
         lock(&out).queue.push_back(Frame { reread: true, ..Default::default() });
         lock(&out).queue.extend((0..QUEUE_MAX - 1).map(|_| Frame::default()));
-        publish_counted(&out, Frame::default(), 6, 3, &c);
+        publish_counted(&mut lock(&out), Frame::default(), 6, 3, &c);
         assert_eq!(read(&c, &out).1[Cause::QueueFull as usize], 1);
         assert_eq!((c.read().0, c.intake.load(Relaxed), lock(&out).dropped), (6, 0, 1));
     }
@@ -105,7 +109,7 @@ mod tests {
         let c: &'static Counters = Box::leak(Box::default());
         let _workers = pipe::stand_in(Box::leak(Box::new(Refusing(c))));
         let out: HwShared = Default::default();
-        publish_counted(&out, Frame::default(), 1, 0, c);
+        publish_counted(&mut lock(&out), Frame::default(), 1, 0, c);
         let mut once = [0; Cause::ALL.len()];
         once[Cause::QueueFull as usize] = 1;
         assert_eq!(read(c, &out), (1, once, 1, 0, 0));
