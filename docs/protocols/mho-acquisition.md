@@ -1092,6 +1092,14 @@ reads on unit 2 with shift, gain and tie probes support the tap order, wrap, eff
 and output saturation. They do not distinguish a separate signed clamp before waveform gain.
 OOS's host model has not run on a scope.
 
+The HighRes choices use a windowed sinc with a symmetric 50 dB Dolph-Chebyshev
+window and a two-stage quantizer:
+normalize at DC, round to ten-thousandths (nearest even), then rescale by the
+sum of those integers with a final floor. These
+constructions reproduce the reference quantization, including a small DC
+deficit. A reference is not permission to load a filter with insufficient
+accumulator headroom.
+
 ## 6. Measurements
 
 The stock system computes its measurements on the processor, from the decoded read-out, not in the FPGA. It reads two

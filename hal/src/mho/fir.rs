@@ -3,6 +3,8 @@
 
 //! Host reference for the MHO900 readout FIR. See `docs/protocols/mho-acquisition.md`.
 
+pub mod construction;
+
 pub const TAPS: usize = 64;
 pub const UNITY: i64 = 1 << 22;
 const ACC_LIMIT: i64 = 1 << 38;

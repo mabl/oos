@@ -250,6 +250,13 @@ pub fn frame_bytes(points: u32, lanes: u32) -> usize {
     16 + 2 * points as usize * lanes as usize
 }
 
+/// Stock's HighRes selectors; these are filter choices, not ADC bit counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighRes {
+    Six,
+    Eight,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Processing {
     #[default]
