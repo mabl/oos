@@ -9,46 +9,49 @@
 //! 00.01.00, hardware 3) shows the MHO954's board and device tree. Sample rates and memory depths are **assumed** from the data sheet; OOS does not
 //! acquire on this board, they only shape the demo signal and the menus.
 
+use super::identity;
 use crate::model::{AfgMax, Caps, Limits};
 use crate::target::{Layout, Target, Variant};
 
 const MHO900: &str = "MHO900";
 
-/// The MHO900 models: (name, rated bandwidth in MHz, channels). The MHO98 is the 1 GHz edition on the same board
-/// (its bandwidth from the data sheet, **assumed**).
-pub const MODEL_TABLE: [(&str, u32, usize); 5] = [
-    ("MHO934", 350, 4),
-    ("MHO954", 500, 4),
-    ("MHO984", 800, 4),
-    ("MHO98", 1000, 4),
-    // not a model: the family name alone (vendor.bin unreadable but the user forces the series)
-    ("MHO900", 500, 4),
-];
+/// Not a model: the family name alone (vendor.bin unreadable but the user forces the series) shapes the demo as an
+/// MHO954 would. No start takes it (`identity::resolve`).
+const FAMILY_ONLY: identity::Profile =
+    identity::Profile { name: MHO900, rated_mhz: 500, channels: 4, standing: identity::Standing::Label };
 
 /// One variant: the models differ in their bandwidth licence only (data sheet; the MHO98's platform probe shows the
 /// MHO954's board). OOS has not run on any.
 const VARIANTS: [Variant; 1] =
     [Variant { name: "MHO900, 4 channels", models: &["MHO934", "MHO954", "MHO984", "MHO98"], ran_on: &[] }];
 
-/// Capabilities of a model name (case-insensitive). The generator is an option whose presence vendor.bin is not known
-/// to tell, and OOS does not drive it: none. The logic analyser port is there (PLA2216, data sheet), not driven either.
+/// Capabilities of a model name (case-insensitive), from its profile (`identity::PROFILES`). The logic analyser port is
+/// there (PLA2216, data sheet), not driven. A name the stock firmware only labels gets neither port nor generator:
+/// nothing is inferred for it.
 fn caps(name: &str) -> Option<Caps> {
-    let n = name.trim().to_ascii_uppercase();
-    let &(tn, bw, channels) = MODEL_TABLE.iter().find(|e| e.0 == n)?;
+    let p = identity::profile(name).or((name.trim().eq_ignore_ascii_case(MHO900)).then_some(&FAMILY_ONLY))?;
+    let known = p.standing == identity::Standing::Known || p.name == MHO900;
     Some(Caps {
-        name: tn.to_string(),
+        name: p.name.to_string(),
         series: MHO900,
-        channels,
-        rated_bw_mhz: bw,
+        channels: p.channels,
+        rated_bw_mhz: p.rated_mhz,
         // no stock bandwidth code is known for the MHO900
         bw_code: 0,
-        la: true,
+        la: known,
         // generators 1 and 2 (afg.rs): the two outputs G1 and G2 of every MHO900 (data sheet, **assumed**; G2 verified
         // on an MHO98)
-        generators: 2,
+        generators: if known { 2 } else { 0 },
         ext_trig: false,
         edu: false,
     })
+}
+
+/// A name the first install takes with `--any-model`: the known models and the family's name, as before the labels
+/// were identified; a label is refused as an unknown model.
+pub fn installable(name: &str) -> bool {
+    identity::profile(name).is_some_and(|p| p.standing == identity::Standing::Known)
+        || name.trim().eq_ignore_ascii_case(MHO900)
 }
 
 /// A model name of the MHO900 family (MHO9xx), also one missing from the table.
@@ -139,10 +142,18 @@ mod tests {
 
     #[test]
     fn the_models_belong_to_the_family_and_no_dho_does() {
-        for (m, _, _) in MODEL_TABLE {
+        for m in identity::PROFILES.map(|p| p.name).into_iter().chain([MHO900]) {
             assert!(family(m), "{}", m);
             assert!(caps(m).is_some(), "{}", m);
         }
+        // the labels: identified with their inputs and bandwidth, nothing inferred
+        let c = caps("mho982").unwrap();
+        assert_eq!((c.channels, c.rated_bw_mhz, c.la, c.generators, c.ext_trig), (2, 800, false, 0, false));
+        for m in ["MHO994", "MHO984D"] {
+            let c = caps(m).unwrap();
+            assert_eq!((c.channels, c.rated_bw_mhz, c.la, c.generators), (4, 1000, false, 0), "{}", m);
+        }
+        assert_eq!(caps("MHO984").map(|c| (c.la, c.generators)), Some((true, 2)), "the known models as before");
         for m in ["DHO924S", "DHO804", "MHO", "HDO1074", "MHOx"] {
             assert!(!family(m), "{}", m);
         }

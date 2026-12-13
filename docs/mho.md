@@ -84,7 +84,8 @@ From the probe (reported by one unit, not checked on hardware by us):
   (`hal/src/vendorkeys.rs`). In `mho-dev-1` that search found nothing on both units; it now also looks into the
   libraries the stock package keeps compressed, and when it still finds nothing the warning in System info says what it
   searched. Until then an owner sets the model by hand: `echo "model = MHO98" > /oos/limits.conf` over SSH, then
-  restart. `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
+  restart; that shapes the screen and the diagnostics, not the own start ("Model identity" below).
+  `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
   hardware command but the two run by hand (`bringup`, `mho-start`) and oos-ui drops `--hw`, whatever the vendor
   file says; it keeps `--fpga-live` only for the first acquisition (`oos-mho-live`).
 - **Updates**: packages of this build are for `mho900-recovery` (the stock card's `recovery`) or, for a card of our
@@ -424,6 +425,43 @@ The preview is reached when:
 
 Not in the preview: a generator with sine and arbitrary waves, 50 ohm at every scale. A start of the board without
 the unit's own recordings of the stock system is opt-in ("OOS's own start" below).
+
+## Model identity
+
+The model, the inputs and the full-bandwidth selector that picks the calibration records come from one resolution
+(`hal/src/mho/identity.rs`). Its profiles:
+
+| Model | Rated | Inputs | Selector | Standing |
+|---|---|---|---|---|
+| MHO934 | 350 MHz | 4 | 12 | data sheet |
+| MHO954 | 500 MHz | 4 | 14 | data sheet |
+| MHO984 | 800 MHz | 4 | 17 | data sheet |
+| MHO98 | 1 GHz | 4 | 18 | data sheet; the name from one unit's `*IDN?` |
+| MHO982 | 800 MHz | 2 | 17 | a label of the stock firmware |
+| MHO994 | 1 GHz | 4 | 18 | a label of the stock firmware |
+| MHO984D | 1 GHz | 4 | 18 | a label of the stock firmware |
+
+The labels are names the stock firmware gives with these inputs and bandwidths; no unit of them is known, so they are
+not shown to ship. OOS identifies them and shows their inputs and bandwidth, but infers no generator, LA port, probe
+pods or EXT input for them and starts no acquisition on them. On an MHO982 only CH1, CH2 and CH1+CH2 are planned.
+On a unit whose vendor.bin names no known model, and under a label in effect, the LA port, the generators and the
+EXT input stay off whatever a limits file or a forced model says. The first install with `--any-model` takes what
+it took before: the known models and the family's name, not the labels.
+
+For an acquisition only the unit's own `vendor.bin` is proof of the model. `--model` and `model =` in
+`/oos/limits.conf` may repeat it; a start refuses one that names another model, one outside the table, or the
+family's name `MHO900`, and refuses a unit whose model is only forced or assumed. Diagnostics, the demo and checks
+without the board still take a forced model, named as forced.
+
+The inputs are the fewest of the vendor's profile, the model in effect and every `channels =` line of the image's
+`/etc/oos/limits.conf` and of `/oos/limits.conf`, whatever their order: a restriction narrows, no file widens. The
+screen restores a setup onto these inputs.
+
+`model_limits = model|hardware` in the image's `/etc/oos/limits.conf` chooses between the sold model's limits and
+the highest the hardware is shown to support ([models.md](models.md), 4.2). Without it the policy is `model`.
+No setting beyond a model's limits is qualified yet, so `hardware` gives the same limits; reports name it as no
+wider. A start refuses a policy that is misspelt, contradicts itself, or stands in `/oos/limits.conf`. Not yet
+verified on hardware: the identity rules ran on the host only.
 
 ## OOS's own start (without a recording, opt-in)
 

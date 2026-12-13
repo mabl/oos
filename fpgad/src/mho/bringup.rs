@@ -929,11 +929,10 @@ pub(super) fn first_frame_files_for(
     shape: ff::AcquisitionShape,
 ) -> Result<FirstFrameFiles, String> {
     let (name, mhz) = match model {
-        Some(m) => oos_hal::mho::target::MODEL_TABLE
-            .iter()
-            .find(|e| e.0.eq_ignore_ascii_case(m))
-            .map(|e| (e.0.to_string(), e.1))
-            .ok_or("--model takes one of MHO934, MHO954, MHO984, MHO98")?,
+        Some(m) => oos_hal::mho::identity::profile(m)
+            .filter(|p| p.standing == oos_hal::mho::identity::Standing::Known)
+            .map(|p| (p.name.to_string(), p.rated_mhz))
+            .ok_or_else(|| format!("--model takes one of {}", oos_hal::mho::identity::known_names()))?,
         None => {
             let p = oos_hal::model::platform();
             if matches!(p.source, oos_hal::model::Source::Assumed) {

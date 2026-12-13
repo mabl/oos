@@ -7,6 +7,7 @@
 //! only with `--values`: they are the unit's calibration and stay on it.
 
 use oos_hal::mho::calfiles as c;
+use oos_hal::mho::identity;
 use std::io::Write;
 
 /// The setting whose record is shown: CH4 alone at 1 MOhm, 50 mV/div, full bandwidth (the first target of the
@@ -21,10 +22,10 @@ pub(super) fn run(args: &[String]) -> i32 {
     };
     let p = oos_hal::model::platform();
     let model = match super::opt(args, "--model") {
-        Some(m) => match oos_hal::mho::target::MODEL_TABLE.iter().find(|e| e.0.eq_ignore_ascii_case(m)) {
-            Some(e) => (e.0.to_string(), e.1, "given"),
+        Some(m) => match identity::profile(m).filter(|p| p.standing == identity::Standing::Known) {
+            Some(p) => (p.name.to_string(), p.rated_mhz, "given"),
             None => {
-                eprintln!("oos-fpgad calfiles: --model takes one of MHO934, MHO954, MHO984, MHO98");
+                eprintln!("oos-fpgad calfiles: --model takes one of {}", identity::known_names());
                 return 2;
             }
         },

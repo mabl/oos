@@ -50,6 +50,7 @@ pub mod fir;
 pub mod first_frame;
 pub mod handover;
 pub mod horizontal;
+pub mod identity;
 pub mod la;
 pub mod lmk04826;
 pub mod lock;

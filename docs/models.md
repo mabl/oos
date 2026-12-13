@@ -192,6 +192,12 @@ la = no
 
 - Only `channels`, `la`, `afg` and `ext_trig`. Other keys are warnings: limits and `adc.clock_hz` stay in `/oos/limits.conf`,
   where the start-up fallback of rcS sees them.
+- On the MHO900 also `model_limits = model|hardware`, spelt exactly so: the sold model's limits, or the highest the
+  hardware is shown to support (`model` without the line). Only this file sets it; in `/oos/limits.conf` the line is
+  a warning and the MHO900's own start refuses, as it refuses a misspelt value or two lines that differ. No setting
+  beyond a model's limits is qualified yet, so `hardware` is no wider than `model` and is reported so
+  ([mho.md](mho.md), "Model identity"). On the MHO900 a `channels` line of either file only narrows the inputs.
+  On the DHO800/DHO900 the key is a warning like any other.
 - Order: vendor.bin, then this file, then `/oos/limits.conf`, then `model =` / `--model`. A forced model keeps the unit
   defaults; `/oos/limits.conf` can switch a capability on again (`afg = yes` after a generator board is fitted).
 - Facts of the unit, not experimental: no toast, the identity (model name, serial, rated bandwidth, `*IDN?`) stays what
@@ -206,7 +212,7 @@ and no profile is in the tree; each owner keeps their own. Every file is optiona
 
 | File | In the image | What |
 |---|---|---|
-| `limits.conf` | `/etc/oos/limits.conf` | the capability keys above (`channels`, `la`, `afg`, `ext_trig`) |
+| `limits.conf` | `/etc/oos/limits.conf` | the capability keys above (`channels`, `la`, `afg`, `ext_trig`; `model_limits` on the MHO900) |
 | `system.conf` | `/etc/oos/system.conf` | defaults of the system settings, read before `/oos/system.conf` (docs/network.md 5 and 6). |
 | other `*.conf` | `/etc/oos/` | copied as they are |
 | `build.env` | not copied; sourced by the build | plain `KEY=value` lines: `OOS_KERNEL_DTB` (the DTB, docs/boot.md), `OOS_BOOTARGS_EXTRA` (kernel arguments added to the image's own) |

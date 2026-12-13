@@ -68,7 +68,7 @@ pub fn check_model(vendor: Option<&[u8]>, any: bool) -> Result<String, String> {
             Err(refusal("cannot read the model from /rigol/data/vendor.bin"))
         };
     };
-    let known = crate::model::lookup(&n).is_some();
+    let known = crate::target::installable_model(&n);
     match t.variant(&n) {
         Some(v) if v.verified() => {
             let ran = v.ran_on.iter().map(|r| r.0).collect::<Vec<_>>();

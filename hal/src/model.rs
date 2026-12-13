@@ -131,6 +131,16 @@ pub enum Source {
     Assumed,
 }
 
+/// The image's policy for the model's sold limits: `model_limits` in `UNIT_CONF`, on a board that takes it
+/// (`target::MODEL_LIMITS`, docs/models.md 4.2). `Model` when the key is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitsPolicy {
+    /// the sold model's bandwidth, rate and depth limits
+    Model,
+    /// the highest limits the hardware is shown to support; no wider than `Model` where nothing more is qualified
+    Hardware,
+}
+
 /// The unit OOS runs on: identity, capabilities, limits and the experimental overrides in effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Platform {
@@ -148,6 +158,13 @@ pub struct Platform {
     /// the vendor file names a model outside the DHO800/DHO900 family (an MHO900, a DHO1000, ...): another board,
     /// whose hardware OOS does not drive (`drives_hardware`, docs/porting.md). `--model` does not change it.
     pub foreign: Option<String>,
+    /// the model the vendor file names, as it names it; None without a readable file or a model in it
+    pub vendor_model: Option<String>,
+    /// every model name asked for (`--model`, each `model =` of the limits file), taken or not
+    pub requested: Vec<String>,
+    /// the image's `model_limits` (`UNIT_CONF`); Err when it is malformed, given twice differently or set in the
+    /// limits file, which may not choose it
+    pub model_limits: Result<LimitsPolicy, String>,
 }
 
 impl Default for Platform {
@@ -162,6 +179,9 @@ impl Default for Platform {
             unit: Vec::new(),
             warnings: Vec::new(),
             foreign: None,
+            vendor_model: None,
+            requested: Vec::new(),
+            model_limits: Ok(LimitsPolicy::Model),
         }
     }
 }
@@ -187,6 +207,7 @@ impl Platform {
             Some(Ok(v)) => {
                 p.serial = v.serial.clone();
                 p.mac = v.mac.clone();
+                p.vendor_model = v.model.clone();
                 match v.model.as_deref().and_then(lookup) {
                     Some(c) => {
                         p.caps = c;
@@ -213,7 +234,12 @@ impl Platform {
             None => p.warnings.push("no vendor.bin".into()),
         }
         if let Some(text) = unit_conf {
+            let mut policy = None;
             for (n, k, v) in conf_lines(text, &mut p.warnings, UNIT_CONF) {
+                if crate::target::MODEL_LIMITS && k == "model_limits" {
+                    p.take_policy(&mut policy, n, v);
+                    continue;
+                }
                 match set_cap(&mut p.caps, k, v) {
                     Ok(true) => p.unit.push(format!("{} = {}", k, v)),
                     Ok(false) => p.warnings.push(format!(
@@ -225,10 +251,23 @@ impl Platform {
             }
         }
         let mut forced = force.map(str::to_string);
+        p.requested.extend(forced.clone());
         if let Some(text) = limits_conf {
             for (n, k, v) in conf_lines(text, &mut p.warnings, "limits.conf") {
                 if k == "model" {
                     forced = forced.or(Some(v.to_string()));
+                    p.requested.push(v.to_string());
+                    continue;
+                }
+                if crate::target::MODEL_LIMITS && k == "model_limits" {
+                    let e = format!(
+                        "limits.conf:{}: model_limits is the image's alone ({}), not taken from here",
+                        n, UNIT_CONF
+                    );
+                    p.warnings.push(e.clone());
+                    if p.model_limits.is_ok() {
+                        p.model_limits = Err(e);
+                    }
                     continue;
                 }
                 match p.set(k, v) {
@@ -255,7 +294,36 @@ impl Platform {
         if p.source == Source::Assumed {
             p.warnings.push(format!("model unknown: {} assumed", ACTIVE.assumed_model));
         }
+        crate::target::settle(&mut p);
         p
+    }
+
+    /// One `model_limits` line of the unit file: exactly `model` or `hardware`; a second line must say the same. The
+    /// first fault stays in `model_limits`.
+    fn take_policy(&mut self, seen: &mut Option<LimitsPolicy>, n: usize, v: &str) {
+        let at = format!("{}:{}: model_limits", UNIT_CONF, n);
+        let fault = match (v, *seen) {
+            ("model", None) => Ok(LimitsPolicy::Model),
+            ("hardware", None) => Ok(LimitsPolicy::Hardware),
+            ("model", Some(LimitsPolicy::Model)) | ("hardware", Some(LimitsPolicy::Hardware)) => return,
+            ("model" | "hardware", Some(_)) => Err(format!("{} = {} contradicts an earlier line", at, v)),
+            _ => Err(format!("{} {:?} is neither model nor hardware", at, v)),
+        };
+        match fault {
+            Ok(policy) => {
+                *seen = Some(policy);
+                self.unit.push(format!("model_limits = {}", v));
+                if self.model_limits.is_ok() {
+                    self.model_limits = Ok(policy);
+                }
+            }
+            Err(e) => {
+                self.warnings.push(e.clone());
+                if self.model_limits.is_ok() {
+                    self.model_limits = Err(e);
+                }
+            }
+        }
     }
 
     /// Reads `<cal_dir>/vendor.bin`, the unit defaults of the image (`UNIT_CONF`) and the limits file (all optional).
@@ -955,5 +1023,19 @@ mod unit_defaults_tests {
         // adc.clock_hz, mem.1ch, model, la = maybe, nonsense; plus "no vendor.bin" and "model unknown"
         assert_eq!(p.warnings.iter().filter(|w| w.starts_with(UNIT_CONF)).count(), 5, "{:?}", p.warnings);
         assert_eq!(p.warnings.len(), 7, "{:?}", p.warnings);
+    }
+
+    // Break it catches: the MHO900's limits policy taken on the DHO800/DHO900, or a channel line narrowing it there.
+    #[test]
+    #[cfg(oos_board = "dho")]
+    fn the_dho_takes_no_limits_policy() {
+        let p =
+            Platform::build_unit(None, Some("model_limits = hardware\nchannels = 2\n"), Some("channels = 4\n"), None);
+        assert_eq!(p.model_limits, Ok(LimitsPolicy::Model));
+        assert_eq!(p.unit, vec!["channels = 2"]);
+        assert!(p.warnings.iter().any(|w| w.contains("model_limits is not a capability key")), "{:?}", p.warnings);
+        assert_eq!(p.caps.channels, 4, "limits.conf switches a capability on again, as before");
+        let p = Platform::build(None, Some("model_limits = model\n"), None);
+        assert!(p.warnings.iter().any(|w| w.contains("unknown key model_limits")), "{:?}", p.warnings);
     }
 }
