@@ -1676,6 +1676,7 @@ mod tests {
     mod native_record;
     mod position;
     mod qualified;
+    mod remote_holds;
     mod requests;
     mod stop;
 

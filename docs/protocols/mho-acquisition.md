@@ -604,6 +604,30 @@ it, not the model's stock-system choice, which differs at many settings (CH1 and
 alias warning takes the same preview, against the layout's ADC rate (4, 2 or 1 GSa/s for one, two or more lanes),
 and none in Peak, also Peak as the holds leave it.
 
+A remote SCPI setting takes the screen's holds at once: after each remote SCPI command that was taken (no error queued,
+not a query), on the own path once the screen holds the start's settings and outside a stored-reference or SIM session,
+the same holds the step runs put back what the own path does not take, with the same message. Keys and knobs, also the
+web interface's, take the front panel's path and are held at the step as before. So the next command of the line, the
+next line and every query find the settings the own path applies; before, they found the setting as written until the
+next step (a unit, MHO984, 2026-12-14, CH1 alone at 20 ms/div and 100M: after `:TIM:MAIN:OFFS 0.2`, `:TIM:MAIN:OFFS?`
+answered `2.000000E-01` for 9.7 to 17.6 ms, and always in the same line, for a record that starts at the held
+`9.9999994E-02`; G-ACQ-73). Publication stays at the step. The commands of a line are held one at a time, in order, as
+separate lines are, so a setting limited by another is held against the values in force when it arrives: send the
+limiting setting first. On one input alone, with the step's view of the whole line before: `:CHAN1:OFFS 5;:CHAN1:SCAL 1`
+holds the offset to 1.0 V at 50 mV/div (2.0 V before), as does `:CHAN1:OFFS 5;:CHAN1:PROB 10`, where
+`:CHAN1:SCAL 1;:CHAN1:OFFS 5` keeps 5 V; `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V before); from
+2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
+record (`9.9999994E-02` before, and with the position last); `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` takes 1 us/div at 10k (1
+GSa/s), then 1k there, which 1 us/div does not cover, so the time base goes to the nearest covered one, 2 us/div, where
+the step's view went on downward to 200 ns/div (as `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` still does);
+`:ACQ:TYPE HRES;:ACQ:MDEP AUTO` keeps Auto, High res's Auto record (1M at 200 us/div), where the mode's entry took 1k
+before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). Several holds in one line each show their message in turn, the
+last one staying. A Single, its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
+generation and the settings after the step move exactly as when the step held the settings (a host test compares both
+for edits the holds put back, edits within the same sample, real changes, `:SING` before and after a setting, RUN, STOP,
+FORCE and CLEAR, running, in a waiting Single, a claimed counted Average Single and STOP with a record held). Host tests
+only.
+
 History keeps the rate and depth of each own-path record alongside the points drawn on the screen. It drops the
 native frame. At 200 us/div the screen can show 3600 points from a 10k record. Playback reports 10k. The depth menu
 shows the requested depth and adds the held depth when it is smaller. CLEAR, an accepted live RUN or Single, or a
