@@ -420,6 +420,243 @@ fn running_large_records_of_two_channels_are_measured_in_turn() {
     assert!((u.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1e3, "CH1 is measured too");
 }
 
+/// The bench's case of the next tests: 1 M points at 500 MSa/s, 200 us/div, CH1 on, the row measures its Pk-pk alone,
+/// the scope runs.
+const BENCH_POINTS: usize = 1_000_000;
+
+fn bench(full: bool) -> Ui {
+    let mut u = native(BENCH_POINTS);
+    u.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+    u.m.meas_full_record = full;
+    u.m.tscale = tscales().iter().position(|&t| (t - 200e-6).abs() < 1e-10).unwrap();
+    u.m.delay = 0.0;
+    u.m.run = RunState::Run;
+    u
+}
+
+/// The next record of `bench`: a square of `half` samples high and low on each channel that is on. `measure`: measured at once, as on the host;
+/// the unit's frame loop measures records in the background and does not measure the shown one again on this side.
+fn next_square(u: &mut Ui, half: usize, measure: bool) {
+    next_record_of(u, |k| if k % (2 * half) < half { -0.25 } else { 0.25 }, measure);
+}
+
+/// The next record of `bench`, its samples `value(k)` on each channel that is on.
+fn next_record_of(u: &mut Ui, value: impl Fn(usize) -> f32, measure: bool) {
+    let seq = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map_or(1, |r| r.frame.seq + 1);
+    let values: Vec<f32> = (0..BENCH_POINTS).map(value).collect();
+    let ch: [Vec<f32>; NCH] = std::array::from_fn(|c| if u.m.ch[c].on { values.clone() } else { Vec::new() });
+    let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&ch[c]));
+    let frame = crate::board::Frame { seq, dt: 2e-9, pre: BENCH_POINTS / 2, ch, basic, ..Default::default() };
+    let span = BENCH_POINTS as f64 * 2e-9;
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, span, -span / 2.0));
+    u.counts.wfm_total += 1;
+    if measure {
+        u.measure_last();
+    }
+}
+
+/// Takes the worker's answer, if one is out.
+fn settle(u: &mut Ui) {
+    if u.azr.ref_measure_worker.borrow().as_ref().is_some_and(|w| w.busy()) {
+        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
+    }
+    u.poll_reference_measurements();
+}
+
+/// Frequency of CH1 as `:MEASure:ITEM? FREQuency,CHANnel1` reads it.
+fn query_freq(u: &Ui) -> f64 {
+    u.fact_meas(Meas::Freq, WaveId::Ch(0))
+}
+
+fn jobs(u: &Ui) -> usize {
+    u.azr.ref_measure_worker.borrow().as_ref().map_or(0, |w| w.submitted)
+}
+
+/// A query over SCPI of a measurement the row does not hold (Frequency of a channel the row measures for Pk-pk alone)
+/// while records of more than `BACKGROUND_MEASUREMENT_POINTS` come faster than the worker answers: after the first
+/// answer the value of the record before stands in, as for a row. As on an MHO900 that read 9.9E37 for as long as it
+/// ran (2026-12-07), a 1 kHz square. Over the whole record (whose values without edges come from the frame's
+/// statistics) and over the screen (here one sample less: they come from the worker), measured at once and in the
+/// background, with the Pk-pk row and with no row.
+#[test]
+fn a_running_record_queried_for_what_the_row_does_not_hold_shows_the_value_of_the_record_before() {
+    for (background, full, row) in (0..8).map(|k| (k & 1 == 1, k & 2 == 2, k & 4 == 4)) {
+        let mut u = bench(full);
+        if !row {
+            u.m.meas.clear();
+        }
+        let case = format!("background {background}, full record {full}, Pk-pk row {row}");
+        let measure = !background;
+        for _ in 0..3 {
+            next_square(&mut u, 250_000, measure);
+            settle(&mut u);
+        }
+        let gate = u.channel_measurement_key(0, false).unwrap().0.len;
+        assert_eq!(gate, if full { BENCH_POINTS } else { BENCH_POINTS - 1 });
+        if full {
+            assert!(u.azr.ref_measure_worker.borrow().is_none(), "{case}: the frame's statistics start no job");
+        }
+        assert!(query_freq(&u).is_nan(), "{case}: nothing is measured yet");
+        for round in 0..4 {
+            next_square(&mut u, 250_000, measure);
+            settle(&mut u);
+            assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{case} round {round}: {}", query_freq(&u));
+        }
+        // not queried meanwhile, the records are still measured: a changed signal is read one answer late
+        next_square(&mut u, 125_000, measure);
+        settle(&mut u);
+        next_square(&mut u, 125_000, measure);
+        settle(&mut u);
+        assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
+        // other settings: the value of the old ones does not stand in, the query's answer comes for the new ones
+        u.m.meas_hpct = 0.8;
+        next_square(&mut u, 125_000, measure);
+        settle(&mut u);
+        assert!(query_freq(&u).is_nan(), "{case}: an answer for other levels is not read");
+        // (over the screen the worker may measure the frame's statistics of the next record first)
+        for _ in 0..if full { 1 } else { 2 } {
+            next_square(&mut u, 125_000, measure);
+            settle(&mut u);
+        }
+        assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
+        // stopped, the record stays and its own answer comes
+        u.m.run = RunState::Stop;
+        next_square(&mut u, 250_000, measure);
+        settle(&mut u);
+        assert!(query_freq(&u).is_nan(), "{case}: a stopped record is not given the value of another");
+        for _ in 0..if full { 1 } else { 2 } {
+            settle(&mut u);
+        }
+        assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
+    }
+}
+
+/// A query that waits while the worker measures another job (here the frame's statistics over the screen) is not
+/// dropped with its record when the next one comes first: it goes on with that one, also where nothing on this side
+/// measures the shown record again (the unit's frame loop).
+#[test]
+fn a_running_query_that_waits_for_the_worker_goes_on_with_the_next_record() {
+    let mut u = bench(false);
+    let (worker, release) = RefMeasureWorker::paused();
+    *u.azr.ref_measure_worker.borrow_mut() = Some(worker);
+    next_square(&mut u, 250_000, true);
+    assert_eq!(jobs(&u), 1, "the frame's statistics over the screen");
+    assert!(query_freq(&u).is_nan());
+    next_square(&mut u, 250_000, false);
+    release.send(()).unwrap();
+    settle(&mut u);
+    assert_eq!(jobs(&u), 2, "the query goes on with the next record");
+    let pending = u.azr.ch_measure_pending[0].get().expect("the query waits");
+    assert!(!pending.basic && Some(pending) == u.channel_measurement_key(0, false).map(|(key, _)| key));
+    next_square(&mut u, 250_000, false);
+    release.send(()).unwrap();
+    settle(&mut u);
+    assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{}", query_freq(&u));
+    // the next record's job, which waits for its release
+    release.send(()).unwrap();
+}
+
+/// An answer that comes while its record is still the one shown: the next records are measured too, with nothing
+/// reading them (no row, no query) and nothing on this side measuring them (the unit's frame loop), so a query after a
+/// change of the signal reads the new signal one worker run late, not the value of the first answer.
+#[test]
+fn a_running_record_measured_in_time_is_measured_again_with_the_next_record() {
+    let mut u = bench(true);
+    u.m.meas.clear();
+    next_square(&mut u, 250_000, false);
+    assert!(query_freq(&u).is_nan());
+    settle(&mut u);
+    let full = |u: &Ui| u.channel_measurement_key(0, false).map(|(key, _)| key);
+    let measured = |u: &Ui| u.azr.ch_measure[0].borrow().as_ref().map(|cache| cache.key);
+    assert_eq!(measured(&u), full(&u), "answered while its record is shown");
+    for round in 0..3 {
+        let before = jobs(&u);
+        next_square(&mut u, if round == 2 { 125_000 } else { 250_000 }, false);
+        settle(&mut u);
+        settle(&mut u);
+        assert_eq!(jobs(&u), before + 1, "round {round}: the next record is measured");
+        assert_eq!(measured(&u), full(&u), "round {round}");
+    }
+    assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{}", query_freq(&u));
+}
+
+/// Two channels queried while their records are replaced before the worker is free: each is given the worker in
+/// turn, the second not starved by the first (both waiting with a record before when the worker comes free).
+#[test]
+fn running_queried_channels_are_measured_in_turn() {
+    let mut u = bench(true);
+    u.m.meas.clear();
+    u.m.ch[1].on = true;
+    next_square(&mut u, 250_000, false);
+    let freq = |u: &Ui, c: usize| u.fact_meas(Meas::Freq, WaveId::Ch(c));
+    assert!(freq(&u, 0).is_nan() && freq(&u, 1).is_nan());
+    let mut taken = [0; 2];
+    for _ in 0..6 {
+        next_square(&mut u, 250_000, false);
+        if u.azr.ref_measure_worker.borrow().as_ref().is_some_and(|w| w.busy()) {
+            u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
+        }
+        let before = [0, 1].map(|c| u.azr.ch_measure[c].borrow().as_ref().map(|cache| cache.key));
+        u.poll_reference_measurements();
+        for c in 0..2 {
+            taken[c] += usize::from(u.azr.ch_measure[c].borrow().as_ref().map(|cache| cache.key) != before[c]);
+        }
+    }
+    assert!(taken.iter().all(|&n| n >= 2), "answers per channel: {taken:?}");
+    assert!((freq(&u, 0) - 1e3).abs() < 1e-3 && (freq(&u, 1) - 1e3).abs() < 1e-3);
+}
+
+/// A large reference asked for while a running channel is kept measured in full: the worker takes the reference at
+/// its next answer, it is not left waiting behind the channel's records.
+#[test]
+fn a_reference_is_measured_while_a_queried_channel_runs() {
+    let mut u = bench(true);
+    u.m.meas.clear();
+    let square: Vec<f32> = (0..600_000).map(|k| if k % 400 < 200 { -0.5 } else { 0.5 }).collect();
+    u.refs[0] = Some(RefWave { vpd: 0.2, ..RefWave::test(square, 1e-9, 0.0) });
+    next_square(&mut u, 250_000, false);
+    assert!(query_freq(&u).is_nan());
+    next_square(&mut u, 250_000, false);
+    settle(&mut u);
+    assert!(u.fact_meas(Meas::Freq, WaveId::Ref(0)).is_nan(), "the worker measures the channel");
+    for _ in 0..2 {
+        next_square(&mut u, 250_000, false);
+        settle(&mut u);
+    }
+    let reference = u.fact_meas(Meas::Freq, WaveId::Ref(0));
+    assert!((reference - 2.5e6).abs() < 1.0, "{reference}");
+    assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{}", query_freq(&u));
+}
+
+/// The value that stands in is the analysis whose settings were checked (`computing_like_last`), not the frame loop's
+/// own measurement of the shown record, which `Ui::meas_set` puts into `measured` at 10 and 90 %: Rise at 20 and 80 %
+/// of a trapezoid whose edges take 1000 samples (2 us) reads 1.2 us, not the 1.6 us between 10 and 90 %. With the gate
+/// `Full record`, at the bench's 1 M points.
+#[test]
+fn the_value_of_the_record_before_over_the_full_record_is_the_analysis_whose_settings_were_checked() {
+    let mut u = bench(true);
+    u.m.meas.clear();
+    (u.m.meas_lpct, u.m.meas_hpct) = (0.2, 0.8);
+    let trapezoid = |k: usize| match k % 500_000 {
+        p @ 0..1000 => -0.25 + p as f32 / 2000.0,
+        1000..250_000 => 0.25,
+        p @ 250_000..251_000 => 0.25 - (p - 250_000) as f32 / 2000.0,
+        _ => -0.25,
+    };
+    let rise = |u: &Ui| u.fact_meas(Meas::Rise, WaveId::Ch(0));
+    next_record_of(&mut u, trapezoid, false);
+    assert!(rise(&u).is_nan());
+    next_record_of(&mut u, trapezoid, false);
+    settle(&mut u);
+    assert!((rise(&u) - 1.2e-6).abs() < 5e-9, "{}", rise(&u));
+    // the frame loop's measurement of the shown record arrives
+    let shown = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| Arc::clone(&r.frame)).unwrap();
+    let theirs = analyze_samples(&shown.ch[0], shown.dt, 0.4 * u.m.ch[0].volts_per_div() as f64, 0.1, 0.9, false);
+    assert!((theirs.rise_time - 1.6e-6).abs() < 5e-9, "{}", theirs.rise_time);
+    u.measured.ch[0] = Arc::new(theirs);
+    assert!((rise(&u) - 1.2e-6).abs() < 5e-9, "{}", rise(&u));
+}
+
 /// A record that reached the end of its range (`Frame::range`) leaves out what the clipping spoils, as the stock does
 /// (`oos_dsp::measure::Clip::spoils`); one that stays inside, or has no range (demo), keeps every value.
 #[test]

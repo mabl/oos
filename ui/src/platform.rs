@@ -37,6 +37,13 @@ impl Platform for Model {
                 ch.coupling = Coupling::Dc;
                 changed = true;
             }
+            // 50 ohm on a board that limits the scale there: its largest step
+            if let (Coupling::Dc50, Some(max)) = (ch.coupling, board().dc50_max_scale()) {
+                if VSCALES[ch.vscale] * ch.vfine > max * 1.000001 {
+                    (ch.vscale, ch.vfine) = (VSCALES.iter().rposition(|&s| s <= max * 1.000001).unwrap_or(0), 1.0);
+                    changed = true;
+                }
+            }
         }
         if self.gen_sel >= gen_count().max(1) {
             self.gen_select(0);

@@ -563,6 +563,7 @@ fn prune(oos: &str, keep: &[u32]) {
 }
 
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod tests {
     use super::*;
 

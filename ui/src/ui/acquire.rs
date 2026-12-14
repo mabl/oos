@@ -512,6 +512,13 @@ impl Ui {
             self.hw_avg_restart();
         }
         self.single_armed = single;
+        // a board that applies only some settings puts the others back and says which (`Board::hold_to`)
+        if self.src.is_hw() {
+            if let Some(why) = board().hold_to(&mut self.m) {
+                self.mark_changed();
+                self.toast(&why);
+            }
+        }
         self.bus_candidate_guard_tick();
         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
         if self.m.fit_platform() {

@@ -1,8 +1,10 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! PCIe host and xdma up and down, with the xdma.ko parameters: the FPGA of the DHO800/DHO900 and that of the MHO900
-//! are both XDMA endpoints behind the RK3399's PCIe host (docs/protocols/fpga-boot.md, docs/mho.md).
+//! PCIe host and xdma up and down for the MHO900, with the xdma.ko parameters: its FPGA is an XDMA endpoint behind
+//! the RK3399's PCIe host, as the DHO800/DHO900's is (docs/protocols/fpga-boot.md, docs/mho.md). The DHO800/DHO900
+//! load theirs in `dho::bringup`, with the MSI, kexec and endpoint checks of that family; this loader stays the MHO900's
+//! own, so a change for one family does not change the other.
 
 /// Parameters of xdma.ko without `xdma.params`: DMA completion by polling the write-back word, what OOS was verified
 /// with. The stock system loads it with interrupts.

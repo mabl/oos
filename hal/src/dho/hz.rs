@@ -285,6 +285,7 @@ fn geometry(ratio: i128, rate: i128, memsel: i128, offset_fs: i128) -> Params {
 }
 
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod tests {
     use super::*;
 

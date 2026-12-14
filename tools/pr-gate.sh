@@ -55,10 +55,12 @@ agent_login=${OOS_AGENT:-dekajoule-oos-agent[bot]}
 co_maintainers=$(printf '%s' "${OOS_CO_MAINTAINERS:-}" | tr ',\n' '  ' | awk '{ $1 = $1; print tolower($0) }')
 # paths whose effect is only seen on a unit: register sequences and the board, updates, how the scope starts
 # (and the compiler: rust-toolchain.toml builds every program for the scope, ADR 0045)
-hardware='^(hal/src/dho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
+hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
 # what only a run on a unit proves even for a refactoring (ADR 0042): how the scope starts and updates, and what runs
 # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
-live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/dho/boot/|fpgad/src/bin/oos_update/|fpgad/src/(bin/oos-update|main|dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|ui/system/src/|'
+live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/dho/boot/|fpgad/build\.rs$|'
+live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|own|calfiles|clocktable)|"
+live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|ui/system/src/|"
 live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
 # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop
 # (docs/board-on-a-host.md 7) the live run reaches, so a change of what they do to the unit or deliver shows in its

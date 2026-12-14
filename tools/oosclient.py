@@ -1,6 +1,6 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""oosclient.py: the SCPI transport of the host tools (device-test.py, scpi_validate.py, sim_validate.py).
+"""oosclient.py: the SCPI transport of the host tools (device-test.py, mho-test.py, scpi_validate.py, sim_validate.py).
 
 One raw TCP SCPI connection (port 5555): a command is a line, a reply is a line or an IEEE 488.2 definite block
 (`#<one digit 1-9><length><payload>` and its line end), read exactly, so binary payloads with line ends inside and
