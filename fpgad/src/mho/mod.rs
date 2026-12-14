@@ -1,0 +1,215 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself
+//! but `oos-mho-live` at boot in an image that starts acquisition (`mho-start --own`, the image's binary; docs/mho.md,
+//! "OOS's own start"); otherwise the commands below are run by hand by owners who test them, the last two only read
+//! files.
+//!
+//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
+//!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
+//!                     [--model NAME] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N]
+//!                     [--yes]
+//!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+//!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+//!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+//!       LMK04826 before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile:
+//!       lost at power-off), PCIe, and a read of the first registers; with `--until cycle` (hardware code 3) then the
+//!       ADCs' and front ends' supplies off and on again as the stock low-power mode switches them, with `--until
+//!       census` every ADC register but the OTP/fuse group read twice back to back before and after such a cycle
+//!       (`--census-twice`: a second cycle and census that must read the same in every register whose two reads agreed
+//!       in both); with `--until afe` (hardware code 3), after `pcie`, the four front ends set up from OOS's own image
+//!       and each chip's efuse read twice (`--values`: the efuse words, the unit's own); with `--until adc-start`
+//!       (hardware code 3) then the ADCs started from OOS's own bootstrap, the unit's cal_adc.hex, the training, the
+//!       core alignment and QADC as the stock start does, and every ADC register but the OTP group read after it; no
+//!       acquisition is armed (`--repeat N`: then N restarts, each a supply cycle, the front ends' set-up and the ADC
+//!       start again, compared with each other, and the S4 criteria met or not; `--line-check-seconds N`: the line
+//!       check repeated for N seconds in the test pattern and its failed judgements of the training pattern counted);
+//!       with `--until first-frame`
+//!       then the first acquisition without a recording: CH4 at 1 MOhm, DC, 50 mV/div (offset `--offset-mv`), 200 us/div, 10k
+//!       points, an edge trigger on CH4 (level `--level-mv`, NORMAL or `--auto-sweep`), one Single and continuous Run
+//!       (`--frames`), from OOS's formulas and the unit's calibration (`--model` when vendor.bin cannot be read); the
+//!       frames saved under /tmp and measured (`--afe-words FILE`: front-end words laid over the application for a
+//!       bench A/B, each line `pre|post REG MASK VALUE [CHIP]` or `gear N`). Run on an MHO984 (hardware code 3)
+//!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
+//!
+//!   oos-fpgad mho-start --own [--offset-mv MV] [--level-mv MV] [--check] [--hw-code N] [--model NAME]
+//!                             [--clock-table FILE] [--power-off] [--yes]
+//!       OOS's own start of the board, without a recording (docs/mho.md, "OOS's own start"; `own`): run by
+//!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
+//!       with the sweep AUTO and one frame, CH4's offset and the trigger level `--offset-mv` and `--level-mv` (whole
+//!       mV, default 0, each once, within the first target's limits or refused before the lock is taken; `--check`
+//!       does only that), a check of the FPGA's thermal zone after PCIe, no census 4; then the
+//!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
+//!       hardware code from the straps, 3 only. A failure after the supplies are on switches the ADCs' and front ends'
+//!       supplies off again; `--power-off` does only that (after a start that died). Its report holds no word read from
+//!       the ADCs, tap, code or efuse word. Not yet verified on hardware.
+//!
+//!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+//!                       [--no-bringup] [--dry] [--yes]
+//!       the first acquisition, by hand (docs/mho.md, "First acquisition"): the bring-up, then the ADCs, the FPGA's
+//!       configuration (not the generators' words) and one front end set from the unit's own snapshot of the stock
+//!       system (`tools/mho-check.py --snapshot`, default /oos/mho-snapshot.txt), the front ends' set-up of the stock
+//!       program's start before it (`--afe-init`, default /oos/mho-afe-init.txt, if there), all read back, then one
+//!       acquisition of the
+//!       probe compensation signal with the read-out of the DHO800/DHO900. With the capture of the stock system's cold
+//!       start (`--capture-all`, default /oos/mho-capture.txt) or a recipe (default /oos/mho-recipe.txt) it runs the
+//!       recipe instead (hal/src/mho/recipe.rs). Volatile. Not yet verified on hardware.
+//!
+//!   oos-fpgad calfiles [--values] [--dir DIR] [--model NAME]
+//!       the unit's calibration files under /rigol/data (and the stock defaults), read only: per file its size,
+//!       whether its CRCs and length pass and its record counts, then the record of cal_vertical.hex that CH4 at
+//!       1 MOhm, 50 mV/div and full bandwidth selects; the record's values only with `--values` (docs/mho.md).
+//!
+//!   oos-fpgad clock-table [--compare FILE]
+//!       OOS's own table of the clock chip in the units' file format, or (`--compare`) compared register by register
+//!       with a unit's table FILE: equal, differs, or written by one only, with the documented reason, and the counts;
+//!       never a value of the unit's table. Reads only.
+//!
+//! `bringup` and `mho-start` take the board's lock (`oos_hal::mho::lock`) before they request a line or switch anything
+//! on, and hold it for their run; while another program holds it (oos-ui acquiring, another run) they refuse, naming it.
+//!
+//! Every other command but `model` (answered by the neutral part) and `help` is refused.
+
+#[cfg(target_os = "linux")]
+mod bringup;
+mod calfiles;
+mod clocktable;
+#[cfg(target_os = "linux")]
+mod own;
+#[cfg(target_os = "linux")]
+mod start;
+
+/// The board's lock (`oos_hal::mho::lock`) for `who`, held by the caller for its run; None after the refusal is
+/// printed after `prefix`, with nothing switched on or written.
+#[cfg(target_os = "linux")]
+fn take_board(who: &str, prefix: &str) -> Option<oos_hal::mho::lock::Lock> {
+    use oos_hal::mho::lock;
+    lock::take(std::path::Path::new(lock::LOCK), who)
+        .map_err(|e| println!("{}: {}; nothing switched on or written", prefix, e))
+        .ok()
+}
+
+/// The hand-over of an earlier start removed (`oos_hal::mho::handover`), with the lock held, once a run is confirmed
+/// and before it touches the board: from then on it no longer describes the board. Whether it is gone; when not, the
+/// reason is printed after `prefix`, with nothing switched on or written.
+#[cfg(target_os = "linux")]
+fn forget_handover(prefix: &str) -> bool {
+    use oos_hal::mho::handover;
+    handover::remove(std::path::Path::new(handover::STATE))
+        .map_err(|e| {
+            println!("{}: the earlier start's hand-over cannot be removed: {}; nothing switched on or written", prefix, e)
+        })
+        .is_ok()
+}
+
+/// `take_board`, then `forget_handover`, for a run that is confirmed already: the lock, None after a refusal.
+#[cfg(target_os = "linux")]
+fn claim_board(who: &str, prefix: &str) -> Option<oos_hal::mho::lock::Lock> {
+    let lock = take_board(who, prefix)?;
+    forget_handover(prefix).then_some(lock)
+}
+
+/// The value after option `k` in `args`.
+fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+}
+
+/// The options of the commands here that take a value.
+const VALUED: [&str; 20] = [
+    "--hw-code",
+    "--repeat",
+    "--line-check-seconds",
+    "--scale-mv",
+    "--offset-mv",
+    "--level-mv",
+    "--timebase-ns",
+    "--depth",
+    "--frames",
+    "--until",
+    "--clock-table",
+    "--afe-words",
+    "--compare",
+    "--dir",
+    "--model",
+    "--snapshot",
+    "--init",
+    "--capture",
+    "--recipe",
+    "--n",
+];
+
+/// The first option of `VALUED` in `args` without its value (last, or followed by another option): such a command
+/// line is refused rather than run with the default in place of the missing value.
+fn missing_value(args: &[String]) -> Option<&str> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        let next = args.get(i + 1).map(|s| s.as_str());
+        (VALUED.contains(&a.as_str()) && next.is_none_or(|n| n.starts_with("--"))).then_some(a.as_str())
+    })
+}
+
+/// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
+/// code 3.
+pub(crate) fn run(cmd: &str, args: &[String]) {
+    let family = oos_hal::target::ACTIVE.family_name;
+    if let Some(o) = missing_value(args) {
+        eprintln!("oos-fpgad {}: {} needs a value", cmd, o);
+        std::process::exit(2);
+    }
+    match cmd {
+        "help" | "--help" | "-h" => {
+            println!(
+                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N] [--check] [--yes]` OOS's own start of the board for the screen \
+                 (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
+                 first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                 files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                 only. Nothing else drives {} hardware.",
+                family, family
+            );
+        }
+        "bringup" => {
+            #[cfg(target_os = "linux")]
+            std::process::exit(bringup::run(args));
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = args;
+                eprintln!("oos-fpgad: bringup runs on the scope only");
+                std::process::exit(3);
+            }
+        }
+        "calfiles" => std::process::exit(calfiles::run(args)),
+        "clock-table" => std::process::exit(clocktable::run(args)),
+        "mho-start" => {
+            #[cfg(target_os = "linux")]
+            std::process::exit(if args.iter().any(|a| a == "--own") { own::run(args) } else { start::run(args) });
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = args;
+                eprintln!("oos-fpgad: mho-start runs on the scope only");
+                std::process::exit(3);
+            }
+        }
+        _ => {
+            eprintln!("oos-fpgad: OOS drives no {} hardware (docs/mho.md)", family);
+            std::process::exit(3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Break it catches: `--clock-table` or `--compare` without a file taken as no option (the default table used).
+    #[test]
+    fn an_option_without_its_value_is_refused() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::missing_value(&a(&["--hw-code", "3", "--clock-table"])), Some("--clock-table"));
+        assert_eq!(super::missing_value(&a(&["--compare", "--yes"])), Some("--compare"));
+        assert_eq!(super::missing_value(&a(&["--hw-code", "3", "--clock-table", "f", "--yes"])), None);
+        assert_eq!(super::missing_value(&a(&["--values"])), None);
+        assert_eq!(super::missing_value(&a(&["--own", "--check", "--scale-mv"])), Some("--scale-mv"));
+        assert_eq!(super::missing_value(&a(&["--own", "--scale-mv", "--offset-mv", "5"])), Some("--scale-mv"));
+        assert_eq!(super::missing_value(&a(&["--own", "--timebase-ns"])), Some("--timebase-ns"));
+        assert_eq!(super::missing_value(&a(&["--own", "--depth", "--yes"])), Some("--depth"));
+    }
+}

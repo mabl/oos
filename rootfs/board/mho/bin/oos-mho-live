@@ -1,0 +1,261 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The MHO900's acquisition start for the screen (docs/mho.md, "First acquisition" and "OOS's own start"), at boot
+# (oos-board early) and by hand. Everything it sets on the acquisition board is gone at power-off.
+#
+#   oos-mho-live [FILE]            the start from the unit's own snapshot of the stock system (tools/mho-check.py
+#                                  --snapshot; FILE: /oos/mho-snapshot.txt if not given): runs `oos-fpgad mho-start
+#                                  --snapshot FILE --yes` (its report goes to /oos/mho-start.txt), then oos-ui on the
+#                                  board (--hw) instead of the demo signal when a frame could be read
+#   oos-mho-live --no-bringup [FILE]
+#                                  the same without the bring-up (supplies, clock chip, FPGA image): the ADCs, the link
+#                                  and the FPGA's configuration are set again on the running board (mho-test.py
+#                                  --restarts)
+#   oos-mho-live --own [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
+#                                  OOS's own start, without any recording of the stock system: `oos-fpgad mho-start
+#                                  --own --yes` of the image, from the unit's calibration files in /rigol/data; CH4
+#                                  alone for now (docs/mho.md, "OOS's own start"). Then oos-ui on the board
+#                                  (--hw --mho-own) when the start exited 0 and handed the board over at the setting
+#                                  asked for (its exact RESULT: acquiring ... line); a start that ended without a
+#                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`
+#   oos-mho-live --boot            at boot (oos-board early): the own start when /oos/mho-own-start is there (its one
+#                                  line holds the options of --own, or nothing), else the snapshot's; and only after
+#                                  rcS wrote oos-ui's arguments (at most 60 s), so that rcS cannot write them back to
+#                                  the demo's after this start
+#   oos-mho-live off               oos-ui with the demo signal again (the board stays set until power-off)
+#
+# One oos-mho-live runs at a time (a lock in /tmp); another one refuses. The start's RESULT line, and its WARNING lines
+# before it, also go to /tmp/oos-mho-start.result, where System info shows a failed start's reason and the warnings.
+#
+# The snapshot's start also takes, when they are in /oos, the capture of the stock system's cold start
+# (mho-capture.txt), the front ends' set-up (mho-afe-init.txt) and a recipe (mho-recipe.txt); oos-ui the unit's
+# recorded settings (mho-settings.txt, mho-settings.py), with which the screen's keys set the board; and a newer
+# oos-fpgad in /oos/bin is used instead of the image's, for an owner who tries one with one scp (the own start always
+# runs the image's). OOS_DATA, OOS_TMP, OOS_FPGAD and OOS_BOARD_BIN stand for /oos, /tmp, the image's oos-fpgad and
+# /bin/oos-board (tests).
+data=${OOS_DATA:-/oos}
+tmp=${OOS_TMP:-/tmp}
+OWNFILE=$data/mho-own-start
+NL='
+'
+board=${OOS_BOARD_BIN:-/bin/oos-board}
+REPORT=$data/mho-start.txt
+FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
+RUN=$tmp/oos-mho-start.run
+USAGE="usage: oos-mho-live [--no-bringup] [FILE] | --own [--scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
+# the own start's RESULT line at the scale, time base and depth it was asked for (own_result MV NS N: whole mV/div,
+# ns/div and points, checked); the time base and depth as the start names them (200 us/div, 10k)
+own_result() {
+	if [ $(($2 % 1000000000)) -eq 0 ]; then t="$(($2 / 1000000000)) s"
+	elif [ $(($2 % 1000000)) -eq 0 ]; then t="$(($2 / 1000000)) ms"
+	elif [ $(($2 % 1000)) -eq 0 ]; then t="$(($2 / 1000)) us"
+	else t="$2 ns"; fi
+	if [ $(($3 % 1000000)) -eq 0 ]; then d="$(($3 / 1000000))M"
+	elif [ $(($3 % 1000)) -eq 0 ]; then d="$(($3 / 1000))k"
+	else d=$3; fi
+	printf '^RESULT: acquiring CH4 at 1 MOhm, DC, %s mV/div, %s/div, %s points, edge trigger on CH4 \\(own start [0-9a-f]{16}\\)$' "$1" "$t" "$d"
+}
+
+# oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
+ui_with() {
+	printf '%s\n' "$1" > "$tmp/oos-ui.args" || return 1
+	killall oos-ui 2>/dev/null
+	echo "oos-mho-live: oos-ui restarts in a few seconds${1:+ with: $1}"
+}
+
+# the last start's RESULT line, in RAM for System info (oos_hal::mho::acq::START_RESULT): a failed start leaves its
+# reason there while the screen stays on the demo signal, a later start that hands the board over replaces it
+RESULT=$tmp/oos-mho-start.result
+result() {
+	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
+}
+
+# own_options WORD...: the own start's options from WORD... (--scale-mv MV, --offset-mv MV, --level-mv MV, MV whole
+# millivolts, the scale's positive; --timebase-ns NS, whole nanoseconds per division, and --depth N, points, both
+# positive; each once) into $own; 1 with the reason in $bad for anything else (a fixed text: no word of the input in it)
+own_options() {
+	own=
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--scale-mv | --offset-mv | --level-mv | --timebase-ns | --depth) ;;
+		*) bad="a word that is not --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"; return 1;;
+		esac
+		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
+		case "$1 ${2:-}" in
+		"--scale-mv " | --scale-mv\ *[!0-9]* | "--scale-mv 0"*) bad="$1 takes whole millivolts per division"; return 1;;
+		"--timebase-ns " | --timebase-ns\ *[!0-9]* | "--timebase-ns 0"*) bad="$1 takes whole nanoseconds per division"; return 1;;
+		"--depth " | --depth\ *[!0-9]* | "--depth 0"*) bad="$1 takes whole points"; return 1;;
+		esac
+		case "${2:-}" in
+		'' | - | *[!0-9-]* | ?*-*) bad="$1 takes whole millivolts"; return 1;;
+		esac
+		own="${own:+$own }$1 $2"
+		shift 2
+	done
+}
+
+exec 9> "$tmp/oos-mho-live.lock" && flock -n 9 || {
+	echo "oos-mho-live: another oos-mho-live runs" >&2
+	exit 2
+}
+
+boot=
+mode=snapshot
+case "${1:-}" in
+off)
+	ui_with "$("$board" ui-args)"
+	exit;;
+--boot)
+	boot=1
+	shift
+	[ $# -eq 0 ] || { echo "$USAGE" >&2; exit 2; }
+	# rcS writes oos-ui's arguments once at boot: wait for it, so that it cannot write the demo's after this start
+	n=0
+	while [ ! -e "$tmp/oos-ui.args" ]; do
+		n=$((n + 1))
+		[ $n -le 60 ] || {
+			result "RESULT: refused: rcS did not write oos-ui's arguments within 60 s; nothing switched on"
+			exit 1
+		}
+		sleep 1
+	done
+	if [ -e "$OWNFILE" ] || [ -L "$OWNFILE" ]; then
+		mode=own
+		# a regular file (no device, pipe or dangling link), one line of at most 256 bytes, or empty
+		bad= words=
+		if [ ! -f "$OWNFILE" ]; then
+			bad="not a regular file"
+		elif ! words=$(head -c 257 "$OWNFILE"); then
+			bad="it cannot be read"
+		elif [ ${#words} -gt 256 ]; then
+			bad="longer than 256 bytes"
+		else
+			case "$words" in *"$NL"*) bad="more than one line";; esac
+		fi
+		[ -z "$bad" ] || {
+			result "RESULT: refused: $OWNFILE: $bad; nothing switched on"
+			exit 2
+		}
+		# the file's words are the options (no pattern expanded), each checked
+		set -f
+		# shellcheck disable=SC2086
+		set -- $words
+		set +f
+		own_options "$@" || {
+			result "RESULT: refused: $OWNFILE: $bad; nothing switched on"
+			exit 2
+		}
+	fi;;
+--own)
+	mode=own
+	shift
+	own_options "$@" || {
+		echo "oos-mho-live: $bad" >&2
+		echo "$USAGE" >&2
+		exit 2
+	};;
+-*)
+	[ "$1" = --no-bringup ] || { echo "$USAGE" >&2; exit 2; };;
+esac
+
+if [ "$mode" = own ]; then
+	if [ -n "$own" ]; then
+		# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on the
+		# board and switches nothing
+		# shellcheck disable=SC2086 # $own: checked options, split into words
+		check=$("$FPGAD" mho-start --own $own --check 2>&1) || {
+			why=$(printf '%s\n' "$check" | grep '^RESULT:' | tail -n 1)
+			printf '%s\n' "$check" >&2
+			result "${why:-RESULT: refused: mho-start --own --check failed; nothing switched on}"
+			exit 2
+		}
+	fi
+	# shellcheck disable=SC2086 # $own: checked options, split into words
+	set -- mho-start --own $own --yes
+	# the scale, time base and depth asked for (checked whole numbers), else the first target's: the start hands over
+	# at those only
+	scale=50 timebase=200000 depth=10000
+	case " $own " in *" --scale-mv "*) scale=${own#*--scale-mv }; scale=${scale%% *};; esac
+	case " $own " in *" --timebase-ns "*) timebase=${own#*--timebase-ns }; timebase=${timebase%% *};; esac
+	case " $own " in *" --depth "*) depth=${own#*--depth }; depth=${depth%% *};; esac
+	ok=$(own_result "$scale" "$timebase" "$depth")
+	hw='--hw --mho-own'
+else
+	NOBRINGUP=
+	if [ "${1:-}" = --no-bringup ]; then
+		NOBRINGUP=--no-bringup
+		shift
+	fi
+	SNAP=${1:-$data/mho-snapshot.txt}
+	[ -r "$SNAP" ] || {
+		echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2
+		result "RESULT: no snapshot $SNAP"
+		exit 2
+	}
+	[ -z "${OOS_FPGAD:-}" ] && [ -x "$data/bin/oos-fpgad" ] && FPGAD=$data/bin/oos-fpgad
+	set -- mho-start --snapshot "$SNAP" --yes $NOBRINGUP
+	ok='^RESULT: IT MEASURES|^RESULT: a frame was read'
+	hw='--hw'
+fi
+echo "oos-mho-live: $FPGAD $*; in $data: $(cd "$data" 2>/dev/null && ls mho-*.txt 2>/dev/null | tr '\n' ' ')"
+# a screen on the board must let go of it first: loading the FPGA while it reads the board locks the scope up (an
+# MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended (which lets go of the board's lock), and the time
+# for rcS to start it again; oos-fpgad refuses while the lock is still held.
+if [ -z "$boot" ] && grep -q -- '--hw' "$tmp/oos-ui.args" 2>/dev/null; then
+	ui_with "$("$board" ui-args)"
+	sleep 4
+fi
+# the run's report in RAM first, its exit status beside it
+rm -f "$RUN" "$RUN.rc"
+{
+	"$FPGAD" "$@" 2>&1
+	echo $? > "$RUN.rc"
+} | tee "$RUN"
+rc=$(cat "$RUN.rc" 2>/dev/null)
+last=$(grep '^RESULT:' "$RUN" | tail -n 1)
+# supplies_off WHAT: the own start's supplies switched off (`mho-start --own --power-off --yes`, its report added to
+# the run's) after a start that left the board to no program; $last becomes WHAT with the switch-off's result
+supplies_off() {
+	echo "oos-mho-live: $1: switching the supplies off"
+	rm -f "$RUN.off.rc"
+	off=$({
+		"$FPGAD" mho-start --own --power-off --yes 2>&1
+		echo $? > "$RUN.off.rc"
+	} | tee -a "$RUN" | grep '^RESULT:' | tail -n 1)
+	offrc=$(cat "$RUN.off.rc" 2>/dev/null)
+	if [ "$offrc" = 0 ] && [ -n "$off" ]; then
+		last="RESULT: $1; ${off#RESULT: }"
+	else
+		# a supply that did not switch off: its reason (or that the switch-off said nothing) goes to System info
+		echo "oos-mho-live: switching the supplies off failed (exit ${offrc:-?})" >&2
+		why=${off#RESULT: }
+		[ -n "$off" ] || why="it gave no result: power the unit off before anything else"
+		last="RESULT: $1; its supplies' switch-off failed (exit ${offrc:-?}): $why"
+	fi
+}
+if [ "$mode" = own ] && [ -z "$last" ]; then
+	# the start ended without a word on its board (it died)
+	supplies_off "the own start ended without a result (exit ${rc:-?})"
+elif [ "$mode" = own ] && [ "$rc" = 0 ] && ! printf '%s\n' "$last" | grep -Eq "$ok"; then
+	# a start that handed the board over at another setting than asked: no screen takes it
+	supplies_off "the own start handed the board over at another setting than asked (${last#RESULT: })"
+fi
+cp "$RUN" "$REPORT" 2>/dev/null && echo "oos-mho-live: the report is in $REPORT"
+# the start's warnings before its RESULT line, for System info too
+warnings=$(grep '^WARNING:' "$RUN")
+result "${warnings:+$warnings
+}${last:-RESULT: $1 gave no result: $(tail -n 1 "$RUN")}" || {
+	echo "oos-mho-live: $RESULT could not be written: oos-ui stays on the demo signal" >&2
+	exit 1
+}
+# the own start must also have exited 0; the snapshot's start ends 1 after a frame without the square, and hands over
+{ [ "$rc" = 0 ] || [ "$mode" = snapshot ]; } && printf '%s\n' "$last" | grep -Eq "$ok" || {
+	echo "oos-mho-live: the board was not handed over (exit ${rc:-?}), oos-ui stays on the demo signal"
+	exit 1
+}
+# the screen on the board: oos-ui's acquisition thread of the MHO900 takes the own start's hand-over, or the snapshot
+ui_with "$hw" || {
+	echo "oos-mho-live: oos-ui's arguments could not be written: it stays on the demo signal" >&2
+	exit 1
+}

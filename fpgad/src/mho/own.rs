@@ -1,0 +1,563 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board, without a recording of the stock
+//! system (docs/mho.md, "OOS's own start"). `oos-mho-live` runs it at boot in an image that starts acquisition,
+//! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, without census 4 and with one frame,
+//! at CH4's scale `--scale-mv` (whole mV/div at CH4's input, a key of the 1 MOhm grid, 1 to 10000, default 50: the
+//! first target's), CH4's offset `--offset-mv` and the trigger level `--level-mv` (whole mV at CH4's input, default 0,
+//! within the scale's limits: `first_frame::check_settings`, the offset within the data sheet's range of the scale
+//! and then within the stock limit of its record's input gain), at the time base `--timebase-ns` (whole ns/div, a step
+//! of the 1-2-5 grid, default 200000: the first target's 200 us/div) and the depth `--depth` (points, default 10000),
+//! a pair that `horizontal::view` covers, at position 0: the supplies, the clock (OOS's table, compared with the
+//! unit's first), the FPGA, PCIe, then a
+//! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads of
+//! both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is a
+//! WARNING line, not a failure), the first target (`first_frame::start`), one
+//! Single as a self-test (a frame readable within the limit, of the size asked for, decoded; no signal needed: AUTO
+//! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
+//! that names it, from which `oos-mho-live` restarts the screen on the board.
+//!
+//! It checks the scale, offset, level, time base and depth first (`--check` does only that, with no lock and nothing touched: `oos-mho-live`
+//! runs it before it takes the board from the screen), then takes the board's lock, before any line is requested.
+//! Before anything is switched on it checks: the hardware code (the straps; 3 only, the one code OOS's start covers),
+//! the calibration files, the clock table; then, with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
+//! there with a valid reading, enabled, governed by `step_wise`, with the fan bound and below its hot trip
+//! (`board::check_fpga_zone`). A failure after the supplies are on stops the acquisition if it was configured and
+//! switches the ADCs' and front ends' supplies off again in the stock low-power mode's order
+//! (`bringup::power_down`), the FPGA left powered; the RESULT line says where it stopped and why, and System info
+//! shows it. `--power-off` switches those supplies off alone, with the lock held: `oos-mho-live` runs it after a start
+//! that died without a RESULT line. Its report is quiet (`bringup::QUIET`): `oos-mho-live` keeps it in /oos, where a
+//! report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
+//! or efuse word; the margin report's narrowest runs and warnings are its only training results. Ran on an MHO984
+//! (hardware code 3) at boot with the offset and level 0, by hand with `--offset-mv` and `--level-mv`, and `--check`
+//! refused a level beyond its limit; `--scale-mv` at the scales from 5 mV/div to 5 V/div; `--timebase-ns`, `--depth`
+//! and the failure paths have not run on hardware.
+
+use super::bringup as bu;
+use oos_hal::dho::bus::Bus;
+use oos_hal::dho::gpio::Line;
+use oos_hal::mho::{acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long the FPGA's thermal zone may take to appear with a valid reading after PCIe, and the wait between looks.
+const ZONE_LIMIT_MS: u64 = 5000;
+const ZONE_POLL_MS: u64 = 100;
+
+/// The start's setting from `--scale-mv` (CH4's scale at its input, whole mV/div, once, a key of the 1 MOhm grid; 50
+/// when not given), DC, full bandwidth, `--offset-mv` and `--level-mv` (`bringup::offset_level`: CH4's offset and the
+/// trigger level at its input, whole mV, 0 when not given, each once, within the scale's limits), the sweep AUTO (the
+/// self-test needs no signal).
+fn settings(args: &[String]) -> Result<ff::Settings, String> {
+    if args.iter().filter(|a| *a == "--scale-mv").count() > 1 {
+        return Err("--scale-mv given twice".into());
+    }
+    let scale_nv = match super::opt(args, "--scale-mv") {
+        None => ff::SCALE_NV,
+        Some(v) => v
+            .parse::<i64>()
+            .ok()
+            .and_then(|mv| mv.checked_mul(1_000_000))
+            .filter(|&nv| ff::on_grid(nv))
+            .ok_or("--scale-mv takes whole millivolts per division of the 1 MOhm grid, 1 to 10000")?,
+    };
+    bu::offset_level(args, ff::Sweep::Auto, ff::Vertical { scale_nv, ..ff::FIRST })
+}
+
+/// The start's horizontal setting from `--timebase-ns` (whole ns/div, once, a step of the 1-2-5 grid; the first
+/// target's 200 us/div when not given) and `--depth` (points, once; 10000 when not given), at position 0, a pair
+/// `first_frame::view` covers.
+fn horizontal(args: &[String]) -> Result<ff::Horizontal, String> {
+    for k in ["--timebase-ns", "--depth"] {
+        if args.iter().filter(|a| *a == k).count() > 1 {
+            return Err(format!("{} given twice", k));
+        }
+    }
+    let timebase_fs = match super::opt(args, "--timebase-ns") {
+        None => ff::TIMEBASE_FS,
+        Some(v) => v
+            .parse::<i64>()
+            .ok()
+            .and_then(|ns| ns.checked_mul(1_000_000))
+            .filter(|&fs| ff::timebase_on_grid(fs))
+            .ok_or("--timebase-ns takes whole nanoseconds per division of the 1-2-5 grid")?,
+    };
+    let depth = match super::opt(args, "--depth") {
+        None => ff::DEPTH,
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|d| ff::DEPTHS.contains(d))
+            .ok_or("--depth takes the points 1000, 10000, 100000 or 1000000")?,
+    };
+    let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
+    ff::view(&h)?;
+    Ok(h)
+}
+
+/// What the start needs, read and checked before anything is switched on.
+struct Inputs {
+    settings: ff::Settings,
+    horizontal: ff::Horizontal,
+    code: u32,
+    image: &'static str,
+    words: Vec<u32>,
+    source: String,
+    cal: ff::Cal,
+    files: Vec<String>,
+    model: String,
+    mode0: adc_start::Mode0,
+    boot: String,
+    serial: u64,
+}
+
+pub(super) fn run(args: &[String]) -> i32 {
+    bu::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "mho-start --own: OOS's own start of the acquisition board, without a recording: CH4 at 1 MOhm, DC, edge trigger \
+         on CH4, sweep AUTO"
+    );
+    let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
+        Ok((s, h)) => match ff::view(&h) {
+            Ok(v) => (s, h, v),
+            Err(e) => {
+                println!("RESULT: refused: {}; nothing switched on", e);
+                return 2;
+            }
+        },
+        Err(e) => {
+            println!("RESULT: refused: {}; nothing switched on", e);
+            return 2;
+        }
+    };
+    println!(
+        "mho-start: CH4 at {} mV/div, its offset {} mV, the trigger level {} mV; {}, {} points ({} Sa/s)",
+        settings.vertical.scale_nv / 1_000_000,
+        settings.offset_nv / 1_000_000,
+        settings.level_nv / 1_000_000,
+        ff::timebase_text(h.timebase_fs),
+        ff::depth_text(h.depth),
+        v.rate
+    );
+    if args.iter().any(|a| a == "--check") {
+        println!(
+            "mho-start --own --check: within the scale's limits (the offset within the data sheet's range; the record's \
+             own limit is checked when the calibration is read), a time base and depth covered; nothing taken or touched"
+        );
+        return 0;
+    }
+    // the board's lock before the first line is requested (the straps), held for the run
+    let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
+    if args.iter().any(|a| a == "--power-off") {
+        return power_off(args, || super::forget_handover("RESULT: refused"), supplies_off);
+    }
+    let inputs = match inputs(args, settings, h) {
+        Ok(i) => i,
+        Err(e) => {
+            println!("RESULT: refused: {}; nothing switched on", e);
+            return 2;
+        }
+    };
+    if !args.iter().any(|a| a == "--yes") {
+        println!(
+            "mho-start --own: this switches on the acquisition board's supplies, writes its clock chip, FPGA, front ends \
+             and ADCs, configures the first target, takes one frame as a self-test and hands the board's state over in \
+             RAM (volatile: all of it is gone at power-off); a failure after the supplies are on switches the ADCs' and \
+             front ends' supplies off again. Run again with --yes to go on."
+        );
+        return 0;
+    }
+    if !super::forget_handover("RESULT: refused") {
+        return 2;
+    }
+    let mut powered = false;
+    let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
+    match start(&inputs, &mut powered, &mut configured) {
+        Ok(()) => {
+            println!("{}", handover::result_line(inputs.serial, inputs.settings.vertical.scale_nv, &inputs.horizontal));
+            0
+        }
+        Err((step, e)) => {
+            let off = if powered {
+                if let Some((mut scope, mut io)) = configured.take() {
+                    scope.stop(&mut io);
+                    println!("mho-start: the acquisition stopped");
+                }
+                supplies_off().unwrap_or_else(|e| e)
+            } else {
+                "nothing was switched on".into()
+            };
+            println!("RESULT: the own start stopped at {}: {}; {}", step, e, off);
+            1
+        }
+    }
+}
+
+/// The ADCs' and front ends' supplies switched off as the stock low-power mode switches them (`bringup::power_down`),
+/// the FPGA's left on: what the RESULT line says about it, Err when a supply did not switch.
+fn supplies_off() -> Result<String, String> {
+    b::power_down(
+        &mut |n, on| {
+            let l = Line::output(n, on).map_err(|e| format!("{}: {}", n, e))?;
+            drop(l); // the line keeps its level
+            println!("mho-start: {} = {}", n, on as u8);
+            Ok(())
+        },
+        &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )
+}
+
+/// `--power-off` (with the lock held): the ADCs' and front ends' supplies switched off, for `oos-mho-live` after a
+/// start that ended without a RESULT line (the process died): nothing else is written, no acquisition is stopped (the
+/// shadows a stop is composed from died with the start). Without `--yes` it says what it would do. With it, after the
+/// hand-over is deleted (`forget`), it switches (`off`) and exits 0 only when every supply switched off, else 1 with the
+/// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
+fn power_off(args: &[String], forget: impl FnOnce() -> bool, off: impl FnOnce() -> Result<String, String>) -> i32 {
+    if !args.iter().any(|a| a == "--yes") {
+        println!("mho-start --own --power-off: switches the ADCs' and front ends' supplies off; run again with --yes");
+        return 0;
+    }
+    if !forget() {
+        return 2;
+    }
+    match off() {
+        Ok(said) => {
+            println!("RESULT: the own start's supplies: {}", said);
+            0
+        }
+        Err(e) => {
+            println!("RESULT: the own start's supplies: {}", e);
+            1
+        }
+    }
+}
+
+/// The inputs from the options and the unit, each checked, with the checked offset and level `settings` and the
+/// horizontal setting `horizontal`: the hardware
+/// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
+/// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
+fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal) -> Result<Inputs, String> {
+    let given = match super::opt(args, "--hw-code") {
+        Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
+        None => None,
+    };
+    let straps = bu::straps();
+    let code = given.or(straps).ok_or("the hardware-code straps could not be read")?;
+    afe_init::check_code(code, straps)?;
+    b::check_cycle_code(code, straps)?;
+    let (Some(table), Some(image)) = (b::clock_table(code), acq::fpga_image(code)) else {
+        return Err(format!("no clock table or FPGA image for hardware code {}", code));
+    };
+    let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
+    let (cal, from, model, mut files) = bu::first_frame_files(super::opt(args, "--model"), &dirs, &settings.vertical)?;
+    ff::check_settings(&settings, cal.offset_limit_nv())?;
+    println!("mho-start: the start's calibration: {}", from);
+    let (mode0, adc_from) = bu::cal_adc(&dirs)?;
+    println!("mho-start: {}: passed, its mode-0 fields within their ranges", adc_from);
+    let (words, source) = bu::clock_source(code, super::opt(args, "--clock-table"), table)?;
+    files.push(adc_from);
+    Ok(Inputs {
+        settings,
+        horizontal,
+        code,
+        image,
+        words,
+        source,
+        cal,
+        files,
+        model,
+        mode0,
+        boot: handover::boot_id()?,
+        serial: handover::new_serial()?,
+    })
+}
+
+/// The steps in order, each announced; the first that fails ends them with its name and reason. `powered` is set once
+/// the supplies are switched on, `configured` holds the first target's shadows and the board's access once it is
+/// configured (so that a failure can stop the acquisition first).
+fn start(
+    i: &Inputs,
+    powered: &mut bool,
+    configured: &mut Option<(ff::Scope, bu::FirstIo)>,
+) -> Result<(), (&'static str, String)> {
+    let step = |name: &'static str| {
+        println!("---- {}", name);
+        move |e: String| (name, e)
+    };
+    let e = step("power");
+    *powered = true;
+    bu::power(&[b::line::ADC_POWER, b::line::AFE_POWER]).map_err(e)?;
+    let e = step("clock");
+    bu::clock(&i.words, &i.source).map_err(e)?;
+    let e = step("fpga");
+    bu::power(&[b::line::FPGA_POWER]).and_then(|_| bu::fpga(i.image)).map_err(e)?;
+    let e = step("pcie");
+    bu::pcie().map_err(e)?;
+    let e = step("fpga-zone");
+    println!("mho-start: {}", wait_zone().map_err(e)?);
+    let e = step("afe");
+    let chips = bu::afe(&mut afe_init::GpioBus::open().map_err(&e)?, false).map_err(e)?;
+    let e = step("adc");
+    bu::adc(i.code, true).map_err(e)?;
+    let e = step("adc-start");
+    let (mut starts, mut started) = (Vec::new(), None);
+    let mut adc_io = bu::AdcIo::open().map_err(&e)?;
+    let r = bu::adc_start_step(&mut adc_io, &i.mode0, false, 0, &mut starts, &mut started);
+    if let Some(s) = starts.last() {
+        println!("mho-start: {}", adc_start::start_line(s));
+        // the margin report; its warnings unprefixed, for oos-mho-live to hand to System info
+        for l in adc_start::margin_lines(s) {
+            if l.starts_with("WARNING:") {
+                println!("{}", l);
+            } else {
+                println!("mho-start: {}", l);
+            }
+        }
+    }
+    r.map_err(&e)?;
+    let (mut shadows, mut fpga) = started.ok_or("the ADC start left no state".to_string()).map_err(e)?;
+    let e = step("first-target");
+    let ch4 = chips.get(ff::CHANNEL).map(|c| c.words).ok_or("CH4 was not set up".to_string()).map_err(&e)?;
+    let mut io = bu::FirstIo {
+        adc: bu::AdcIo::open().map_err(&e)?,
+        afe: afe_init::GpioBus::open().map_err(&e)?,
+        gear: None,
+    };
+    let afe = ff::afe_shadows(&ch4);
+    let (report, res) = ff::start(
+        &mut io,
+        &i.cal,
+        &i.settings,
+        &i.horizontal,
+        &mut shadows,
+        &mut fpga,
+        &afe,
+        &ff::Overrides::default(),
+        false,
+    );
+    for l in ff::report_lines(&report, false) {
+        println!("mho-start: {}", l);
+    }
+    let (scope, view) = res.map_err(&e)?;
+    let configured = configured.insert((scope, io));
+    let e = step("self-test");
+    let (scope, io) = (&mut configured.0, &mut configured.1);
+    let (frames, us) = self_test(scope, io, &view).map_err(&e)?;
+    let status = io.rd(ff::spu::SCU_MASK);
+    scope.stop(io);
+    println!(
+        "mho-start: self-test frame: {} of 1 readable {} ms after the arm, {} bytes, decoded; the acquisition stopped",
+        frames.len(),
+        us / 1000,
+        ff::frame_bytes(view.points, ff::LANES)
+    );
+    println!(
+        "mho-start: 0x4020 with the sweep AUTO reads bit 7 {} and bit 11 {} (read back following the sweep under stock; \
+         never written)",
+        (status & ff::spu::SWEEP_STATUS_AUTO != 0) as u8,
+        (status & ff::spu::SWEEP_STATUS_NORMAL != 0) as u8
+    );
+    let e = step("hand-over");
+    let w = report.wpu.ok_or("no waveform gain".to_string()).map_err(&e)?;
+    let state = handover::State {
+        boot: i.boot.clone(),
+        serial: i.serial,
+        hw_code: i.code,
+        model: i.model.clone(),
+        selector: i.cal.selection.selector,
+        cal: i.files.clone(),
+        settings: i.settings,
+        horizontal: i.horizontal,
+        gain: w.effective,
+        dac: ff::OffsetDac::of(&i.cal),
+        scope: *scope,
+        adc: shadows,
+        afe: afe_words(&chips, &report.afe_ch4),
+        gear: [None, None, None, Some(ff::GEAR_HIZ[i.cal.input() + 1])],
+        taken: None,
+    };
+    handover::write(Path::new(handover::STATE), &state).map_err(e)?;
+    println!("mho-start: the board's state handed over in {} (RAM, root's alone)", handover::STATE);
+    Ok(())
+}
+
+/// The front ends' words of `handover::AFE_REGS`, CH1 first: each chip's after its set-up (`afe_init::shadows_after`
+/// of its efuse words), CH4's after the first target's application (`ch4`).
+fn afe_words(chips: &[afe_init::Chip], ch4: &[(u8, u16)]) -> [[u16; 26]; 4] {
+    std::array::from_fn(|c| {
+        let set: Vec<(u8, u16)> = if c == ff::CHANNEL {
+            ch4.to_vec()
+        } else {
+            chips.get(c).map(|x| afe_init::shadows_after(&x.words)).unwrap_or_default()
+        };
+        handover::AFE_REGS.map(|r| set.iter().find(|x| x.0 == r).map_or(0, |x| x.1))
+    })
+}
+
+/// One Single from frame 0 on the configured first target: the capture, the poll (AUTO triggers within its timeout,
+/// so a frame must come within the poll's limit whatever the input), the read of exactly one frame of the view's points.
+fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Result<(Vec<ff::Frame>, u64), String> {
+    scope.capture(io, 0, 1);
+    let (n, us) = scope.poll(io, 0, 1)?;
+    let frames = scope.read(io, 0, n, v.points)?;
+    if frames.len() != 1 || frames[0].codes.len() != v.points as usize {
+        return Err(format!("the Single gave {} frame(s), not one of {} points", frames.len(), v.points));
+    }
+    Ok((frames, us))
+}
+
+/// The zone the fan follows (`board::fan_zone`: the FPGA's, or the CPU's in OOS's kernel, which has no FPGA zone),
+/// looked at every `ZONE_POLL_MS` until it has a reading or `ZONE_LIMIT_MS` passed, then checked
+/// (`board::check_zone`): the start goes on only when the fan follows that zone and it is below its limit.
+fn wait_zone() -> Result<String, String> {
+    let dir = Path::new("/sys/class/thermal");
+    let t = Instant::now();
+    loop {
+        let (name, z) = board::fan_zone(dir);
+        let reading = matches!(z, board::FpgaZone::Reading { .. });
+        if reading || t.elapsed() >= Duration::from_millis(ZONE_LIMIT_MS) {
+            return board::check_zone(name, &z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
+        }
+        std::thread::sleep(Duration::from_millis(ZONE_POLL_MS));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Break it catches: `--power-off --yes` exiting 0 when a supply write failed, or 1 when both switched; a switch
+    // without `--yes` or after the hand-over could not be deleted.
+    #[test]
+    fn the_power_off_fails_when_a_supply_did_not_switch() {
+        let yes = ["--power-off".to_string(), "--yes".to_string()];
+        let run = |args: &[String], forget: bool, bad: Option<&'static str>| {
+            let tried = std::cell::RefCell::new(Vec::new());
+            let code = power_off(
+                args,
+                || forget,
+                || {
+                    b::power_down(
+                        &mut |n, _| {
+                            tried.borrow_mut().push(n.to_string());
+                            if Some(n) == bad {
+                                Err(format!("{}: write failed", n))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        &mut |_| {},
+                    )
+                },
+            );
+            (code, tried.into_inner().join(" "))
+        };
+        let both = "afe_power adc_power".to_string();
+        assert_eq!(run(&yes, true, None), (0, both.clone()));
+        assert_eq!(run(&yes, true, Some(b::line::ADC_POWER)), (1, both.clone()), "the second line failing");
+        assert_eq!(run(&yes, true, Some(b::line::AFE_POWER)), (1, both), "the first line failing");
+        assert_eq!(run(&yes[..1], true, None), (0, String::new()), "without --yes nothing is switched");
+        assert_eq!(run(&yes, false, None), (2, String::new()), "a hand-over that stays: nothing is switched");
+    }
+
+    // Break it catches: a value in other units than whole millivolts taken, the defaults not 0 and AUTO, a setting
+    // outside the first target's limits taken (the offset's ±1 V, the level's 4.5 divisions about the screen's centre),
+    // an option given twice taken by its first value.
+    #[test]
+    fn the_offset_and_level_are_whole_millivolts_within_the_limits() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST });
+        let s = settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--yes"])).unwrap();
+        assert_eq!((s.offset_nv, s.level_nv, s.sweep), (-150_000_000, 150_000_000, ff::Sweep::Auto));
+        assert!(settings(&a(&["--offset-mv", "1000", "--level-mv", "-1225"])).is_ok());
+        for (bad, why) in [
+            (a(&["--level-mv", "1.5"]), "--level-mv takes whole millivolts"),
+            (a(&["--offset-mv", "x"]), "--offset-mv takes whole millivolts"),
+            (a(&["--offset-mv", "1001"]), "beyond ±1000 mV"),
+            (a(&["--offset-mv", "-99999999999999"]), "beyond ±1000 mV"),
+            (a(&["--level-mv", "226"]), "outside -225 to 225 mV"),
+            (a(&["--offset-mv", "-150", "--level-mv", "-76"]), "outside -75 to 375 mV"),
+            (a(&["--level-mv", "0", "--level-mv", "350"]), "--level-mv given twice"),
+            (a(&["--scale-mv", "0"]), "--scale-mv takes whole millivolts per division"),
+            (a(&["--scale-mv", "20000"]), "--scale-mv takes whole millivolts per division"),
+            (a(&["--scale-mv", "0.5"]), "--scale-mv takes whole millivolts per division"),
+            (a(&["--scale-mv", "-50"]), "--scale-mv takes whole millivolts per division"),
+            (a(&["--scale-mv", "99999999999999"]), "--scale-mv takes whole millivolts per division"),
+            (a(&["--scale-mv", "50", "--scale-mv", "100"]), "--scale-mv given twice"),
+            (a(&["--scale-mv", "65", "--offset-mv", "1001"]), "beyond ±1000 mV at 65 mV/div"),
+            (a(&["--scale-mv", "66", "--offset-mv", "10001"]), "beyond ±10000 mV at 66 mV/div"),
+            (a(&["--scale-mv", "100", "--level-mv", "451"]), "outside -450 to 450 mV"),
+        ] {
+            assert!(settings(&bad).unwrap_err().contains(why), "{:?}", bad);
+        }
+        // the scale's limits: the data sheet's offset ranges, the level within 4.5 divisions of the scale
+        let s = settings(&a(&["--scale-mv", "100", "--offset-mv", "-2000", "--level-mv", "2450"])).unwrap();
+        assert_eq!((s.vertical.scale_nv, s.offset_nv, s.level_nv), (100_000_000, -2_000_000_000, 2_450_000_000));
+        assert_eq!((s.vertical.coupling, s.vertical.band), (ff::Coupling::Dc, ff::Band::Full));
+        for (mv, offset, level) in [
+            ("1", "1000", "-1000"),
+            ("270", "10000", "-10000"),
+            ("275", "20000", "-20000"),
+            ("2750", "20000", "-20000"),
+            ("10000", "-100000", "100000"),
+        ] {
+            let args = a(&["--scale-mv", mv, "--offset-mv", offset, "--level-mv", level]);
+            assert!(settings(&args).is_ok(), "{} mV/div", mv);
+        }
+    }
+
+    // Break it catches: a time base in other units than whole ns/div or off the 1-2-5 grid taken, a depth other than the
+    // covered ones taken, a pair the view refuses taken (above 500 MSa/s, no whole samples per pixel, beyond 20 ms/div),
+    // the defaults not the first target's, an option given twice taken by its first value, a position other than 0.
+    #[test]
+    fn the_time_base_and_depth_are_whole_values_the_view_covers() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(horizontal(&a(&["--yes"])).unwrap(), ff::FIRST_HORIZONTAL);
+        let h = horizontal(&a(&["--timebase-ns", "2000", "--depth", "10000"])).unwrap();
+        assert_eq!(h, ff::Horizontal { timebase_fs: 2_000_000_000, depth: 10_000, delay_fs: 0 });
+        assert_eq!(horizontal(&a(&["--timebase-ns", "200", "--depth", "1000"])).unwrap().timebase_fs, 200_000_000);
+        assert_eq!(horizontal(&a(&["--depth", "1000000"])).unwrap().depth, 1_000_000, "1M at 200 us/div");
+        assert_eq!(horizontal(&a(&["--timebase-ns", "20000000"])).unwrap().timebase_fs, 20_000_000_000_000);
+        for (bad, why) in [
+            (a(&["--timebase-ns", "0.2"]), "--timebase-ns takes whole nanoseconds per division of the 1-2-5 grid"),
+            (a(&["--timebase-ns", "300"]), "--timebase-ns takes whole nanoseconds"),
+            (a(&["--timebase-ns", "-200000"]), "--timebase-ns takes whole nanoseconds"),
+            (a(&["--timebase-ns", "99999999999999999"]), "--timebase-ns takes whole nanoseconds"),
+            (a(&["--depth", "10k"]), "--depth takes the points 1000, 10000, 100000 or 1000000"),
+            (a(&["--depth", "5000000"]), "--depth takes the points"),
+            (a(&["--depth", "0"]), "--depth takes the points"),
+            (a(&["--timebase-ns", "1000"]), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
+            (a(&["--timebase-ns", "5000"]), "125 MSa/s gives no whole number"),
+            (a(&["--timebase-ns", "50000000"]), "the record and AUTO's timeout take longer"),
+            (a(&["--timebase-ns", "2000", "--depth", "1000000"]), "4000 MSa/s is above"),
+            (a(&["--timebase-ns", "2000", "--timebase-ns", "200000"]), "--timebase-ns given twice"),
+            (a(&["--depth", "1000", "--depth", "10000"]), "--depth given twice"),
+        ] {
+            assert!(horizontal(&bad).unwrap_err().contains(why), "{:?}: {:?}", bad, horizontal(&bad));
+        }
+    }
+
+    // Break it catches: a front end's words taken from another chip, CH4's set-up words instead of the application's,
+    // a register missing.
+    #[test]
+    fn the_front_ends_words_are_handed_over_per_chip() {
+        let chips: Vec<afe_init::Chip> = (0..4)
+            .map(|c| afe_init::Chip {
+                chip: c,
+                words: [c as u16 + 1; 6],
+                status_rest: 0,
+                writes: 0,
+                reads: 0,
+            })
+            .collect();
+        let ch4: Vec<(u8, u16)> = handover::AFE_REGS.iter().map(|&r| (r, 0x4000 | r as u16)).collect();
+        let w = afe_words(&chips, &ch4);
+        assert_eq!(w[3], handover::AFE_REGS.map(|r| 0x4000 | r as u16));
+        for c in 0..3 {
+            let after = afe_init::shadows_after(&chips[c].words);
+            assert_eq!(w[c].to_vec(), handover::AFE_REGS.map(|r| after.iter().find(|x| x.0 == r).unwrap().1).to_vec());
+        }
+        assert_ne!(w[0], w[1]);
+    }
+}
