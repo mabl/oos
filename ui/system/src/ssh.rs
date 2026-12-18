@@ -34,10 +34,27 @@ const TYPES: [(&str, &str); 7] = [
     ("sk-ecdsa-sha2-nistp256@openssh.com", "ecdsa-sk"),
 ];
 
-/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`), else in RAM under /run, not
-/// /tmp: Dropbear takes no key below a folder that others may write to, and /tmp is such a folder (1777).
+/// An image built for development has it (docs/ssh.md, Developer access): `/bin/oos-ssh` then keeps the SSH folder in
+/// RAM, also with the data partition there, lets in the image's keys only (`IMAGE_KEYS_DIR`) and stays on.
+pub const DEV_ACCESS: &str = "/etc/oos-ssh/dev-access";
+/// The folder of the image's trusted keys (`authorized_keys`), which Dropbear reads in developer access: part of the
+/// image, never written.
+pub const IMAGE_KEYS_DIR: &str = "/etc/oos-ssh";
+
+/// Whether the image has developer access (`DEV_ACCESS`).
+pub fn dev_access() -> bool {
+    Path::new(DEV_ACCESS).is_file()
+}
+
+/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`) and the image has no developer
+/// access (`DEV_ACCESS`), else in RAM under /run, not /tmp: Dropbear takes no key below a folder that others may write
+/// to, and /tmp is such a folder (1777).
 pub fn dir() -> PathBuf {
-    if crate::sysconf::data_partition() {
+    dir_of(crate::sysconf::data_partition(), dev_access())
+}
+
+fn dir_of(data_partition: bool, dev_access: bool) -> PathBuf {
+    if data_partition && !dev_access {
         "/oos/ssh".into()
     } else {
         "/run/oos-ssh".into()
@@ -329,14 +346,27 @@ pub fn listens() -> bool {
     state_listens(&state())
 }
 
+/// `oos-ssh`'s argument for `apply`; None: nothing to run.
+fn apply_arg(on: bool, dev_access: bool) -> Option<&'static str> {
+    match (on, dev_access) {
+        (true, _) => Some("restart"),
+        (false, false) => Some("stop"),
+        (false, true) => None,
+    }
+}
+
 fn state_listens(state: &str) -> bool {
     state.starts_with("on")
 }
 
 /// Starts the server again with the current settings (`on`) or stops it with its sessions. The script runs in its
-/// own thread: the first start makes host keys, and the frame loop does not wait.
+/// own thread: the first start makes host keys, and the frame loop does not wait. With developer access SSH is not
+/// stopped: the image switches it on, the settings do not (`oos-ssh stop` would refuse too).
 pub fn apply(on: bool) {
-    let arg = if on { "restart" } else { "stop" };
+    let Some(arg) = apply_arg(on, dev_access()) else {
+        eprintln!("oos-ui: developer SSH: not stopped, the image keeps it on (docs/ssh.md)");
+        return;
+    };
     std::thread::spawn(move || {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(LOG);
         let mut c = std::process::Command::new(SCRIPT);
@@ -367,6 +397,26 @@ mod tests {
         let mut n = vec![0u8; 1 + bits / 8];
         n[1] = 0x80;
         format!("ssh-rsa {} r@h", crate::base64::encode(&wire(&[b"ssh-rsa", &[1, 0, 1], &n])))
+    }
+
+    // Break it catches: an image with developer access whose SSH page and key import work on the card's folder while
+    // oos-ssh serves the one in RAM (and so write the card)
+    // Break it catches: oos-ui stopping the SSH of an image with developer access because the card's settings say
+    // `remote.ssh = off`, while its page says it is on
+    #[test]
+    fn developer_access_is_not_stopped() {
+        assert_eq!(apply_arg(false, true), None);
+        assert_eq!(apply_arg(false, false), Some("stop"));
+        assert_eq!(apply_arg(true, true), Some("restart"));
+        assert_eq!(apply_arg(true, false), Some("restart"));
+    }
+
+    #[test]
+    fn developer_access_keeps_the_folder_in_ram() {
+        assert_eq!(dir_of(true, false), PathBuf::from("/oos/ssh"));
+        assert_eq!(dir_of(false, false), PathBuf::from("/run/oos-ssh"));
+        assert_eq!(dir_of(true, true), PathBuf::from("/run/oos-ssh"));
+        assert_eq!(dir_of(false, true), PathBuf::from("/run/oos-ssh"));
     }
 
     #[test]

@@ -8,7 +8,12 @@ if [ -r /proc/device-tree/model ]; then
 	echo "model:   $(tr -d '\000' < /proc/device-tree/model)"
 fi
 echo "eth0:    $(ip -4 addr show eth0 2>/dev/null | awk '/inet /{print $2}')"
-echo "access:  ssh root@<ip>   (password or key, once on: System > Network > Remote services)"
+# developer access (oos-ssh, docs/ssh.md): on at every start, the image's keys only, from the image's list
+if [ -f "${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}" ]; then
+	echo "access:  ssh root@<ip>   (developer access: image keys only, from the image's list)"
+else
+	echo "access:  ssh root@<ip>   (password or key, once on: System > Network > Remote services)"
+fi
 [ ! -r "${OOS_BOARD_FILE:-/etc/oos-board}" ] || . "${OOS_BOARD_FILE:-/etc/oos-board}"
 if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
 	echo "boot:    U-Boot starts OOS at power-on"

@@ -14,10 +14,18 @@
 # who may connect and the firewall (oos-firewall) is loaded: port 22 never opens to anyone else. Password login is
 # only switched off while at least one trusted key is there, so a key file emptied by hand cannot lock root out.
 # One line of state for System > Network > Remote services > SSH settings in /tmp/oos-ssh.state.
+# Developer access (docs/ssh.md): an image built for development carries /etc/oos-ssh/dev-access, a `net.allow` line.
+# SSH then listens at every start, whatever `remote.ssh` and `ssh.password` say, for the keys of the image's own
+# /etc/oos-ssh/authorized_keys only (Dropbear reads that file, nothing in RAM adds a key), from that list (oos-firewall
+# opens port 22 to it alone); `stop` leaves it on. Host keys and password are made in /run/oos-ssh: nothing of the
+# card's SSH folder is read or written.
 bin=$(dirname "$0")
 conf() { "$bin/oos-conf" "$@"; }
+dev=${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}
+[ -f "$dev" ] || dev=
+image_keys=/etc/oos-ssh
 if [ -n "${OOS_SSH_DIR:-}" ]; then dir=$OOS_SSH_DIR
-elif [ -d /oos/setups ]; then dir=/oos/ssh
+elif [ -d /oos/setups ] && [ -z "$dev" ]; then dir=/oos/ssh
 else dir=/run/oos-ssh; fi
 state_file=${OOS_SSH_STATE:-/tmp/oos-ssh.state}
 pidfile=/run/dropbear.pid
@@ -62,11 +70,14 @@ prepare() {
 		[ -s "$k.pub" ] || "$bin/dropbearkey" -y -f "$k" 2>/dev/null | grep -E '^(ssh-|ecdsa-)' > "$k.pub"
 	done
 	# a new folder takes the keys built into the image (OOS_SSH_AUTHORIZED_KEYS, tools/ssh-keys.py validate); an image
-	# update never replaces the keys there, and a key deleted from the folder does not come back
-	if [ ! -f "$dir/authorized_keys" ]; then
-		if [ -s /etc/oos-ssh/authorized_keys ]; then cp /etc/oos-ssh/authorized_keys "$dir/authorized_keys"; else : > "$dir/authorized_keys"; fi
+	# update never replaces the keys there, and a key deleted from the folder does not come back. Developer access
+	# reads the image's file itself
+	if [ -z "$dev" ]; then
+		if [ ! -f "$dir/authorized_keys" ]; then
+			if [ -s $image_keys/authorized_keys ]; then cp $image_keys/authorized_keys "$dir/authorized_keys"; else : > "$dir/authorized_keys"; fi
+		fi
+		chmod 600 "$dir/authorized_keys"
 	fi
-	chmod 600 "$dir/authorized_keys"
 	sync
 	# root only, in RAM: the image has no user database of its own. The serial console's shell asks for nothing.
 	hash=$(mkpasswd -m sha512 -P 0 < "$dir/password") && [ -n "$hash" ] || { log "no password hash"; return 1; }
@@ -75,7 +86,8 @@ prepare() {
 	echo "root:x:0:" > /etc/group
 	echo "/bin/sh" > /etc/shells
 	(umask 077; echo "root:$hash::0:99999:7:::" > /etc/shadow)
-	# `ssh-copy-id` writes ~/.ssh/authorized_keys: the same file Dropbear reads (-D)
+	# `ssh-copy-id` writes ~/.ssh/authorized_keys: the same file Dropbear reads (-D); with developer access Dropbear
+	# reads the image's, and a key written here does nothing
 	mkdir -p /root
 	[ -L /root/.ssh ] || [ ! -e /root/.ssh ] && ln -sfn "$dir" /root/.ssh
 	return 0
@@ -83,11 +95,21 @@ prepare() {
 
 start() {
 	listener > /dev/null && { log "already listening"; return 0; }
-	case "$(conf remote.ssh off)" in
-	on|true|1) ;;
-	*) state "off"; return 0;;
-	esac
-	[ -n "$(conf net.allow)" ] || { state "off: needs net.allow"; return 0; }
+	if [ -n "$dev" ]; then
+		# what the firewall opens port 22 to: the address prefixes of the file's list that parse
+		allow=$("$bin/oos-firewall" --dev-prefixes 2>/dev/null)
+		[ -n "$allow" ] || { state "off: developer access, net.allow names nothing usable"; return 0; }
+		keydir=$image_keys
+		[ -f $keydir/authorized_keys ] && [ ! -L $keydir/authorized_keys ] || { state "off: developer access without a trusted key"; return 1; }
+	else
+		case "$(conf remote.ssh off)" in
+		on|true|1) ;;
+		*) state "off"; return 0;;
+		esac
+		allow=$(conf net.allow)
+		keydir=$dir
+	fi
+	[ -n "$allow" ] || { state "off: needs net.allow"; return 0; }
 	"$bin/nft" list table inet oos_fw > /dev/null 2>&1 || { state "off: firewall not loaded"; return 1; }
 	prepare || { state "off: failed, see /tmp/oos-ssh.log"; return 1; }
 	# `net.ipv6 = off` (the default): IPv4 only, as the web remote, SCPI and VXI-11 (docs/network.md 8); a bare
@@ -97,15 +119,22 @@ start() {
 	on) port=22;;
 	*) port=0.0.0.0:22;;
 	esac
-	set -- -F -E -p "$port" -P $pidfile -D "$dir" -r "$dir/dropbear_ed25519_host_key" -r "$dir/dropbear_ecdsa_host_key"
+	set -- -F -E -p "$port" -P $pidfile -D "$keydir" -r "$dir/dropbear_ed25519_host_key" -r "$dir/dropbear_ecdsa_host_key"
 	# lines that carry a key of a type Dropbear takes (a comment or a stray line is no way in)
-	keys=$(grep -cE '^([^#].*[[:space:]])?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+AAAA' "$dir/authorized_keys")
+	keys=$(grep -cE '^([^#].*[[:space:]])?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+AAAA' "$keydir/authorized_keys")
 	how="password and keys"
-	case "$(conf ssh.password on)" in
-	off|false|0)
-		if [ "$keys" -gt 0 ]; then set -- "$@" -s; how="keys only"
-		else how="password kept, no key"; fi;;
-	esac
+	if [ -n "$dev" ]; then
+		# nobody can see the password of a folder in RAM: without a key nobody could log in. Dropbear checks the file
+		# and every folder up to / (root's, not writable by others) itself
+		[ "$keys" -gt 0 ] || { state "off: developer access without a trusted key"; return 1; }
+		set -- "$@" -s; how="developer access, keys only"
+	else
+		case "$(conf ssh.password on)" in
+		off|false|0)
+			if [ "$keys" -gt 0 ]; then set -- "$@" -s; how="keys only"
+			else how="password kept, no key"; fi;;
+		esac
+	fi
 	setsid "$bin/dropbear" "$@" < /dev/null >> /tmp/oos-ssh.log 2>&1 &
 	n=0
 	until listener > /dev/null; do
@@ -120,6 +149,8 @@ case "${1:-}" in
 start) start;;
 restart) stop_listener; start;;
 stop)
+	# the image switches developer access on, not the settings: oos-ui's switch has nothing to stop
+	[ -n "$dev" ] && { log "developer access: not stopped (the image sets it)"; exit 0; }
 	stop_listener
 	for p in $(pidof dropbear); do kill "$p"; done
 	state "off";;

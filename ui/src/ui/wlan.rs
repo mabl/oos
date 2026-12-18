@@ -491,6 +491,9 @@ impl Ui {
             Item::NetWeb if !self.sys.remote_web => "off".into(),
             Item::NetWeb if self.net.addr.is_empty() => "not connected".into(),
             Item::NetWeb => format!("http://{}:8080", self.net.addr),
+            // developer access (docs/ssh.md): no password login, the keys of the image alone; shorter than the line
+            // it replaces, so it fits where that one does
+            Item::NetPorts if self.ssh_dev() => "SCPI 5555, VXI-11, SSH 22 (image keys only)".into(),
             Item::NetPorts => "SCPI 5555, VXI-11, SSH 22 (password or key)".into(),
             _ => {
                 let l = &self.wlan.link;

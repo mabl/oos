@@ -158,9 +158,10 @@ ip link set eth0 up 2>/dev/null
 		rm -f /tmp/oos-net.fallback
 	fi
 ) < /dev/null > /dev/null 2>&1 &
-# 3) the remote shell: SSH (Dropbear, oos-ssh, docs/network.md 7; off unless remote.ssh = on and net.allow is set)
-#    after the firewall, in the background: the first start makes the password and the host keys in /oos/ssh. There
-#    is no telnet (ADR 0054); `remote.telnet` in an old /oos/system.conf is ignored
+# 3) the remote shell: SSH (Dropbear, oos-ssh, docs/network.md 7; off unless remote.ssh = on and net.allow is set, or
+#    the image has developer access, docs/ssh.md) after the firewall, in the background: the first start makes the
+#    password and the host keys in /oos/ssh. There is no telnet (ADR 0054); `remote.telnet` in an old
+#    /oos/system.conf is ignored
 (setsid sh -c '/bin/oos-ssh start >> /tmp/oos-ssh.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 # 3b) the rear USB port as a network link to one computer (oos-gadget, docs/usb-device.md; off unless usb.net = on),
 #     after the firewall, in the background: it waits for the port's device controller

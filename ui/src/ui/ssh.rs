@@ -11,10 +11,21 @@ use crate::ssh::{self, Keys};
 
 /// Keys listed in the dialog; the rest is counted.
 const LIST_SHOWN: usize = 10;
+/// Developer access (docs/ssh.md): what the switches and the keys rows answer.
+pub(super) const DEV_SET: &str = "Developer SSH: on at every start, image keys only, set by the image";
+const DEV_KEYS: &str = "Developer SSH: the trusted keys are the image's, read-only";
+const DEV_PASS: &str = "Developer SSH: no password login, image keys only";
+/// The Remote services row of SSH with developer access, drawn as text (`ssh_fixed`): also the mark of an image that
+/// keeps it.
+pub(super) const DEV_ROW: &str = "Developer SSH \u{2014} image keys only";
+/// The Password login row with developer access, drawn as text.
+const DEV_PASSWORD_ROW: &str = "off: image keys only";
 
 pub(super) struct SshUi {
     /// the SSH folder; none in host tests and before `set_ssh_dir`
     pub dir: Option<std::path::PathBuf>,
+    /// developer access (`set_ssh_dev`): the folder of the image's trusted keys, read only
+    pub dev_keys: Option<std::path::PathBuf>,
     /// where the USB stick is mounted
     pub stick: std::path::PathBuf,
     pub keys: Vec<ssh::Key>,
@@ -28,6 +39,7 @@ impl Default for SshUi {
     fn default() -> Self {
         SshUi {
             dir: None,
+            dev_keys: None,
             stick: "/mnt/usb".into(),
             keys: Vec::new(),
             state: String::new(),
@@ -44,6 +56,23 @@ impl Ui {
         self.ssh.read_at = None;
     }
 
+    /// Developer access (main.rs, `ssh::dev_access`): SSH is on whatever the switches say, for the image's trusted keys
+    /// in `keys_dir` only, which the page lists and never changes.
+    pub fn set_ssh_dev(&mut self, keys_dir: std::path::PathBuf) {
+        self.ssh.dev_keys = Some(keys_dir);
+        self.ssh.read_at = None;
+    }
+
+    pub(super) fn ssh_dev(&self) -> bool {
+        self.ssh.dev_keys.is_some()
+    }
+
+    /// The rows of switches that developer access fixes (the SSH switch, Password login): drawn as a line of text, their
+    /// value (`menu_dialog::ctl`), not as the switch of the setting saved on the card, which says nothing about them.
+    pub(super) fn ssh_fixed(&self, it: Item) -> bool {
+        self.ssh_dev() && matches!(it, Item::RemSsh | Item::SshPassword)
+    }
+
     /// Reads the keys, the state and the host key again once a second while one of the two pages is open: the script
     /// changes the state, `ssh-copy-id` the keys. The network the scope is on for Allowed too (ui/remote.rs).
     pub(super) fn ssh_poll(&mut self) {
@@ -58,9 +87,10 @@ impl Ui {
     fn ssh_read(&mut self) {
         self.ssh.read_at = Some(self.now);
         let Some(d) = self.ssh.dir.clone() else { return };
-        match Keys::load(&d) {
+        let kd = self.ssh.dev_keys.clone().unwrap_or_else(|| d.clone());
+        match Keys::load(&kd) {
             Ok(k) => self.ssh.keys = k.keys(),
-            Err(e) => eprintln!("oos-ui: {}: {}", d.join(ssh::KEYS_FILE).display(), e),
+            Err(e) => eprintln!("oos-ui: {}: {}", kd.join(ssh::KEYS_FILE).display(), e),
         }
         self.ssh.state = ssh::state();
         self.ssh.host_fp = ssh::host_fingerprint(&d);
@@ -109,9 +139,10 @@ impl Ui {
     pub(super) fn ssh_value(&self, it: Item) -> Option<String> {
         let s = &self.ssh;
         Some(match it {
-            Item::SshState if !self.sys.remote_ssh => "off".into(),
+            Item::SshState if !self.sys.remote_ssh && !self.ssh_dev() => "off".into(),
             Item::SshState if s.state.is_empty() => "not started".into(),
             Item::SshState => s.state.clone(),
+            Item::SshPassword if self.ssh_dev() => DEV_PASSWORD_ROW.into(),
             Item::SshPassword => on_off(self.sys.ssh_password),
             Item::SshHostKey => {
                 s.host_fp.as_ref().map_or("not made yet".into(), |f| format!("{}\u{2026}", &f[..f.len().min(19)]))
@@ -136,6 +167,10 @@ impl Ui {
         if it != Item::SshPassword {
             return false;
         }
+        if self.ssh_dev() {
+            self.toast(DEV_SET);
+            return true;
+        }
         if self.sys.ssh_password {
             if let Err(m) = ssh::password_off_allowed(self.ssh.keys.len()) {
                 self.toast(m);
@@ -150,6 +185,8 @@ impl Ui {
 
     pub(super) fn ssh_activate(&mut self, it: Item) -> bool {
         match it {
+            Item::SshImport | Item::SshRemove if self.ssh_dev() => self.toast(DEV_KEYS),
+            Item::SshShowPass if self.ssh_dev() => self.toast(DEV_PASS),
             Item::SshShowPass => self.dialog = Some(self.ssh_password_lines()),
             Item::SshKeyList => self.dialog = Some(self.ssh_key_lines()),
             Item::SshImport => self.ssh_import(),
@@ -193,7 +230,9 @@ impl Ui {
 
     fn ssh_key_lines(&self) -> Vec<String> {
         let mut d = vec!["Trusted keys".to_string()];
-        if self.ssh.keys.is_empty() {
+        if self.ssh_dev() {
+            d.push("Built into the image (developer SSH), read-only".into());
+        } else if self.ssh.keys.is_empty() {
             d.push("None. Import *.pub files from a USB stick,".into());
             d.push("or use ssh-copy-id with the password".into());
         }
@@ -205,7 +244,7 @@ impl Ui {
     }
 
     fn ssh_import(&mut self) {
-        let Some(dir) = self.ssh.dir.clone() else { return };
+        let Some(dir) = self.ssh.dir.clone().filter(|_| !self.ssh_dev()) else { return };
         if self.close_refuses("keys not changed") {
             return;
         }
@@ -232,7 +271,7 @@ impl Ui {
 
     /// A line of the remove picker.
     pub(super) fn ssh_remove_pick(&mut self, k: usize) {
-        let Some(dir) = self.ssh.dir.clone() else { return };
+        let Some(dir) = self.ssh.dir.clone().filter(|_| !self.ssh_dev()) else { return };
         if self.close_refuses("keys not changed") {
             return;
         }
@@ -348,6 +387,108 @@ mod tests {
         let lines = u.dialog.clone().unwrap();
         assert_eq!(lines[1], "ssh root@192.0.2.10");
         assert_eq!(lines[2], "Password  abcd-efgh-jkmn-pqrs");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An image with developer access: the image's keys in `image`, the card's settings with SSH off.
+    fn with_dev(name: &str) -> (Ui, std::path::PathBuf) {
+        let (mut u, d) = with_dir(name);
+        std::fs::create_dir_all(d.join("image")).unwrap();
+        std::fs::write(d.join("image").join("authorized_keys"), format!("{}\n", ED)).unwrap();
+        u.set_ssh_dev(d.join("image"));
+        u.sys.remote_ssh = false;
+        u.sys.ssh_password = true;
+        u.ssh_read();
+        (u, d)
+    }
+
+    // Break it catches: the panel saying SSH is off (the saved switch) while developer SSH listens, a switch that
+    // stops it, or keys imported into the folder in RAM while Dropbear reads the image's
+    #[test]
+    fn developer_ssh_is_shown_and_left_alone() {
+        let (mut u, d) = with_dev("dev");
+        assert_eq!(u.value(Item::RemSsh), DEV_ROW);
+        assert_ne!(u.value(Item::SshState), "off", "the listener's state, not the saved switch");
+        u.open_menu(MenuId::Remote);
+        u.adjust(Item::RemSsh, 1);
+        assert!(!u.sys.remote_ssh, "the switch changes nothing");
+        assert_eq!(u.toast.as_ref().unwrap().0, DEV_SET);
+        assert_eq!(u.value(Item::RemSsh), DEV_ROW);
+        u.open_menu(MenuId::Ssh);
+        assert_eq!(u.value(Item::SshPassword), "off: image keys only");
+        u.select_option(Item::SshPassword, "Off");
+        assert!(u.sys.ssh_password, "the card's setting stays as it is");
+        assert_eq!(u.value(Item::SshKeys), "1");
+        u.activate(Item::SshKeyList);
+        let lines = u.dialog.take().unwrap();
+        assert!(lines.iter().any(|l| l.contains("read-only")) && lines.iter().any(|l| l.contains("tester@host")));
+        u.activate(Item::SshShowPass);
+        assert!(u.dialog.is_none(), "no password to show: password login is off");
+        assert_eq!(u.toast.as_ref().unwrap().0, DEV_PASS);
+        u.stick.mounted = true;
+        std::fs::write(d.join("usb").join("other.pub"), ED.replace("tester@host", "other@host")).unwrap();
+        u.activate(Item::SshImport);
+        assert_eq!(u.toast.as_ref().unwrap().0, DEV_KEYS);
+        u.activate(Item::SshRemove);
+        assert_eq!(u.toast.as_ref().unwrap().0, DEV_KEYS);
+        assert!(u.pick.is_none());
+        assert!(!d.join("ssh").join("authorized_keys").exists(), "nothing written to the folder in RAM");
+        assert_eq!(std::fs::read_to_string(d.join("image").join("authorized_keys")).unwrap(), format!("{}\n", ED));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Whether the screen shows, in the control of row `it` of the open menu, the line `text` and nothing else: the
+    /// menu rendered, against the same picture with that control cleared to the dialog's background and the line drawn
+    /// there as a text row draws it, in a font that fits the row.
+    fn drawn_as_text(u: &mut Ui, it: Item, text: &str) -> bool {
+        u.toast = None;
+        let mut cv = Canvas::new(W, H);
+        u.render(&mut cv);
+        let c = u.dlg_layout().unwrap().rows.iter().find(|r| r.it == it).unwrap().ctrl;
+        let f = u.text_row_font(c.w, text);
+        assert!(f.width(text) <= c.w, "{:?}: '{}' wider than its row", it, text);
+        let mut want = Canvas::new(W, H);
+        want.px = cv.px.clone();
+        want.fill(c, DLG_BG);
+        want.text_in(f, c, 1, text, TEXT);
+        let at = |y: i32, x: i32| (y * W + x) as usize;
+        (c.y..c.y + c.h).all(|y| (c.x..c.x + c.w).all(|x| cv.px[at(y, x)] == want.px[at(y, x)]))
+    }
+
+    fn ctl_of(u: &Ui, it: Item) -> Ctl {
+        u.dlg_layout().unwrap().rows.iter().find(|r| r.it == it).unwrap().ctl.clone()
+    }
+
+    // Break it catches: the SSH row drawn as the switch of the saved `remote.ssh` (Off) while developer SSH listens,
+    // its marker only in a value nobody sees (found on a unit); Password login drawn as a switch; the Firewall row and
+    // the Network page's Other access line saying nothing of SSH's own list and keys
+    #[test]
+    fn developer_ssh_rows_are_drawn_as_their_text() {
+        let (mut u, d) = with_dir("drawn-switch");
+        u.open_menu(MenuId::Remote);
+        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Switch(true)), "without developer access: the switch");
+        u.sys.remote_ssh = false;
+        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Switch(false)));
+        assert!(!drawn_as_text(&mut u, Item::RemSsh, "Off"), "the check tells a switch from a line of text");
+        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on: this network"));
+        std::fs::remove_dir_all(&d).unwrap();
+
+        let (mut u, d) = with_dev("drawn");
+        u.open_menu(MenuId::Remote);
+        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Text));
+        assert!(drawn_as_text(&mut u, Item::RemSsh, DEV_ROW));
+        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on: this network; SSH: developer list"));
+        u.sys.set_net_allow(Some("192.0.2.0/24"));
+        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on; SSH: developer list"));
+        // a tap on the row changes nothing
+        let c = u.dlg_layout().unwrap().rows.iter().find(|r| r.it == Item::RemSsh).unwrap().ctrl;
+        u.tap(c.x + c.w / 2, c.y + c.h / 2);
+        assert!(!u.sys.remote_ssh);
+        u.open_menu(MenuId::Ssh);
+        assert!(matches!(ctl_of(&u, Item::SshPassword), Ctl::Text));
+        assert!(drawn_as_text(&mut u, Item::SshPassword, DEV_PASSWORD_ROW));
+        u.open_menu(MenuId::Network);
+        assert!(drawn_as_text(&mut u, Item::NetPorts, "SCPI 5555, VXI-11, SSH 22 (image keys only)"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

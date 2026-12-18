@@ -196,7 +196,7 @@ impl Ui {
         }
         let text = matches!(it, Item::MathExprI | Item::LogInfo | Item::CalStatus | Item::NetEth | Item::NetMac);
         let text = text || matches!(it, Item::NetPorts | Item::NetWlan | Item::AcqAlias);
-        if text || PARTS.iter().any(|p| p.text.is_some_and(|f| f(it))) {
+        if text || PARTS.iter().any(|p| p.text.is_some_and(|f| f(it))) || self.ssh_fixed(it) {
             return Ctl::Text;
         }
         match Self::kind(it) {
