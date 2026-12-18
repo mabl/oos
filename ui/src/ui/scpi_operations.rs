@@ -29,6 +29,9 @@ pub(super) struct Ledger {
     pub serial: u64,
     /// the number of the SINGLE capture armed last
     pub single: u64,
+    /// An explicit Single has its receipt but has not reached the acquisition step yet.
+    #[cfg(oos_board = "mho")]
+    pub single_before_step: bool,
     /// the receipts of the finished jobs, the latest 128
     pub completed: std::collections::VecDeque<OperationToken>,
     /// what the remote query being run found still to come for its record (`Ui::query_scope`)
@@ -46,6 +49,14 @@ impl Ledger {
 
     /// A SINGLE capture is armed: it gets the next number.
     pub fn arm_single(&mut self) {
+        self.arm_single_for_edit();
+        #[cfg(oos_board = "mho")]
+        {
+            self.single_before_step = true;
+        }
+    }
+
+    pub fn arm_single_for_edit(&mut self) {
         self.single = self.next();
     }
 }
@@ -187,6 +198,7 @@ impl Ui {
     }
     pub(crate) fn scpi_arm_operation(&mut self) {
         self.ops.arm_single();
+        self.single_armed = false;
     }
     pub(crate) fn scpi_operations(&self) -> Operations {
         Operations {

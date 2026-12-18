@@ -179,8 +179,16 @@ impl Ui {
             return None;
         }
         let first = self.top_buttons().first().map_or(self.top_right(), |b| b.2.x);
-        let w = NUM_W * self.m.views as i32 + 2;
-        Some(Rect::new(first - 8 - w, 5, w, 30))
+        let reserve = self.view_box_reserve();
+        Some(Rect::new(first - reserve, 5, reserve - 8, 30))
+    }
+
+    pub(super) fn view_box_reserve(&self) -> i32 {
+        if self.m.views < 2 {
+            0
+        } else {
+            NUM_W * self.m.views as i32 + 10
+        }
     }
 
     pub(super) fn draw_view_box(&self, cv: &mut Canvas) {

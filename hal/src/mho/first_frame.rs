@@ -1369,17 +1369,7 @@ impl<I: Io> Seq<'_, I> {
     }
 
     fn capture_with_trigger(&mut self, range: CaptureRange, load: Option<(TriggerLoad, i64)>) {
-        self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
-        self.w(acq::scu::STATUS, self.s.s4034);
-        self.stop();
-        if let Some((load, timebase_fs)) = load {
-            self.load_trigger(load, timebase_fs);
-        }
-        self.dispatch(|s| {
-            s.w(SCU_TIMEOUT, 0);
-            s.w(SCU_INTERVAL, 0);
-            s.range(range.base(), range.base(), range.end(), RECORD_SEQUENCE | RANGE_SELECT, 0);
-        });
+        let _ = self.prepare_capture(range, load, false);
     }
 
     /// Polls the readable-frame gate and the current and base indices every `POLL_WAIT_US` until the gate is set,

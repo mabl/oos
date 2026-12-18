@@ -49,6 +49,8 @@ use oos_hal::mho::tpu::Slope;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+mod average_single;
+
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
@@ -152,6 +154,8 @@ struct Asked {
     holdoff: Result<i64, &'static str>,
     average_clear: u64,
     stamp: u64,
+    revision: u64,
+    software_trigger: bool,
     vertical: Option<Wanted>,
     others: [Option<Wanted>; 4],
     shape: ff::AcquisitionShape,
@@ -175,6 +179,10 @@ impl Asked {
 
 fn asked(out: &HwShared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option<Asked> {
     let g = lock(out);
+    asked_locked(&g, scope, primary)
+}
+
+fn asked_locked(g: &crate::board::Shared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option<Asked> {
     let channel = primary.index();
     let grouped = scope.lanes() != 1;
     let mut a = Asked {
@@ -184,6 +192,8 @@ fn asked(out: &HwShared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option
         holdoff: Ok(ff::HOLDOFF_FS),
         average_clear: 0,
         stamp: g.stamp,
+        revision: g.mho_raw.revision,
+        software_trigger: g.mho_raw.average_software_trigger,
         vertical: None,
         others: [None; 4],
         shape: scope.shape,
@@ -285,6 +295,8 @@ struct Own {
     single_done: Option<SingleArm>,
     waiting: bool,
     average_clear: u64,
+    counted_consumed: Option<u64>,
+    bench_average: average_single::Bench,
 }
 
 struct Other {
@@ -329,6 +341,8 @@ impl Own {
             single_done: None,
             waiting: false,
             average_clear: 0,
+            counted_consumed: None,
+            bench_average: average_single::Bench::Off,
         }
     }
 
@@ -455,7 +469,13 @@ impl Own {
         Ok(h)
     }
 
-    fn follow_group(&mut self, io: &mut impl ff::Io, out: &HwShared, request: &Asked) -> Result<(), String> {
+    fn follow_group(
+        &mut self,
+        io: &mut impl ff::Io,
+        out: &HwShared,
+        request: &Asked,
+        cleared: bool,
+    ) -> Result<(), String> {
         let a = request.vertical.expect("group request checked");
         let (first, cal, h) = self.target(&a)?;
         let source = request.shape.trigger();
@@ -481,7 +501,7 @@ impl Own {
         if changed {
             self.idle(io);
         }
-        self.enter_average(io, a.processing)?;
+        self.enter_average(io, a.processing, cleared)?;
         self.probe = a.probe();
         if first != self.settings {
             self.session.configured()?.change_input(
@@ -558,6 +578,16 @@ impl Own {
     /// A status line it writes replaces a NORMAL capture's waiting note, which the next capture says again. Err (a
     /// front-end write or gear line that failed) stops the thread.
     fn follow(&mut self, io: &mut impl ff::Io, out: &HwShared, w: Wanted) -> Result<(), String> {
+        self.follow_after_boundary(io, out, w, false)
+    }
+
+    fn follow_after_boundary(
+        &mut self,
+        io: &mut impl ff::Io,
+        out: &HwShared,
+        w: Wanted,
+        cleared: bool,
+    ) -> Result<(), String> {
         self.probe = w.probe();
         let (to, cal, h) = match self.target(&w) {
             Ok(t) => t,
@@ -582,7 +612,7 @@ impl Own {
         }
         self.refused = None;
         self.idle(io);
-        self.enter_average(io, w.processing)?;
+        self.enter_average(io, w.processing, cleared)?;
         let before_wide = self.view.rate == ff::SINGLE_HIGH_RATE && !high && to.vertical.band != ff::Band::Limit20;
         if before_wide {
             self.view = self.session.configured()?.horizontal(
@@ -659,8 +689,8 @@ impl Own {
         self.session.idle(io);
     }
 
-    fn enter_average(&mut self, io: &mut impl ff::Io, next: ff::Processing) -> Result<(), &'static str> {
-        if self.view.processing.average_count().is_none() && next.average_count().is_some() {
+    fn enter_average(&mut self, io: &mut impl ff::Io, next: ff::Processing, cleared: bool) -> Result<(), &'static str> {
+        if !cleared && self.view.processing.average_count().is_none() && next.average_count().is_some() {
             self.session.configured()?.clear_average(io);
         }
         Ok(())
@@ -787,6 +817,9 @@ impl Own {
             return Ok(Pass::Held);
         }
         let single_arm = now.single_arm();
+        if now.single && self.counted_consumed.is_some_and(|generation| now.stamp <= generation) {
+            return Ok(Pass::Held);
+        }
         if single_arm.is_some() && self.single_done == single_arm {
             return Ok(Pass::Held);
         }
@@ -813,6 +846,9 @@ impl Own {
             }
             return Ok(Pass::Held);
         }
+        if let Some(admission) = self.admit_average_single(now, sweep)? {
+            return self.counted_single(io, out, watch, now, admission);
+        }
         let capture_settings = |s: &Self| (s.session.trigger(), s.scope(), s.view, s.frame_settings());
         let before = capture_settings(self);
         if now.average_clear != self.average_clear {
@@ -823,7 +859,7 @@ impl Own {
         }
         self.follow_timers(io, sweep, holdoff)?;
         if self.scope().lanes() != 1 {
-            self.follow_group(io, out, &now)?;
+            self.follow_group(io, out, &now, false)?;
         } else if let Some(v) = now.vertical {
             self.follow(io, out, v)?;
         }
@@ -889,7 +925,7 @@ impl Own {
         for f in &got {
             self.seq += 1;
             let mut frame = self.screen_frame(f);
-            frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear));
+            frame.own_average = v.processing.average_count().map(|count| (count, now.average_clear, None));
             publish_as(out, frame, self.seq, stamp);
         }
         self.retain(out, range.end());
@@ -1344,6 +1380,9 @@ mod tests {
         pair: bool,
         mask: Option<u32>,
         force_releases: bool,
+        counted_gate: bool,
+        running: bool,
+        after_read: Option<Box<dyn FnOnce()>>,
     }
 
     impl Board {
@@ -1355,6 +1394,9 @@ mod tests {
     impl Bus for Board {
         fn wr(&mut self, off: u32, v: u32) {
             self.log.push(('w', off, v));
+            if off == 0x4004 {
+                self.running = v & ff::SCU_RUN != 0;
+            }
             if off == 0x4014 {
                 self.base = v;
                 self.looks = 0;
@@ -1369,7 +1411,7 @@ mod tests {
                 0x4034 => 1 << 13,
                 0x4080 => {
                     self.looks += 1;
-                    if !self.never && self.looks > self.gate_after {
+                    if !self.never && (!self.counted_gate || self.running) && self.looks > self.gate_after {
                         1 << 30
                     } else {
                         0
@@ -1409,6 +1451,9 @@ mod tests {
         fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
             self.reads.push(bytes);
             self.log.push(('c', bytes as u32, 0));
+            if let Some(after) = self.after_read.take() {
+                after();
+            }
             let mut frame = vec![0u8; 16];
             for i in 0..10_000u16 {
                 frame.extend((32768 + i % 7500).to_le_bytes());
@@ -1588,6 +1633,8 @@ mod tests {
             single_done: None,
             waiting: false,
             average_clear: 0,
+            counted_consumed: None,
+            bench_average: average_single::Bench::Off,
         }
     }
 
@@ -1767,6 +1814,146 @@ mod tests {
         );
         lock(&out).want.as_mut().unwrap().average_clear += 1;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "Clear replaces the old receipt");
+    }
+
+    fn counted_fixture(count: u32) -> (Own, HwShared, Board) {
+        let mut w = want_at(false, 0.0, 0.0);
+        w.single = true;
+        w.processing = ff::Processing::Average(count);
+        let out = shared(w);
+        let mut o = own();
+        o.bench_average = average_single::Bench::Synthetic;
+        (o, out, Board { counted_gate: true, ready: 1, ..Default::default() })
+    }
+
+    #[test]
+    fn counted_single_publishes_only_the_last_exact_read() {
+        let (mut o, out, mut b) = counted_fixture(2);
+        lock(&out).force = true;
+        let mut progress = Vec::new();
+        let mut watch = || {
+            let g = lock(&out);
+            assert!(g.queue.is_empty());
+            if let Some((_, count, _)) = g.mho_raw.average_progress {
+                progress.push(count);
+            }
+            Ok(())
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Published(1));
+        assert!(progress.contains(&0) && progress.contains(&1));
+        assert_eq!(b.reads, [20_016; 2]);
+        assert_eq!(writes(&b, 0x4014), [0; 4]);
+        assert_eq!(writes(&b, 0x10b4), [1, 0, 1, 0]);
+        assert_eq!(writes(&b, 0x10b0), [1]);
+        let reads: Vec<_> = b.log.iter().enumerate().filter(|(_, e)| e.0 == 'c').map(|(i, _)| i).collect();
+        let gap = &b.log[reads[0] + 1..reads[1]];
+        assert!(!gap.iter().any(|&(op, reg, _)| op == 'w' && matches!(reg, 0x10b0 | 0x10b4)));
+        assert!(b.log.iter().all(|&(op, reg, v)| op != 'w' || reg != ff::trig::MODE || v & ff::trig::FORCE == 0));
+        assert_eq!(lock(&out).queue.len(), 1);
+        assert_eq!(lock(&out).frame.own_average, Some((2, 0, Some(2))));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+    }
+
+    #[test]
+    fn counted_single_revalidates_the_generation_after_the_read() {
+        for action in 0..6 {
+            let (mut o, out, mut b) = counted_fixture(2);
+            let change = out.clone();
+            b.after_read = Some(Box::new(move || {
+                let mut g = lock(&change);
+                match action {
+                    0 => g.hold = true,
+                    1 => g.want = None,
+                    2 => g.want.as_mut().unwrap().average_clear += 1,
+                    3 => g.want.as_mut().unwrap().trig.level += 0.01,
+                    4 => g.stamp += 1,
+                    _ => g.mho_raw.revision += 2, // An observed setting or STOP round trip.
+                }
+            }));
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Rearm);
+            assert_eq!(b.reads, [20_016]);
+            assert_eq!(writes(&b, 0x10b4), [1, 0, 1, 0]);
+            assert_eq!(lock(&out).mho_raw.average_abort, Some(0));
+            assert!(lock(&out).queue.is_empty());
+            let (_, restored, _) = counted_fixture(2);
+            {
+                let mut g = lock(&out);
+                g.hold = false;
+                g.want = lock(&restored).want.take();
+            }
+            if action != 4 {
+                assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+                lock(&out).stamp += 1;
+            }
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            assert_eq!(b.reads.len(), 3);
+            assert_eq!(lock(&out).frame.stamp, 1);
+        }
+    }
+
+    #[test]
+    fn counted_single_never_retries_stale_gate_or_uncertain_read() {
+        for (stale, short, expected_reads) in [(true, 0, 0), (false, 2, 1)] {
+            let (mut o, out, mut b) = counted_fixture(2);
+            b.counted_gate = !stale;
+            b.short = short;
+            assert!(o.pass(&mut b, &out, &mut ok).is_err());
+            assert!(lock(&out).queue.is_empty());
+            assert!(lock(&out).mho_raw.average_progress.is_none());
+            assert_eq!(b.reads.len(), expected_reads);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert_eq!(b.reads.len(), expected_reads);
+            if stale {
+                assert!(!writes(&b, 0x4004).iter().any(|&w| w & ff::SCU_RUN != 0));
+            }
+        }
+    }
+
+    #[test]
+    fn counted_single_watchdog_discards_progress_while_waiting() {
+        let (mut o, out, mut b) = counted_fixture(16);
+        let mut watch = || {
+            if lock(&out).mho_raw.average_progress.is_some_and(|(_, k, _)| k > 0) {
+                Err("watchdog".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap_err(), "watchdog");
+        assert_eq!(b.reads, [20_016]);
+        let g = lock(&out);
+        assert!(g.queue.is_empty() && g.mho_raw.average_progress.is_none());
+    }
+
+    #[test]
+    fn counted_single_observes_stop_before_the_first_publication() {
+        let (mut o, out, mut b) = counted_fixture(2);
+        lock(&out).mho_raw.average_stop = Some(0);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(b.log.is_empty());
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        lock(&out).stamp += 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    }
+
+    #[test]
+    fn counted_single_cannot_claim_a_withdrawn_admission() {
+        let (mut o, out, mut b) = counted_fixture(2);
+        let old = asked(&out, o.scope(), o.primary).unwrap();
+        let admission = o.admit_average_single(old, Sweep::Normal).unwrap().unwrap();
+        lock(&out).want = None;
+        assert_eq!(o.counted_single(&mut b, &out, &mut ok, old, admission).unwrap(), Pass::Rearm);
+        assert!(b.log.is_empty());
+        assert!(lock(&out).mho_raw.average_generation.is_none());
+    }
+
+    #[test]
+    fn counted_single_does_not_claim_software_zone_triggers() {
+        let (mut o, out, mut b) = counted_fixture(2);
+        lock(&out).mho_raw.average_software_trigger = true;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.reads, [20_016]);
+        assert_eq!(lock(&out).frame.own_average, Some((2, 0, None)));
     }
 
     #[test]

@@ -62,8 +62,11 @@ impl Ui {
             self.sim_play = self.record_mode() && running;
             self.m.status = if running { TrigStatus::Wait } else { TrigStatus::Stop };
             if running && self.m.trig_mode == TrigMode::Single {
-                self.single_armed = false;
-                self.scpi_arm_operation();
+                if !previous_context && !self.record_mode() {
+                    self.single_settings_edited();
+                } else {
+                    self.scpi_arm_operation();
+                }
             }
             if !running && previous_context && !self.record_mode() {
                 self.cleared = true;

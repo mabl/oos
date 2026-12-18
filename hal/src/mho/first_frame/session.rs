@@ -6,6 +6,31 @@
 use super::*;
 use crate::mho::{lock::Lock, tpu::Slope};
 
+impl<I: Io> Seq<'_, I> {
+    pub(super) fn prepare_capture(
+        &mut self,
+        range: CaptureRange,
+        load: Option<(TriggerLoad, i64)>,
+        require_fresh: bool,
+    ) -> Result<(), &'static str> {
+        self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
+        self.w(acq::scu::STATUS, self.s.s4034);
+        self.stop();
+        if let Some((load, timebase_fs)) = load {
+            self.load_trigger(load, timebase_fs);
+        }
+        if require_fresh && self.rd(PLAY_CONTROL) & GATE != 0 {
+            return Err("Average Single: the readable gate did not clear before dispatch");
+        }
+        self.dispatch(|s| {
+            s.w(SCU_TIMEOUT, 0);
+            s.w(SCU_INTERVAL, 0);
+            s.range(range.base(), range.base(), range.end(), RECORD_SEQUENCE | RANGE_SELECT, 0);
+        });
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 enum Phase {
     Unconfigured,
@@ -180,6 +205,30 @@ impl Session {
 
     /// Rearming from playback includes the same full stop as an arm from the configured state.
     pub fn arm(&mut self, io: &mut impl Io, range: CaptureRange) -> Result<(), &'static str> {
+        self.arm_inner(io, range, false)
+    }
+
+    /// Begin a counted shot with an actual clear even if the accumulator was not previously active.
+    pub fn begin_average_single(&mut self, io: &mut impl Io) -> Result<(), &'static str> {
+        let was_average = self.view.is_some_and(|v| v.processing.average_count().is_some());
+        self.request_stop(io)?;
+        if !was_average {
+            self.configured()?.clear_average(io);
+        }
+        Ok(())
+    }
+
+    /// Arm one Average record at bank zero. A gate that survived the internal stop is not a new record.
+    pub fn arm_average_single(&mut self, io: &mut impl Io) -> Result<(), &'static str> {
+        let v = self.view.ok_or("the session has no prepared view")?;
+        if v.processing.average_count().is_none() || self.trigger().is_pulse() {
+            return Err("counted Single requires FPGA Average and an edge trigger");
+        }
+        let range = CaptureRange::new(v.cap, 0, std::num::NonZeroU32::MIN)?;
+        self.arm_inner(io, range, true)
+    }
+
+    fn arm_inner(&mut self, io: &mut impl Io, range: CaptureRange, fresh: bool) -> Result<(), &'static str> {
         if !matches!(self.phase, Phase::Configured | Phase::QuiesceRequested | Phase::Playback) {
             return Err("the session does not allow an arm");
         }
@@ -194,12 +243,14 @@ impl Session {
             if load.trigger.is_pulse() && view.rate > 500_000_000 {
                 return Err("pulse trigger is not covered above 500 MSa/s");
             }
-            self.scope.with(io, |q| q.capture_with_trigger(range, Some((load, view.h.timebase_fs))));
+            self.scope.with(io, |q| q.prepare_capture(range, Some((load, view.h.timebase_fs)), fresh))?;
             // The first edge arm after pulse restores the whole edge profile. Subsequent
             // edge-only captures take the same path as an acquisition started in Edge.
             if !load.trigger.is_pulse() {
                 self.trigger_load = None;
             }
+        } else if fresh {
+            self.scope.with(io, |q| q.prepare_capture(range, None, true))?;
         } else {
             self.scope.capture(io, range);
         }

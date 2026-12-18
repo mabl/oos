@@ -1204,6 +1204,13 @@ none of it.
   Average: 0x1004 bit 3, 0x10b0 = the number of averages - 1 (16: 0xf, 256: 0xff); program
   max(count - 1, 1) with the subtraction wrapping, so a count of 0 gives 0xffffffff and 1 and 2 give 1.
   High resolution sets no bit of 0x1004 but runs the digital filter (0x1098 1 to 0).
+- Counted Average Single, on the own path only: stop and pulse 0x10b4 from 1 to 0 before applying the shot's
+  configuration. At each arm, retain the normal capture stop, check the existing readable bit (0x4080 bit 30)
+  low before dispatch, and require it high with base and current both zero after dispatch. The upper bound is
+  programmed to zero. Retain the normal playback stop and read and decode exactly one record. Do not clear the
+  accumulator, reapply configuration or play a second time between these cycles. Neither the readable bit nor
+  the indices identify the accumulator's update count. The software count is conditional on qualification of
+  the exact path; it is not a hardware trigger counter. No counted cell is enabled by default.
 - Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points). 0x1118 is the selected memory length + 56,
   which is the depth in these settings; where the two differ it is the memory length, not the depth.
 - 50 ohm changes, of the FPGA's words, only the channel's gain and offset (0x14c8 0x41d to 0x42f, 0x14d0 0xfffffc52

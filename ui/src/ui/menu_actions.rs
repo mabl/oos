@@ -760,15 +760,23 @@ impl Ui {
     /// A change that makes `resets` start over (a row's `Setting::resets`, settings.rs): `Statistics` the picture,
     /// an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` nothing.
     pub(super) fn settings_changed_by(&mut self, resets: Resets) {
+        self.apply_settings_edit(resets, false);
+    }
+
+    /// An explicit SCPI Single already has an operation and will arm at the next step.
+    pub(crate) fn settings_changed_after_single(&mut self) {
+        self.apply_settings_edit(Resets::Statistics, true);
+    }
+
+    fn apply_settings_edit(&mut self, resets: Resets, explicit_single: bool) {
         if matches!(resets, Resets::Nothing { .. }) {
             return;
         }
         // whatever moved the upper level (50 %, SCPI's LEVel, a fit) leaves the two levels in order
         self.m.order_trigger_levels();
         self.cancel_bus_candidate(true);
-        if self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
-            self.single_armed = false;
-            self.scpi_arm_operation();
+        if !explicit_single && self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
+            self.single_settings_edited();
         }
         if self.m.run == RunState::Run {
             self.dirty_map = true;
@@ -776,6 +784,24 @@ impl Ui {
         if resets == Resets::Statistics {
             self.clear_measurement_statistics();
         }
+    }
+
+    pub(super) fn single_settings_edited(&mut self) {
+        #[cfg(oos_board = "mho")]
+        match self.src.mho_single_edit(&self.m, self.ops.single_before_step) {
+            crate::wave::SingleEdit::Ordinary => {}
+            crate::wave::SingleEdit::Keep => return,
+            crate::wave::SingleEdit::Cancelled => {
+                self.m.run = RunState::Stop;
+                self.m.status = TrigStatus::Stop;
+                self.single_armed = false;
+                self.cleared |= self.last[0].is_none();
+                self.toast("Average Single cancelled; press Single to start again");
+                return;
+            }
+        }
+        self.single_armed = false;
+        self.ops.arm_single_for_edit();
     }
 
     pub(super) fn activate(&mut self, it: Item) {

@@ -476,10 +476,25 @@ impl Board for Mho {
 
 /// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
 pub(crate) fn own_seeded() -> bool {
+    #[cfg(test)]
+    if TEST_OWN_SEEDED.get() {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     return own::SEEDED.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+#[cfg(test)]
+thread_local! {
+    // A fake own-acquisition source, scoped to the calling test thread.
+    static TEST_OWN_SEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_own_seeded() {
+    TEST_OWN_SEEDED.set(true);
 }
 
 pub(crate) const OWN_AVERAGES: [u32; 16] =

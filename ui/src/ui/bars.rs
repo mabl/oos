@@ -18,6 +18,57 @@ struct AuxCard<'a> {
     sub: &'a str,
 }
 
+#[cfg(all(test, oos_board = "mho"))]
+#[test]
+fn counted_single_draws_the_complete_update_count_in_the_top_bar() {
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    (ui.m.run, ui.m.trig_mode) = (RunState::Run, TrigMode::Single);
+    ui.refs[0] = Some(RefWave::test(vec![-1.0, 1.0], 1e-6, 0.0));
+    let render = |ui: &Ui| {
+        let mut cv = Canvas::new(ui.scr.w, ui.frame().top.h);
+        ui.draw_top(&mut cv);
+        cv
+    };
+    for (width, views, count, text) in [
+        (1024, 1, 16, "Average Single: 7/16"),
+        (1024, 1, 65536, "Average Single: 65535/65536"),
+        (520, 2, 65536, "65535/65536"),
+    ] {
+        ui.scr.w = width;
+        ui.m.views = views;
+        let done = if count == 16 { 7 } else { count - 1 };
+        crate::board::lock(&shared).mho_raw.average_progress = Some((ui.m.hw_stamp, done, count));
+        let x = ui.single_btn().right() + 8;
+        let right = ui.view_box().map_or_else(|| ui.top_buttons()[0].2.x, |r| r.x) - 12;
+        let glyph_width = ui.fonts().s.width(text);
+        assert!(x + glyph_width <= right, "{text}: {}", right - x);
+        let drawn = render(&ui);
+        let mut expected = Canvas::new(width, drawn.h);
+        expected.fill(ui.frame().top, BAR);
+        expected.text(&ui.fonts().s, x, 25, text, TEXT);
+        for y in 1..drawn.h - 1 {
+            let i = (y * width + x) as usize;
+            let j = (y * width + right) as usize;
+            assert_eq!(drawn.px[i..j], expected.px[i..j], "row {y}, caption {text}");
+        }
+    }
+
+    ui.scr.w = 1024;
+    ui.set_offline(true);
+    ui.m.run = RunState::Run; // a reference playing outranks hardware progress from the same stamp
+    let offline = render(&ui);
+    ui.set_offline(false);
+    ui.m.trig_mode = TrigMode::Normal;
+    let ordinary = render(&ui);
+    crate::board::lock(&shared).mho_raw.average_progress = None;
+    assert!(ordinary.px == render(&ui).px);
+    ui.set_offline(true);
+    ui.m.trig_mode = TrigMode::Single;
+    ui.m.run = RunState::Run;
+    assert!(offline.px == render(&ui).px);
+}
+
 impl Ui {
     /// Run state pill at the left of the top bar (wider for the larger text sizes); taller, with the waveform rate under
     /// the state, while the hardware runs (capture_rate.rs), and wide enough for that line.
@@ -91,6 +142,10 @@ impl Ui {
             all.insert(0, (TopBtn::Live, "Live"));
         }
         let required = self.single_btn().right() + 8 + f.s.width(&self.acq_caption().0) + 12;
+        #[cfg(oos_board = "mho")]
+        let required = self.average_single_updates().map_or(required, |updates| {
+            self.single_btn().right() + 8 + f.s.width(&updates) + 12 + self.view_box_reserve()
+        });
         let fits = |items: &[(TopBtn, &'static str)], padding: i32| {
             let width = items.iter().map(|(_, label)| (f.mb.width(label) + padding).max(40)).sum::<i32>()
                 + items.len().saturating_sub(1) as i32 * 6;
@@ -135,6 +190,15 @@ impl Ui {
             }
         }
         (caption, live)
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn average_single_updates(&self) -> Option<String> {
+        if self.record_mode() || self.m.run != RunState::Run || self.m.trig_mode != TrigMode::Single {
+            return None;
+        }
+        let (done, count) = self.src.mho_average_progress(self.m.hw_stamp)?;
+        Some(format!("{done}/{count}"))
     }
 
     /// Where the buttons of the top bar end: the leftmost of the status boxes.
@@ -302,7 +366,17 @@ impl Ui {
             self.menu_open && self.menu_root() == if self.record_mode() { MenuId::Ref } else { MenuId::Acquire };
         let tcol = if acq_open { ACCENT } else { TEXT };
         cv.set_clip(Rect::new(x0, top.y, (room - x0).max(1), top.h));
-        if live_acq {
+        #[cfg(oos_board = "mho")]
+        let updates = self.average_single_updates();
+        #[cfg(not(oos_board = "mho"))]
+        let updates: Option<String> = None;
+        if let Some(updates) = updates {
+            let full = format!("Average Single: {updates}");
+            let short = format!("Avg {updates}");
+            let shown = [&full, &short, &updates].into_iter().find(|t| x0 + f.s.width(t) <= room);
+            let (font, shown) = shown.map_or((&Fonts::get(0).s, &updates), |text| (&f.s, text));
+            cv.text(font, x0, 25, shown, tcol);
+        } else if live_acq {
             let (sr, depth) =
                 self.src.hw_rate_depth().map(|(r, n)| (r, n as _)).unwrap_or_else(|| self.m.srate_depth());
             let (bold, main, mode) = Self::top_acq(f, x0, room, sr, depth as f64, self.acq_name());

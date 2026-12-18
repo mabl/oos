@@ -132,7 +132,7 @@ fn previous_frame() -> Frame {
         fixed_ti: Some(99.0),
         nominal_ti: Some(-99.5),
         hw_avg: true,
-        own_average: Some((16, 99)),
+        own_average: Some((16, 99, Some(16))),
         reread: true,
         origin: Some(99),
         drawn: true,
