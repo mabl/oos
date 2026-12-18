@@ -12,6 +12,10 @@ oos_hal::if_board! { dho:
     mod dho;
     use dho as board;
 }
+oos_hal::if_board! { mho:
+    mod mho;
+    use mho as board;
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

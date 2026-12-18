@@ -459,7 +459,7 @@ fn mx(sum: u32, y: u32, z: u32, p: usize, e: u32, k: &[u32; 4]) -> u32 {
 }
 
 /// XXTEA (btea) decode in place, the standard 6 + 52/n rounds.
-fn xxtea_decode(v: &mut [u32], k: &[u32; 4]) {
+pub(crate) fn xxtea_decode(v: &mut [u32], k: &[u32; 4]) {
     let n = v.len();
     if n < 2 {
         return;
@@ -480,7 +480,7 @@ fn xxtea_decode(v: &mut [u32], k: &[u32; 4]) {
 
 /// XXTEA encode (for the tests: builds vendor files).
 #[cfg(test)]
-fn xxtea_encode(v: &mut [u32], k: &[u32; 4]) {
+pub(crate) fn xxtea_encode(v: &mut [u32], k: &[u32; 4]) {
     let n = v.len();
     if n < 2 {
         return;
@@ -524,13 +524,27 @@ pub(crate) fn item_key_fits(payload: &[u8], k: &[u32; 4]) -> bool {
     items(payload, k).model.is_some_and(|m| lookup(&m).is_some())
 }
 
-/// Decodes vendor.bin with the keys of this unit (`vendorkeys`).
+/// Decodes vendor.bin with the keys of this unit (`vendorkeys`): on the MHO900 from its DNA log, the whole file
+/// checked; elsewhere from the stock software.
 pub fn decode_vendor(file: &[u8]) -> Result<Vendor, String> {
-    #[cfg(test)]
-    let keys = Some(TEST_KEYS);
-    #[cfg(not(test))]
-    let keys = crate::vendorkeys::for_file(file);
-    decode_vendor_with(file, &keys.ok_or("no key for it in the stock software of this unit")?)
+    decode_unit(file)
+}
+
+#[cfg(test)]
+fn decode_unit(file: &[u8]) -> Result<Vendor, String> {
+    decode_vendor_with(file, &TEST_KEYS)
+}
+
+#[cfg(all(not(test), oos_board = "mho"))]
+fn decode_unit(file: &[u8]) -> Result<Vendor, String> {
+    crate::vendorkeys::decode_own(file)
+}
+
+#[cfg(all(not(test), not(oos_board = "mho")))]
+fn decode_unit(file: &[u8]) -> Result<Vendor, String> {
+    let keys = crate::vendorkeys::for_file(file)
+        .map_err(|why| format!("no key for it in the stock software of this unit ({})", why))?;
+    decode_vendor_with(file, &keys)
 }
 
 /// Decodes vendor.bin: XXTEA with the file key over the file; [crc32][len][payload] with crc32 over the payload; payload =
@@ -571,6 +585,110 @@ fn items(payload: &[u8], key: &[u32; 4]) -> Vendor {
         v.items.push((id, s));
     }
     v
+}
+
+/// The payload of a vendor file whose layout is checked whole (the MHO900): `Ok(None)` when its checksum does not match
+/// under `k` (another key); once it matches, the file around it must match the file format, its length
+/// the payload's rounded up to a word with ASCII '0' as padding, or the file is refused. `file` is whole words.
+#[cfg(oos_board = "mho")]
+pub(crate) fn vendor_payload_strict(file: &[u8], k: &[u32; 4]) -> Result<Option<Vec<u8>>, String> {
+    if file.len() < 8 || !file.len().is_multiple_of(4) {
+        return Err(format!("{} bytes, not whole words of a vendor file", file.len()));
+    }
+    let mut w = words(file);
+    xxtea_decode(&mut w, k);
+    let (crc, len) = (w[0], w[1] as usize);
+    let p = bytes(&w);
+    let Some(end) = 8usize.checked_add(len).filter(|&e| e <= p.len()) else { return Ok(None) };
+    if crate::crc32(&p[8..end]) != crc {
+        return Ok(None);
+    }
+    let want = end.div_ceil(4) * 4;
+    if p.len() != want {
+        return Err(format!(
+            "{} bytes after a payload of {} bytes, where the format specifies {}",
+            p.len() - end,
+            len,
+            want - end
+        ));
+    }
+    if p[end..].iter().any(|&c| c != b'0') {
+        return Err(format!("the {} padding bytes after the payload are not ASCII '0'", p.len() - end));
+    }
+    Ok(Some(p[8..end].to_vec()))
+}
+
+/// The records of a payload, read whole (the MHO900): each record is [u32 ID length][ID: its first four bytes the
+/// number][u32 n][n bytes of value], to the end of the payload; every value is checked (`item_strict`), also of an ID
+/// unknown here, and an ID may appear once. Any fault refuses the payload: no partial identity.
+#[cfg(oos_board = "mho")]
+pub(crate) fn items_strict(payload: &[u8], key: &[u32; 4]) -> Result<Vendor, String> {
+    let word = |at: usize| -> Option<u32> {
+        payload.get(at..at.checked_add(4)?).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    };
+    let mut v = Vendor::default();
+    let mut o = 0usize;
+    while o < payload.len() {
+        let id_len = word(o).ok_or_else(|| format!("record at payload offset {}: its header is cut", o))? as usize;
+        if id_len < 4 {
+            return Err(format!(
+                "record at payload offset {}: ID field of {} bytes, fewer than the 4 of an ID",
+                o, id_len
+            ));
+        }
+        let at = o + 4;
+        let n_at = at.checked_add(id_len).filter(|&e| e <= payload.len()).ok_or_else(|| {
+            format!("record at payload offset {}: its ID field of {} bytes runs past the payload", o, id_len)
+        })?;
+        let id = word(at).ok_or_else(|| format!("record at payload offset {}: its ID is cut", o))?;
+        let n = word(n_at).ok_or_else(|| format!("record {}: its value length is cut", id))? as usize;
+        let start = n_at + 4;
+        let end = start
+            .checked_add(n)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| format!("record {}: its value of {} bytes runs past the payload", id, n))?;
+        if v.items.iter().any(|x| x.0 == id) {
+            return Err(format!("record {} a second time", id));
+        }
+        let s = item_strict(&payload[start..end], key).map_err(|e| format!("record {}: {}", id, e))?;
+        match id {
+            5 => v.model = Some(s.clone()),
+            7 => v.serial = Some(s.clone()),
+            9 => v.mac = Some(s.clone()),
+            _ => {}
+        }
+        v.items.push((id, s));
+        o = end;
+    }
+    Ok(v)
+}
+
+/// One value: [crc32][len][string length][len bytes XXTEA with the item key], crc32 over the string-length word and
+/// the cipher text; the cipher text is whole words, at least two; the string is UTF-8.
+#[cfg(oos_board = "mho")]
+fn item_strict(item: &[u8], key: &[u32; 4]) -> Result<String, String> {
+    let Some(&[icrc, ilen, slen]) = item.get(..12).map(words).as_deref() else {
+        return Err(format!("{} bytes, shorter than the 12 of a value header", item.len()));
+    };
+    let (ilen, slen) = (ilen as usize, slen as usize);
+    if ilen < 8 || !ilen.is_multiple_of(4) {
+        return Err(format!("{} bytes of cipher text, not whole words of at least two", ilen));
+    }
+    let end = 12usize
+        .checked_add(ilen)
+        .filter(|&e| e <= item.len())
+        .ok_or_else(|| format!("{} bytes of cipher text run past its value of {} bytes", ilen, item.len()))?;
+    if crate::crc32(&item[8..end]) != icrc {
+        return Err("its checksum does not match".into());
+    }
+    if slen > ilen {
+        return Err(format!("string length {} exceeds its {} bytes of cipher text", slen, ilen));
+    }
+    let mut iw = words(&item[12..end]);
+    xxtea_decode(&mut iw, key);
+    let mut b = bytes(&iw);
+    b.truncate(slen);
+    String::from_utf8(b).map_err(|_| "its text is not UTF-8".to_string())
 }
 
 /// Builds a vendor file (tests).
@@ -713,18 +831,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn limits_per_channel_count() {
         let l = Limits::standard();
         assert_eq!((l.srate(1), l.srate(2), l.srate(3), l.srate(4)), (1.25e9, 625e6, 312.5e6, 312.5e6));
         assert_eq!((l.mem(1, false), l.mem(4, true)), (125_000_000, 10_000_000));
     }
+
+    /// The MHO900's identity out of the unit's file names its own model and caps, not the assumed MHO954. The keys of
+    /// the tests stand in for the DNA-derived ones here; `vendorkeys` has that chain.
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_mho_identity_gives_its_model_and_caps() {
+        let f = encode_vendor(&[(5, "MHO984"), (7, "MHO9A000000000"), (9, "02:00:00:00:00:01")]);
+        let p = Platform::build(Some(&f), None, None);
+        assert_eq!(p.source, Source::Vendor, "{:?}", p.warnings);
+        assert_eq!((p.caps.name.as_str(), p.caps.channels, p.caps.rated_bw_mhz), ("MHO984", 4, 800));
+        assert_eq!((p.serial.as_deref(), p.mac.as_deref()), (Some("MHO9A000000000"), Some("02:00:00:00:00:01")));
+        assert_eq!(p.ident(), "MHO984  SN MHO9A000000000");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert!(!p.drives_hardware(), "OOS acquires nothing on the MHO900");
+    }
 }
 
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod clock_override_tests {
     use super::*;
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn adc_clock_override() {
         let p = Platform::build(None, Some("adc.clock_hz = 2e9\n"), None);
         assert_eq!(p.limits.adc_clock_hz, 2e9);

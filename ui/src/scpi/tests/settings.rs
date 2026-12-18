@@ -472,6 +472,10 @@ fn run_after_single_goes_back_to_the_sweep_before_it() {
 #[test]
 fn a_changed_value_set_over_scpi_reads_back() {
     for (slices, root, _, _) in GROUPS {
+        // the counter on a board that does not offer it is refused (`Board::counter`)
+        if root == ":COUNter" && !crate::board::Board::counter(crate::board::board()) {
+            continue;
+        }
         for s in slices.iter().flat_map(|g| g.iter()) {
             let crate::settings::Scpi::Cmd(c) = s.scpi else { continue };
             for n in instances(s) {

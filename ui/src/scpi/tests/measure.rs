@@ -228,16 +228,13 @@ fn cursors_and_a_readout_round_trip() {
     line(&mut s, &mut ui, &cv, ":MEAS:CLE");
     assert_eq!(line(&mut s, &mut ui, &cv, ":MEAS:STR?"), "");
 
-    line(
-        &mut s,
-        &mut ui,
-        &cv,
-        ":DVM:ENAB ON;:DVM:SOUR CHAN2;:DVM:MODE ACRMS;:COUN:ENAB ON;:COUN:MODE PER;:COUN:NDIG 6",
-    );
-    assert_eq!(
-        line(&mut s, &mut ui, &cv, ":DVM:ENAB?;:DVM:SOUR?;:DVM:MODE?;:COUN:ENAB?;:COUN:MODE?;:COUN:NDIG?"),
-        "1;CHAN2;ACRMS;1;PER;6"
-    );
+    line(&mut s, &mut ui, &cv, ":DVM:ENAB ON;:DVM:SOUR CHAN2;:DVM:MODE ACRMS");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DVM:ENAB?;:DVM:SOUR?;:DVM:MODE?"), "1;CHAN2;ACRMS");
+    // the counter where the board offers it (`Board::counter`; refused on the MHO900)
+    if crate::board::Board::counter(crate::board::board()) {
+        line(&mut s, &mut ui, &cv, ":COUN:ENAB ON;:COUN:MODE PER;:COUN:NDIG 6");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":COUN:ENAB?;:COUN:MODE?;:COUN:NDIG?"), "1;PER;6");
+    }
     assert!(!line(&mut s, &mut ui, &cv, ":DVM:CURR?;:COUN:CURR?").is_empty());
     line(&mut s, &mut ui, &cv, ":COUN:TOT:CLE");
 }
@@ -934,5 +931,42 @@ mod fence {
         let answer = value(&text(s.poll_program(&mut ui, &cv, &mut query)));
         assert!((answer - 0.8).abs() < 1e-3, "the average of the new press: {answer}");
         crate::deepmeas::force(None);
+    }
+}
+
+// Break it catches: `:COUNter` answered (a stored setting, NaN for a reading) or switched on where the board does not
+// offer the counter (the MHO900), instead of the error a model without the hardware gets; or refused where it does.
+#[test]
+fn counter_commands_are_refused_where_the_board_does_not_offer_the_counter() {
+    let (mut s, mut ui, cv) = session();
+    line(&mut s, &mut ui, &cv, ":COUNter:ENABle ON");
+    if crate::board::Board::counter(crate::board::board()) {
+        assert_eq!(line(&mut s, &mut ui, &cv, ":COUNter:ENABle?"), "1");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+        return;
+    }
+    assert!(!ui.m.cnt_on, "the counter stays off");
+    assert!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?").starts_with("-241,\"Hardware missing\" no frequency counter"));
+    // no reading, not even NaN: the query is refused as a model without the hardware refuses it
+    let r = line(&mut s, &mut ui, &cv, ":COUNter:CURRent?");
+    assert!(r.parse::<f64>().is_err() && !r.contains("9.9E37"), "{}", r);
+    let e = if r.is_empty() { line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?") } else { r };
+    assert!(e.starts_with("-241,\"Hardware missing\""), "{}", e);
+}
+
+// Break it catches: `:CALibrate` accepted (a start the acquisition never takes, a status of none) where the board does
+// not run the self-calibration (the MHO900), instead of the error a model without the hardware gets; or refused where
+// it does.
+#[test]
+fn calibrate_commands_are_refused_where_the_board_does_not_offer_the_self_calibration() {
+    let (mut s, mut ui, cv) = session();
+    let offered = crate::board::Board::selfcal(crate::board::board());
+    line(&mut s, &mut ui, &cv, ":CALibrate:STARt 1");
+    let e = line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?");
+    assert_eq!(e.starts_with("-241,\"Hardware missing\" no self-calibration"), !offered, "{}", e);
+    if !offered {
+        let r = line(&mut s, &mut ui, &cv, ":CALibrate:STATus?");
+        let e = if r.is_empty() { line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?") } else { r };
+        assert!(e.starts_with("-241,\"Hardware missing\""), "{}", e);
     }
 }

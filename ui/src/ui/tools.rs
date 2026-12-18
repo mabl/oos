@@ -1274,7 +1274,9 @@ mod physical_extremum_time_tests {
     }
 }
 
+// the counter of a board that offers it (`Board::counter`)
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod counter_tests {
     use super::*;
 

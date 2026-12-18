@@ -63,14 +63,29 @@ fn idn_with_a_build_file_keeps_four_fields() {
 // Break it catches (#1192, #1197): `:CALibrate:STARt` with a channel that is not a number (a typo such as `CH2`, an
 // empty or negative one) running All without an error, or a second parameter other than ZERO or a third one starting
 // a run; the error lost while the start is refused; a number above the model's channels refused instead of running its
-// last channel; ZERO in lower case refused.
+// last channel; ZERO in lower case refused. On a board that does not run the self-calibration (`Board::selfcal`, the
+// MHO900): any start, valid or not, answered other than -241 or taken, or its status answered.
 #[test]
 fn a_self_cal_start_without_a_channel_number_is_refused() {
     let shared: crate::board::HwShared = Default::default();
     let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
     let mut s = Scpi::open(0);
     let cv = Canvas::new(crate::ui::W, crate::ui::H);
-    for bad in ["CH2", "-1", "2.0", "CH2,ZERO", "", "2,BOGUS", "2,ZERO,ZERO", "2,"] {
+    let bads = ["CH2", "-1", "2.0", "CH2,ZERO", "", "2,BOGUS", "2,ZERO,ZERO", "2,"];
+    if !crate::board::Board::selfcal(crate::board::board()) {
+        for arg in bads.iter().chain(&["9,zero"]) {
+            line(&mut s, &mut ui, &cv, format!(":CALibrate:STARt {arg}").trim_end());
+            let e = line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?");
+            assert!(e.starts_with("-241,\"Hardware missing\" no self-calibration"), "{arg:?}: {e}");
+            assert!(shared.lock().unwrap().cal_req.is_none(), "{arg:?} started a run");
+            // a query without an answer: the error, from the reply or the queue
+            let r = line(&mut s, &mut ui, &cv, ":CALibrate:STATus?");
+            let e = if r.is_empty() { line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?") } else { r };
+            assert!(e.starts_with("-241,\"Hardware missing\" no self-calibration"), "{arg:?}: {e}");
+        }
+        return;
+    }
+    for bad in bads {
         line(&mut s, &mut ui, &cv, format!(":CALibrate:STARt {bad}").trim_end());
         let want = format!("-224,\"Illegal parameter value\" {bad}");
         assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), want, "{bad:?}");

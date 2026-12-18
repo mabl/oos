@@ -60,6 +60,18 @@ class GeneratorOfTheModel(unittest.TestCase):
         device_test.use_profile("dho")
         self.assertTrue(device_test.PROFILE["generator"])
 
+    # Break it catches: an MHO900 run with the DHO800/DHO900's facts (its models, its 1.25 GSa/s) or with a generator
+    # OOS does not drive there; another model taken for an MHO900
+    def test_the_family_follows_the_model_of_the_identity(self):
+        for model, family in (("MHO954", "mho"), ("MHO98", "mho"), ("MHO900", "mho"), ("DHO924S", "dho"), ("X1", "dho")):
+            self.assertEqual(device_test.family_of(f"OOS,{model},0,oos-ui"), family, model)
+        for model in ("MHO934", "MHO954", "MHO984", "MHO98"):
+            device_test.use_profile("mho", f"OOS,{model},0,oos-ui")
+            self.assertFalse(device_test.PROFILE["generator"], model)
+            self.assertEqual(device_test.PROFILE["max_rate"], 4e9)
+        device_test.use_profile("mho")
+        self.assertFalse(device_test.PROFILE["generator"])
+
     def test_the_rule_of_the_family_stays_unchanged(self):
         rule = device_test.profile("dho")["generator"]
         self.assertIsInstance(rule, str)

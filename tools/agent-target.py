@@ -6,7 +6,7 @@
     tools/agent-target.py        the title of the task on the first line, then the text of its issue
 
 1. A lint. `cargo clippy --all-targets` runs in every crate. Findings in the paths that are only proven on a scope
-   (hal/src/dho, hal/src/panelframe.rs, hal/src/update, ui/src/board, fpgad, boot, kernel, rootfs: where `unit`
+   (hal/src/dho, hal/src/mho, hal/src/panelframe.rs, hal/src/update, ui/src/board, fpgad, boot, kernel, rootfs: where `unit`
    of a pull request waits for the label unit-tested) are left for last: a task there needs the maintainer at a
    unit. Among the rest, the crate
    with the fewest findings that has any is taken, so one crate gets clean before the next is started, and in it
@@ -29,7 +29,7 @@ CRATES = ("hal", "dsp", "ui", "fpgad")
 MOST = 80
 LARGE = 2000
 # what is only proven on a scope (the paths of tools/pr-gate.sh): tasks there wait for the maintainer at a unit
-UNIT = ("hal/src/dho/", "hal/src/update/", "ui/src/board/", "fpgad/", "boot/", "kernel/", "rootfs/")
+UNIT = ("hal/src/dho/", "hal/src/mho/", "hal/src/update/", "ui/src/board/", "fpgad/", "boot/", "kernel/", "rootfs/")
 
 
 def needs_unit(path):

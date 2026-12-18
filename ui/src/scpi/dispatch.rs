@@ -660,15 +660,27 @@ impl Scpi {
             return Some(t(&ui.identify_text()));
         }
         if kw(n0, "CALibrate") && nodes.len() == 2 {
+            // a start is refused by the start itself (`Ui::selfcal_remote`)
+            let what = (kw(nodes[1], "STATus") && query) || (kw(nodes[1], "CANCel") && !query);
+            if what && !crate::board::Board::selfcal(crate::board::board()) {
+                self.push_err(format!("-241,\"Hardware missing\" {}", crate::ui::CalRefusal::NotOffered));
+                return Some(None);
+            }
             if kw(nodes[1], "STATus") && query {
                 return Some(t(&ui.cal_status_text()));
             }
             // :CALibrate:STARt 0..n[,ZERO]   (0 = all channels of the model, n its last, a larger number n too; the
             // inputs must be disconnected). Anything else, a third parameter too, is -224 and starts nothing (#1192,
-            // #1197).
+            // #1197); on a board that does not run it every start is -241 (`CalRefusal::NotOffered`).
             if kw(nodes[1], "STARt") && !query {
-                if ui.selfcal_remote(arg).is_err() {
-                    self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
+                match ui.selfcal_remote(arg) {
+                    Ok(()) => {}
+                    Err(e @ crate::ui::CalRefusal::NotOffered) => {
+                        self.push_err(format!("-241,\"Hardware missing\" {}", e))
+                    }
+                    Err(crate::ui::CalRefusal::Argument(_)) => {
+                        self.push_err(format!("-224,\"Illegal parameter value\" {}", arg))
+                    }
                 }
                 return Some(None);
             }

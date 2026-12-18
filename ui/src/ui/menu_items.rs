@@ -122,18 +122,13 @@ impl Ui {
         v
     }
 
-    /// The voltmeter and counter menu.
+    /// The voltmeter and counter menu (the counter's items only on a board that offers it).
     pub(super) fn dvm_items(&self) -> Vec<Item> {
-        vec![
-            Item::DvmOn,
-            Item::DvmSrc,
-            Item::DvmMode,
-            Item::CntOn,
-            Item::CntSrc,
-            Item::CntMode,
-            Item::CntDigits,
-            Item::CntClear,
-        ]
+        let mut v = vec![Item::DvmOn, Item::DvmSrc, Item::DvmMode];
+        if crate::board::board().counter() {
+            v.extend([Item::CntOn, Item::CntSrc, Item::CntMode, Item::CntDigits, Item::CntClear]);
+        }
+        v
     }
 
     /// The measurement menu.
@@ -359,6 +354,8 @@ impl Ui {
             Item::UpdateRollback,
             Item::Stock,
         ];
+        // a board whose acquisition does not run the self-calibration does not offer it
+        v.retain(super::selfcal::offered);
         // a card of our own has no stock system to choose (update.rs)
         if !self.boot_choice() {
             v.retain(|i| !matches!(i, Item::BootMode | Item::BootAgain | Item::Stock));

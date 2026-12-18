@@ -11,6 +11,13 @@ use crate::ui::Ui;
 
 impl Scpi {
     pub(super) fn counter_cmd(&mut self, ui: &mut Ui, n: &[&str], query: bool, arg: &str) -> Option<Vec<u8>> {
+        if !crate::board::Board::counter(crate::board::board()) {
+            self.push_err(format!(
+                "-241,\"Hardware missing\" no frequency counter on the {}",
+                oos_hal::model::platform().caps.name
+            ));
+            return None;
+        }
         let slices = &crate::settings::meters::COUNTER_SLICES;
         if let Some(r) = self.meter_cmd(ui, slices, n, query, arg, |m| &mut m.cnt_src) {
             return r;

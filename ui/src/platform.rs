@@ -61,6 +61,11 @@ impl Platform for Model {
             self.la.on = false;
             changed = true;
         }
+        // a board that does not offer the counter: off
+        if self.cnt_on && !board().counter() {
+            self.cnt_on = false;
+            changed = true;
+        }
         if n >= NCH {
             return changed;
         }
@@ -91,6 +96,15 @@ mod tests {
             assert!(m.fit_platform());
             assert_eq!(m.ch[1].coupling, Coupling::Dc);
         }
+    }
+
+    // Break it catches: a counter switched on by a setup or a demo left on where the board does not offer it (the
+    // strip's empty reading on the MHO900), or switched off where it does.
+    #[test]
+    fn the_counter_stays_off_where_the_board_does_not_offer_it() {
+        let mut m = Model { cnt_on: true, ..Model::default() };
+        assert_eq!(m.fit_platform(), !board().counter());
+        assert_eq!(m.cnt_on, board().counter());
     }
 
     #[test]

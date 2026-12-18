@@ -27,6 +27,30 @@ pub struct State {
     pub busy: bool,
 }
 
+/// Why a remote start of the self-calibration started nothing.
+#[derive(Debug, PartialEq)]
+pub enum CalRefusal {
+    /// the board's acquisition does not run it (`Board::selfcal`)
+    NotOffered,
+    /// an argument the start does not take, with what it takes
+    Argument(String),
+}
+
+impl std::fmt::Display for CalRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOffered => write!(f, "no self-calibration on the {}", oos_hal::model::platform().caps.name),
+            Self::Argument(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Whether the Utility menu offers `item`: the Self-cal page only on a board whose acquisition runs it
+/// (`Board::selfcal`).
+pub(super) fn offered(item: &Item) -> bool {
+    *item != Item::Open(MenuId::SelfCal) || crate::board::Board::selfcal(crate::board::board())
+}
+
 impl Ui {
     fn cal_shared(&self) -> Option<crate::board::HwShared> {
         match &self.src {
@@ -148,6 +172,11 @@ impl Ui {
 
     pub(super) fn cal_activate(&mut self, it: Item) -> bool {
         match it {
+            // a board whose acquisition does not run it (`Board::selfcal`): nothing armed, also from a remote start
+            Item::CalStart if !crate::board::Board::selfcal(crate::board::board()) => {
+                self.cal.armed = None;
+                self.toast("Self-cal is not offered on this board")
+            }
             Item::CalStart if self.closing() => self.toast("Shutting down: self-cal not started"),
             // a second request would replace the first one's and clear its cancel (the control FIFO and SCPI do not
             // look at the page); also once the result is posted, until `cal_poll` takes it: the start would clear it
@@ -203,31 +232,39 @@ impl Ui {
     /// model): starts without the dialog. A channel that is not a number, a second parameter other than `ZERO` (any
     /// letter case) or a third parameter starts nothing and changes nothing on the page (#1192, #1197): a run of All
     /// takes up to about 80 minutes, a typo must not start it, nor a run without the AFE zero asked for.
-    pub fn selfcal_remote(&mut self, arg: &str) -> Result<(), String> {
+    pub fn selfcal_remote(&mut self, arg: &str) -> Result<(), CalRefusal> {
+        // a board that does not run it refuses every start as such, before its argument is read
+        if !crate::board::Board::selfcal(crate::board::board()) {
+            return Err(CalRefusal::NotOffered);
+        }
         let p: Vec<&str> = arg.split(',').map(str::trim).collect();
         if p.len() > 2 {
-            return Err(format!("{arg:?}: a channel and ZERO at most"));
+            return Err(CalRefusal::Argument(format!("{arg:?}: a channel and ZERO at most")));
         }
         self.selfcal_remote_start(p[0], &p[1..], false)
     }
 
     /// Remote start through the control FIFO, `selfcal 0..n [zero] [adc]` split at blanks, the channel first: as
     /// `selfcal_remote`, with the ADC core calibration as a second option.
-    pub fn selfcal_remote_words(&mut self, words: &[&str]) -> Result<(), String> {
+    pub fn selfcal_remote_words(&mut self, words: &[&str]) -> Result<(), CalRefusal> {
         let (ch, opts) = words.split_first().unwrap_or((&"", &[]));
         self.selfcal_remote_start(ch, opts, true)
     }
 
-    /// The start of both: every argument is checked before the page changes.
-    fn selfcal_remote_start(&mut self, arg: &str, opts: &[&str], adc_ok: bool) -> Result<(), String> {
+    /// The start of both: a board that does not run it starts nothing (`Board::selfcal`), and every argument is checked
+    /// before the page changes.
+    fn selfcal_remote_start(&mut self, arg: &str, opts: &[&str], adc_ok: bool) -> Result<(), CalRefusal> {
+        if !crate::board::Board::selfcal(crate::board::board()) {
+            return Err(CalRefusal::NotOffered);
+        }
         let n = n_ch();
         let Some(ch) = Self::cal_ch_arg(arg, n) else {
-            return Err(format!("{arg:?} is not a channel: 0 for All, 1 to {n} for one"));
+            return Err(CalRefusal::Argument(format!("{arg:?} is not a channel: 0 for All, 1 to {n} for one")));
         };
         let Some((zero, adc)) = Self::cal_opts_arg(opts, adc_ok) else {
             let allowed =
                 if adc_ok { "the options are zero and adc, each at most once" } else { "the only option is ZERO" };
-            return Err(format!("{:?}: {allowed}", opts.join(" ")));
+            return Err(CalRefusal::Argument(format!("{:?}: {allowed}", opts.join(" "))));
         };
         self.cal.adc = adc;
         self.cal.ch = ch;
@@ -397,13 +434,15 @@ mod tests {
     // Break it catches (#1192): a remote start with a channel that is not a number running All (up to about
     // 80 minutes), or leaving the page's Channels, AFE zero and ADC cores changed by the refused start; a number above
     // the model's channels not running its last one.
+    // the self-calibration of a board that offers it (`Board::selfcal`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_remote_start_without_a_channel_number_starts_nothing() {
         let shared: crate::board::HwShared = Default::default();
         let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
         u.cal.ch = 1;
         let e = u.selfcal_remote_words(&["CH2", "zero", "adc"]).unwrap_err();
-        assert_eq!(e, format!("\"CH2\" is not a channel: 0 for All, 1 to {} for one", n_ch()));
+        assert_eq!(e, CalRefusal::Argument(format!("\"CH2\" is not a channel: 0 for All, 1 to {} for one", n_ch())));
         // the control FIFO's line, as `:CALibrate:STARt` (scpi/tests/system.rs)
         for bad in ["CH2", "-1", "2.0", "all", "x1"] {
             crate::cmd::run(&mut u, &format!("selfcal {bad} zero adc"));
@@ -421,6 +460,8 @@ mod tests {
     // Break it catches (#1197): a remote start with a second parameter other than ZERO (`2,BOGUS`) or a third one
     // running without the AFE zero or with the rest ignored; the check made after the page's Channels, AFE zero, ADC
     // cores or Start were changed; ZERO in another letter case refused.
+    // the self-calibration of a board that offers it (`Board::selfcal`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_remote_start_with_an_unknown_option_starts_nothing() {
         let fresh = || {
@@ -432,10 +473,13 @@ mod tests {
         let n = n_ch();
         let (shared, mut u) = fresh();
         let e = u.selfcal_remote("2,BOGUS").unwrap_err();
-        assert_eq!(e, "\"BOGUS\": the only option is ZERO");
+        assert_eq!(e.to_string(), "\"BOGUS\": the only option is ZERO");
         let e = u.selfcal_remote_words(&["2", "zero", "x"]).unwrap_err();
-        assert_eq!(e, "\"zero x\": the options are zero and adc, each at most once");
-        assert_eq!(u.selfcal_remote("2,ZERO,ZERO").unwrap_err(), "\"2,ZERO,ZERO\": a channel and ZERO at most");
+        assert_eq!(e.to_string(), "\"zero x\": the options are zero and adc, each at most once");
+        assert_eq!(
+            u.selfcal_remote("2,ZERO,ZERO").unwrap_err().to_string(),
+            "\"2,ZERO,ZERO\": a channel and ZERO at most"
+        );
         let scpi = ["2,BOGUS", "2,", "2,ZER", "2,ZEROS", "2,ADC", "2,ZERO,ZERO", "2,ZERO,BOGUS", "0,zero,", "2,1"];
         let fifo = ["2 bogus", "2 zero bogus", "2 zero zero", "2 adc adc", "2 zero adc x", "2 adc zero adc"];
         for bad in scpi.iter().map(|a| (true, a)).chain(fifo.iter().map(|a| (false, a))) {

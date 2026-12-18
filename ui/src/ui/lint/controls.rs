@@ -49,6 +49,8 @@ fn delay_between_two_edges() {
     assert_eq!(u.meas_rows().last().unwrap().text(), "----");
 }
 
+// the counter of a board that offers it (`Board::counter`)
+#[cfg(oos_board = "dho")]
 #[test]
 fn dvm_and_counter_read_the_source() {
     let mut u = with_two_channels();

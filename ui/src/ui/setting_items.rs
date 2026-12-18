@@ -196,6 +196,8 @@ impl Ui {
             }
             // only a model with the LA port switches it on
             Item::LaOn => self.m.la.on &= crate::ui::la::available(),
+            // only a board that offers the counter switches it on
+            Item::CntOn => self.m.cnt_on &= crate::board::board().counter(),
             // the persistence map of the old time does not hold for the new one
             Item::Persist => self.ph.clear(),
             Item::Dots | Item::BottomBar => self.dirty_map = true,
@@ -362,6 +364,12 @@ mod tests {
     #[test]
     fn every_row_has_its_item_and_a_step_changes_it() {
         for s in crate::settings::all() {
+            // the counter's rows on a board that does not offer it (`Board::counter`): no menu has them
+            if crate::settings::meters::COUNTER_SLICES.iter().flat_map(|g| g.iter()).any(|r| r.key == s.key)
+                && !crate::board::Board::counter(crate::board::board())
+            {
+                continue;
+            }
             let it = item_of(s);
             assert!(in_a_menu(it), "{:?} is in no menu", it);
             let mut u = crate::ui::testkit::demo_ui();
@@ -414,6 +422,10 @@ mod tests {
         };
         for (slices, root, _, _) in GROUPS {
             for s in slices.iter().flat_map(|g| g.iter()) {
+                // the counter's rows on a board that does not offer it: refused (`Board::counter`)
+                if root == ":COUNter" && !crate::board::Board::counter(crate::board::board()) {
+                    continue;
+                }
                 let mut ui = crate::ui::testkit::demo_ui();
                 armed(&mut ui);
                 assert!(ui.setting_adjust(item_of(s), 1), "{}", s.key);

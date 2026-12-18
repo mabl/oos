@@ -63,6 +63,16 @@ PROFILES = {
         # docs/models.md: a DHO800/DHO900 has the generator when its name ends in "S" (DHO914S, DHO924S)
         "generator": r"DHO9\d\dS$",
     },
+    "mho": {
+        # docs/mho.md: MHO934, MHO954, MHO984 and the MHO98, the family name MHO900 when the model is forced
+        "models": r"MHO9\d",
+        "channels": (1, 2, 3, 4),
+        "vscales": [1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 50e-3, 100e-3, 200e-3, 500e-3, 1.0, 2.0, 5.0, 10.0],
+        # the model's highest rate, as the platform reports it (hal/src/mho/target.rs)
+        "max_rate": 4e9,
+        # OOS drives no generator on the MHO900 (docs/mho.md, "What OOS does not drive")
+        "generator": r"(?!)",
+    },
 }
 
 

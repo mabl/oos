@@ -6,6 +6,7 @@
 # 2 s: a WLAN stick there -> load the driver, wlan0 there -> wpa_supplicant, associated -> DHCP. A stick can come and go
 # at any time. The GUI (System > WLAN) talks to wpa_supplicant over its control socket.
 ST=/tmp/oos-boot.status
+. "${OOS_BOARD_FILE:-/etc/oos-board}"
 # wpa_supplicant works on a copy in RAM (CONF, hal/src/wlan.rs RAM_CONF); oos-ui puts it on the data partition after
 # each SAVE_CONFIG (SAVED, written in one step), so neither a cut during a save nor a failed start loses the networks
 DATA=/oos
@@ -46,25 +47,35 @@ knows() {
 }
 
 # rtw89 (RTL8851BU: TP-Link Archer TX10UB and others) and rtw88 (RTL8821AU/RTL8811AU: TP-Link Archer T2U Nano and
-# others) for the sticks they know, else rtl8xxxu (RTL8188EU and others)
+# others; RTL8821CU: the stick of the MHO900, where the image has it) for the sticks they know, else rtl8xxxu
+# (RTL8188EU and others)
 load() {
 	if knows rtw89_8851bu; then
-		[ -e /sys/module/rtw89_8851bu ] && return
+		driver=rtw89_8851bu
 		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
 		for m in rtw89_core rtw89_usb rtw89_8851b rtw89_8851bu; do set -- "$@" ../updates/$m; done
 	elif knows rtw88_8821au; then
-		[ -e /sys/module/rtw88_8821au ] && return
+		driver=rtw88_8821au
 		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
 		for m in rtw88_core rtw88_usb rtw88_88xxa rtw88_8821a rtw88_8821au; do set -- "$@" ../updates/$m; done
+	elif knows rtw88_8821cu; then
+		driver=rtw88_8821cu
+		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
+		for m in rtw88_core rtw88_usb rtw88_8821c rtw88_8821cu; do set -- "$@" drivers/net/wireless/realtek/rtw88/$m; done
 	else
-		[ -e /sys/module/rtl8xxxu ] && return
+		driver=rtl8xxxu
 		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu
 	fi
-	for m in "$@"; do
-		insmod $K/$m.ko 2>&1 | grep -v 'File exists'
-	done
-	m=$(basename "$m")
-	if [ -e /sys/module/$m ]; then echo "oos-wlan: driver loaded ($m)"; else echo "oos-wlan: driver $m not loaded"; fi
+	[ -e /sys/module/$driver ] && return
+	if [ "$OOS_MODULES_BY_NAME" = yes ]; then
+		# Mainline carries the module dependencies in modules.dep.
+		modprobe "$driver" 2>&1
+	else
+		for m in "$@"; do
+			insmod $K/$m.ko 2>&1 | grep -v 'File exists'
+		done
+	fi
+	if [ -e /sys/module/$driver ]; then echo "oos-wlan: driver loaded ($driver)"; else echo "oos-wlan: driver $driver not loaded"; fi
 }
 
 no_networks() {

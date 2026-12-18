@@ -11,9 +11,13 @@
 //!
 //! The board is chosen when OOS is built (`Active`): an image is built for one board family anyway (kernel, device
 //! tree). `OOS_BOARD=<name>` selects it for every crate (`cfg(oos_board = "<name>")`, build.rs, ADR 0067). A port adds
-//! a module next to `dho`, implements `Board` for it, and gives `Active` and `board()` a line for its name.
+//! a module next to `dho`, implements `Board` for it, and gives `Active` and `board()` a line for its name: `mho` is
+//! the MHO900, a port of the platform without acquisition (docs/mho.md).
 
+#[cfg(oos_board = "dho")]
 pub mod dho;
+#[cfg(oos_board = "mho")]
+pub mod mho;
 pub mod pipe;
 pub mod policy;
 pub mod profile;
@@ -24,11 +28,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// The board this build drives: `OOS_BOARD` when OOS is built, `dho` by default (build.rs, ADR 0067).
 #[cfg(oos_board = "dho")]
 pub type Active = dho::Dho;
+#[cfg(oos_board = "mho")]
+pub type Active = mho::Mho;
 
 /// The board of this build.
 #[cfg(oos_board = "dho")]
 pub fn board() -> &'static Active {
     &dho::Dho
+}
+/// The board of this build.
+#[cfg(oos_board = "mho")]
+pub fn board() -> &'static Active {
+    &mho::Mho
 }
 
 /// What the acquisition thread of the active board is to apply, made from the model (`Board::want`).
@@ -133,6 +144,17 @@ pub trait Board: Sync + 'static {
     /// The DVM reads the board's hardware DVM (`DvmWant`) instead of the records; off where the board has none or it is
     /// not enabled.
     fn dvm_hw(&self) -> bool;
+
+    /// The frequency counter is offered: the Counter items of its menu, the strip's reading and `:COUNter`. False on
+    /// a board whose counter OOS does not drive, where none is put in its place.
+    fn counter(&self) -> bool {
+        true
+    }
+
+    /// The self-calibration is offered: its page and `:CALibrate`. False on a board whose acquisition does not run it.
+    fn selfcal(&self) -> bool {
+        true
+    }
 
     /// The mask test runs in the board's hardware (`MaskWant`) instead of on the records; off where the board has none
     /// or it is not enabled.

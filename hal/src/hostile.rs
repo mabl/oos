@@ -99,6 +99,55 @@ fn hostile_vendor_and_limits() {
     });
 }
 
+/// `vendorkeys::dna_from_log`, `vendorkeys::decode_with_dna_log`, `model::vendor_payload_strict` and
+/// `model::items_strict` (the MHO900's DNA log and vendor file): return for any bytes; a DNA is at most 57 bits and
+/// comes only from a log of 172 bytes; a vendor file taken is whole words with its records each once; a payload taken
+/// has its records inside it, each of at least the 32 bytes of the smallest record.
+#[test]
+#[cfg(oos_board = "mho")]
+fn hostile_mho_dna_log_and_vendor_file() {
+    use crate::model::{items_strict, vendor_payload_strict};
+    use crate::vendorkeys::{build, decode_with_dna_log, dna_from_log};
+    let dna = 0x0123_4567_89ab_cdef;
+    let ids = [(5, "MHO984"), (7, "MHO9A000000000"), (9, "02:00:00:00:00:01"), (42, "")];
+    let (log, vendor, payload) = (build::log(dna), build::vendor(&ids, dna), build::payload(&ids));
+    let item_key = [0x0392_0001, 0x0841_0841, 0x18c3_2104, 0x3186_39c7];
+    let unique = |v: &crate::model::Vendor| {
+        let mut seen: Vec<u32> = v.items.iter().map(|x| x.0).collect();
+        seen.sort_unstable();
+        seen.windows(2).all(|w| w[0] != w[1])
+    };
+    let seeds: [&[u8]; 3] = [&log, &vendor, &payload];
+    run("vendorkeys::decode_with_dna_log", &seeds, 2, |b| {
+        if let Ok(d) = dna_from_log(b) {
+            if b.len() != 172 || d >> 57 != 0 {
+                return Err(format!("a DNA of {} bits from a log of {} bytes", 64 - d.leading_zeros(), b.len()));
+            }
+        }
+        for v in [decode_with_dna_log(b, &log), decode_with_dna_log(&vendor, b)].into_iter().flatten() {
+            if !unique(&v) {
+                return Err(format!("records twice: {:?}", v.items));
+            }
+        }
+        if decode_with_dna_log(b, &log).is_ok() && (b.len() % 4 != 0 || b.len() < 8) {
+            return Err(format!("a vendor file of {} bytes taken", b.len()));
+        }
+        if b.len() >= 8 && b.len() % 4 == 0 {
+            if let Ok(Some(p)) = vendor_payload_strict(b, &[1, 2, 3, 4]) {
+                if p.len() + 8 > b.len() {
+                    return Err(format!("a payload of {} bytes from a file of {}", p.len(), b.len()));
+                }
+            }
+        }
+        if let Ok(v) = items_strict(b, &item_key) {
+            if !unique(&v) || v.items.len() > b.len() / 32 {
+                return Err(format!("{} records from a payload of {} bytes", v.items.len(), b.len()));
+            }
+        }
+        Ok(())
+    });
+}
+
 /// `wlan::parse_scan`, `parse_networks`, `parse_status`, `parse_signal` and `unescape` (the answers of
 /// wpa_supplicant, with the names of the networks in the air): return for any text; a network of a scan has a name
 /// of 1..=32 bytes that is not all zeros, each name once, the strongest first; an unescaped name is no longer than

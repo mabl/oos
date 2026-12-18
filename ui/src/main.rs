@@ -14,8 +14,9 @@
 
 // SCPI, web remote, display and the live source only run on the scope (Linux); the host build is the test runner and
 // leaves them unused. The guard against dead code is the scope build (tools/check.sh target): what only the tests use
-// is #[cfg(test)] or carries an allow with its reason.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// is #[cfg(test)] or carries an allow with its reason. An MHO900 build (docs/mho.md) never reaches the DHO's hardware
+// path either: its live compression, deep reads and core placement.
+#![cfg_attr(any(not(target_os = "linux"), oos_board = "mho"), allow(dead_code))]
 
 mod board;
 mod cmd;

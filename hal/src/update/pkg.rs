@@ -420,7 +420,7 @@ mod tests {
         use crate::target::FAMILIES;
         assert_eq!(target(STOCK), crate::target::ACTIVE.update_target);
         let mut all: Vec<String> = FAMILIES.iter().flat_map(|t| Backend::ALL.map(|b| b.update_target(t))).collect();
-        assert_eq!(all[..2], ["dho900-recovery", "dho900-uboot"]);
+        assert_eq!(all[..4], ["dho900-recovery", "dho900-uboot", "mho900-recovery", "mho900-uboot"]);
         for t in FAMILIES {
             let family = t.update_target.strip_suffix("-recovery").expect("a family's target ends in -recovery");
             assert_eq!(Backend::Uboot.update_target(t), format!("{}-uboot", family));

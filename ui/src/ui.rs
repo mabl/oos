@@ -86,6 +86,7 @@ mod worker;
 mod workflow;
 mod workspace;
 pub(crate) use scpi_operations::{OperationState, OperationToken, Operations, QueryFence};
+pub(crate) use selfcal::CalRefusal;
 mod backlight;
 mod bus_candidate;
 mod capture_memory;

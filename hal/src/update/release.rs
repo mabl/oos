@@ -182,6 +182,8 @@ mod tests {
         assert!(text(&m).starts_with(&format!("OOS-RELEASE 1\ntarget {target}\n")));
         #[cfg(oos_board = "dho")]
         assert_eq!(target, "dho900-recovery");
+        #[cfg(oos_board = "mho")]
+        assert_eq!(target, "mho900-recovery");
         assert!(text(&m).ends_with(&format!("trial kexec\nrelease v0.3.0\nattestation {}\n", hex(&ATT))));
         let plain = manifest(&build_with(&SEED, "20261207-120000", "6.12.115+", b"image", &[]).unwrap());
         assert_eq!(provenance(&plain, &rk), Ok(Provenance::None));

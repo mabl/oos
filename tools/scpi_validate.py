@@ -144,6 +144,42 @@ class Results:
         print(f"{'PASS' if passed else 'FAIL'} {name}")
 
 
+# the refusal of a model without a frequency counter, as the reply to the query and in the error queue
+NO_COUNTER = '-241,"Hardware missing" no frequency counter'
+
+
+def has_counter(idn):
+    """Whether the model of `idn` (*IDN?: OOS,MODEL,...) has a frequency counter: the MHO900's board offers none."""
+    fields = idn.split(",")
+    return not (len(fields) > 1 and fields[1].strip().upper().startswith("MHO"))
+
+
+def drain_errors(oos, limit=32):
+    """The error queue's entries up to the first `0,...`, which ends it; at most `limit`."""
+    errors = []
+    for _ in range(limit):
+        error = oos.query(":SYSTem:ERRor?")
+        if error.split(",")[0] == "0":
+            break
+        errors.append(error)
+    return errors
+
+
+def counter_setup(oos, result):
+    """The counter's settings where the model has one; elsewhere one query refused with -241, queued exactly once."""
+    if has_counter(oos.idn):
+        oos.write(":COUNter:ENABle ON")
+        oos.write(":COUNter:MODE PERiod")
+        oos.write(":COUNter:NDIGits 6")
+        result.equal("counter setup", oos.query(":COUNter:ENABle?;:COUNter:MODE?;:COUNter:NDIGits?"), "1;PER;6")
+        return
+    answer = oos.query(":COUNter:ENABle?")
+    result.add("counter setup", answer == "" or answer.startswith(NO_COUNTER), actual=answer, expected=NO_COUNTER)
+    errors = drain_errors(oos)
+    result.add("counter refusal queued once", len(errors) == 1 and errors[0].startswith(NO_COUNTER),
+               actual=errors, expected=[NO_COUNTER])
+
+
 def validate(oos, result):
     oos.write("*CLS")
     result.equal("clean initial error queue", oos.query(":SYSTem:ERRor?").split(",")[0], "0")
@@ -487,12 +523,8 @@ def validate(oos, result):
     oos.write(":DVM:ENABle ON")
     oos.write(":DVM:SOURce CHANnel2")
     oos.write(":DVM:MODE ACRMS")
-    oos.write(":COUNter:ENABle ON")
-    oos.write(":COUNter:MODE PERiod")
-    oos.write(":COUNter:NDIGits 6")
-    result.equal("dvm and counter setup",
-                 oos.query(":DVM:ENABle?;:DVM:SOURce?;:DVM:MODE?;:COUNter:ENABle?;:COUNter:MODE?;:COUNter:NDIGits?"),
-                 "1;CHAN2;ACRMS;1;PER;6")
+    result.equal("dvm setup", oos.query(":DVM:ENABle?;:DVM:SOURce?;:DVM:MODE?"), "1;CHAN2;ACRMS")
+    counter_setup(oos, result)
     final_state = oos.state()
     result.equal("controller commands leave acquisition stopped", final_state["running"], False)
     result.equal("controller final error queue", oos.query(":SYSTem:ERRor?").split(",")[0], "0")

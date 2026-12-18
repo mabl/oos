@@ -907,3 +907,38 @@ fn auto_memory_is_offered_only_where_the_boards_auto_record_takes_it() {
     ui.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();
     assert!(!ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
 }
+
+// Break it catches: the Counter items shown on a board that does not offer the counter (the MHO900), or left out on one
+// that does; switching it on there from the menu taking.
+#[test]
+fn the_counter_items_follow_whether_the_board_offers_the_counter() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    let offered = crate::board::board().counter();
+    let items = ui.dvm_items();
+    for it in [Item::CntOn, Item::CntSrc, Item::CntMode, Item::CntDigits, Item::CntClear] {
+        assert_eq!(items.contains(&it), offered, "{:?}", it);
+    }
+    assert!(items.contains(&Item::DvmOn), "the voltmeter stays");
+    ui.m.cnt_on = true;
+    ui.m.fit_platform();
+    assert_eq!(ui.m.cnt_on, offered);
+}
+
+// Break it catches: the Self-calibration page offered on a board whose acquisition does not run it (the MHO900), or
+// left out on one that does; a start from the remote hook or the page taken there.
+#[test]
+fn the_self_calibration_follows_whether_the_board_offers_it() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    let offered = crate::board::board().selfcal();
+    assert_eq!(ui.utility_items().contains(&Item::Open(MenuId::SelfCal)), offered);
+    if !offered {
+        assert_eq!(ui.selfcal_remote("1"), Err(crate::ui::CalRefusal::NotOffered));
+        assert_eq!(ui.selfcal_remote_words(&["1", "zero", "adc"]), Err(crate::ui::CalRefusal::NotOffered));
+        assert_eq!(ui.selfcal_remote("1,ZERO,ZERO"), Err(crate::ui::CalRefusal::NotOffered));
+        assert!(ui.cal.armed.is_none() && !ui.cal.busy, "nothing armed");
+        ui.cal_activate(Item::CalStart);
+        assert!(ui.cal.armed.is_none() && ui.dialog.is_none(), "no start dialog");
+    }
+}

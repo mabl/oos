@@ -577,6 +577,8 @@ mod tests {
     // Break it catches: a second start while the first run is between its take and its first progress: it would
     // replace the request and clear the first run's cancel, and the page would offer Start instead of Cancel, its
     // status and the top bar would not show the run.
+    // the self-calibration of a board that offers it (`Board::selfcal`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_second_self_cal_start_is_refused_while_one_is_owned() {
         let mut f = Fixture::new("cal2");
@@ -803,6 +805,8 @@ mod tests {
 
     // Break it catches: a close in the gap between the acquisition thread taking the request and its first progress,
     // when neither `cal_req` nor `cal_progress` shows the run that will still write /oos/cal.
+    // the self-calibration of a board that offers it (`Board::selfcal`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_self_cal_taken_but_without_progress_holds_the_close() {
         let mut f = Fixture::new("cal");
@@ -822,6 +826,8 @@ mod tests {
     }
 
     // Break it catches: a request the close dropped before the thread took it, waited for until the bound.
+    // the self-calibration of a board that offers it (`Board::selfcal`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_self_cal_not_taken_yet_is_dropped_and_not_waited_for() {
         let mut f = Fixture::new("caldrop");
