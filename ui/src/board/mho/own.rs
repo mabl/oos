@@ -1,0 +1,1583 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! The MHO900's acquisition behind the screen from OOS's own start (docs/mho.md, "OOS's own start"):
+//! `oos-fpgad mho-start --own` started the board, configured the first target (CH4 at 1 MOhm, DC, an edge trigger on
+//! CH4, at the scale, offset, level, time base and depth it was given) and handed its state over
+//! (`oos_hal::mho::handover`); this
+//! thread takes it, with the board's lock for its life (`oos_hal::mho::lock`), and goes on with the capture
+//! cycle from those shadows (`first_frame::Scope`): a capture of `View::run_frames` frames, the banks alternating at
+//! the frame cap, the gate looked at every 10 ms, the frames read in one read of the card-to-host stream and handed to
+//! the screen in volts at CH4's input.
+//!
+//! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), the sweep,
+//! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, the board stopped after it),
+//! CH4's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div at the input, its offset, DC, AC or GND
+//! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the trigger level and the
+//! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
+//! 20 ms/div, the depths 1k to 1M, up to 500 MSa/s, the trigger point on the screen; the screen's position in whole
+//! sample periods), each applied with no capture armed, before the next one: the sweep (0x226c and AUTO's interval and
+//! timeout), the vertical setting and the level (`Scope::change`: the record of the scale and bandwidth from the unit's
+//! calibration files the start read, read again here once, `first_frame::Book`; its range, gear code, zero and
+//! bandwidth corrections, offset DAC code, waveform gain and level words), the horizontal setting as a configuration
+//! pass (`Scope::horizontal`: the acquisition and horizontal words of the new view, the waveform gain, the mask unit,
+//! the system words, AUTO's timers; the next capture from bank 0 with the new view's frames), within the setting's
+//! limits, which `Mho::hold_to` keeps the screen in (a setting outside them or not covered reaching the thread is not
+//! applied, the last one stays and the status line says so). The screen starts from the start's scale, offset, level,
+//! time base and depth (`seed`), and the thread takes the screen's only once the screen holds them
+//! (`Want::own_seeded`). Every other setting stays the first target's (CH4 alone, an edge trigger on CH4, rising):
+//! `Mho::hold_to` puts the screen's back and says so. The FPGA's thermal zone is looked at once a second
+//! (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot trip). Where the transfer fails, this thread
+//! stops: a read of another size, a gate outside the armed range, no frame within 2 s with the sweep AUTO (which
+//! triggers by itself), the FPGA's zone failing its check, a front-end write or gear line that fails, or a hand-over
+//! that cannot be taken (another boot or start, taken before: an oos-ui started again after a crash, or calibration
+//! files that no longer give the start's inputs) end with the acquisition stopped and the ADCs' and front ends'
+//! supplies switched off, as after a failed start, the reason in the status line and in System info. oos-ui runs this
+//! thread only when started with `--mho-own` (`oos-mho-live` after the own start). At the first target's 200 us/div and
+//! 10k points the capture cycle ran on an MHO984 (hardware code 3) with the sweeps AUTO, NORMAL and SINGLE, STOP, the
+//! offset and level, and the scales from 5 mV/div to 5 V/div, AC, GND and the 20 MHz limit from the screen; the other
+//! time bases, depths and positions and the failure paths are not yet verified on hardware.
+
+use super::frames::publish_as;
+use crate::board::{lock, BasicStats, Frame, HwShared};
+use crate::model::Model;
+use oos_hal::mho::first_frame::{self as ff, Sweep};
+use oos_hal::mho::handover;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
+pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The start's setting (`Start`), for the screen to start from (`seed`), and whether it has: from then on
+/// `Want::own_seeded` lets the thread take the screen's.
+pub(super) static START: Mutex<Option<Start>> = Mutex::new(None);
+pub(super) static SEEDED: AtomicBool = AtomicBool::new(false);
+/// The offset limit of every scale of the grid at full bandwidth and with the 20 MHz limit (`Book::offset_limits`:
+/// None where the scale's record is refused), from the calibration this thread read, for `Mho::hold_to`.
+pub(super) static LIMITS: Mutex<Option<super::OffsetLimits>> = Mutex::new(None);
+/// The pause of the loop while the screen holds it (STOP, or the frame of a SINGLE taken).
+const PERIOD_US: u64 = 20_000;
+
+/// The start's CH4 scale, offset and trigger level, nV (/div) at CH4's input, and its horizontal setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Start {
+    pub scale_nv: i64,
+    pub offset_nv: i64,
+    pub level_nv: i64,
+    pub horizontal: ff::Horizontal,
+}
+
+/// The screen at the start's setting (`start`, taken once): CH4's scale (`super::set_scale`), DC coupling, its offset
+/// and the level in volts at the probe tip (times CH4's probe ratio), the time base, the depth and the position
+/// (`super::set_horizontal`). Whether it was seeded now.
+pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
+    let Some(s) = lock(start).take() else { return false };
+    let k = &mut m.ch[ff::CHANNEL];
+    super::set_scale(k, s.scale_nv);
+    k.coupling = crate::model::Coupling::Dc;
+    k.offset = (s.offset_nv as f64 / 1e9 * k.probe as f64) as f32;
+    m.trig_level = (s.level_nv as f64 / 1e9 * k.probe as f64) as f32;
+    super::set_horizontal(m, &s.horizontal);
+    true
+}
+
+/// CH4's vertical setting, the trigger level and the horizontal setting the screen asks for, at CH4's input: the
+/// scale's grid key (None off the grid), the offset and level in nV, the coupling (None for 50 Ohm, not covered), the
+/// bandwidth (None for a limit other than 20 MHz), the probe ratio (the bits of its binary64: the frames are volts at
+/// the probe tip), the time base's step of the grid (None off it), the depth (None for Auto), the position in fs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wanted {
+    scale_nv: Option<i64>,
+    offset_nv: i64,
+    level_nv: i64,
+    coupling: Option<ff::Coupling>,
+    band: Option<ff::Band>,
+    probe: u64,
+    timebase_fs: Option<i64>,
+    depth: Option<u32>,
+    delay_fs: i64,
+}
+
+impl Wanted {
+    fn probe(&self) -> f64 {
+        f64::from_bits(self.probe)
+    }
+}
+
+/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's setting (`Wanted`; None while the
+/// screen does not hold the start's yet, or CH4 is not on), with the screen's stamp of that request (`Shared::stamp`),
+/// read in the same lock, so the frames of a capture carry the stamp of the request it was armed for. `asked` gives
+/// None before the screen's first request. RUN releases STOP in the same lock that publishes the screen's request and
+/// moves its stamp (`Source::hw_hold`, `wave::publish_hw`, the one writer of `Shared::want`), so nothing is armed on
+/// the settings from before STOP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    hold: bool,
+    auto: bool,
+    single: bool,
+    vertical: Option<Wanted>,
+    stamp: u64,
+}
+
+fn asked(out: &HwShared) -> Option<Asked> {
+    let g = lock(out);
+    if g.hold {
+        return Some(Asked { hold: true, auto: false, single: false, vertical: None, stamp: g.stamp });
+    }
+    let w = g.want.as_ref()?;
+    let ch4 = w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == ff::CHANNEL + 1)).flatten();
+    let vertical = ch4.map(|c| Wanted {
+        scale_nv: ff::grid_key(c.scale),
+        offset_nv: super::screen_nv(c.vertical.offset),
+        level_nv: super::screen_nv(w.trig.level / c.probe),
+        coupling: match (c.fifty, c.gnd, c.vertical.ac) {
+            (true, _, _) => None,
+            (_, true, _) => Some(ff::Coupling::Gnd),
+            (_, _, true) => Some(ff::Coupling::Ac),
+            _ => Some(ff::Coupling::Dc),
+        },
+        band: match c.vertical.bw_mhz {
+            0 => Some(ff::Band::Full),
+            20 => Some(ff::Band::Limit20),
+            _ => None,
+        },
+        probe: c.probe.to_bits(),
+        timebase_fs: ff::timebase_key(w.tdiv),
+        depth: w.depth.map(|d| d.1),
+        delay_fs: (w.delay * 1e15).round() as i64,
+    });
+    Some(Asked { hold: false, auto: w.auto, single: w.single, vertical, stamp: g.stamp })
+}
+
+/// What one pass of the loop did.
+#[derive(Debug, PartialEq, Eq)]
+enum Pass {
+    /// nothing armed: STOP, or a SINGLE's frame taken and the screen not yet stopped
+    Held,
+    /// a capture read, its frames handed to the screen
+    Published(u32),
+    /// the screen changed what it asks while a capture waited: stopped, armed anew in the next pass
+    Rearm,
+}
+
+/// A scale for the status line: mV/div below 1 V/div, else V/div.
+fn scale_text(nv: i64) -> String {
+    if nv < 1_000_000_000 {
+        format!("{} mV/div", nv as f64 / 1e6)
+    } else {
+        format!("{} V/div", nv as f64 / 1e9)
+    }
+}
+
+/// The loop's state: the board's shadows and the view, the setting on the board (`Settings`, the sweep among it) with
+/// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
+/// bank of the next capture, the frames handed over so far, the stamp of the request whose SINGLE frame was taken.
+struct Own {
+    scope: ff::Scope,
+    view: ff::View,
+    settings: ff::Settings,
+    cal: ff::Cal,
+    book: ff::Book,
+    afe: [u16; 0x40],
+    probe: f64,
+    /// the screen's setting last refused (outside the limits or not covered), said once in the status line
+    refused: Option<Wanted>,
+    bank: u32,
+    seq: u64,
+    /// the screen's stamp of the SINGLE whose frame was taken: held while the screen asks that SINGLE, armed again for
+    /// a SINGLE of another stamp (a request the screen moved on, whose frame it leaves out as of an obsolete view), as
+    /// `Shared::final_ack` answers one `final_req`
+    single_done: Option<u64>,
+    waiting: bool,
+    /// a capture or its playback was started and not stopped since
+    busy: bool,
+}
+
+impl Own {
+    /// The loop from the hand-over `s` and CH4's calibration `book` read from the files the start read: Err when the
+    /// calibration does not give the start's offset DAC inputs, effective gain and ADC gain code (0x105c) at its
+    /// setting (files that changed).
+    fn new(s: &handover::State, book: ff::Book) -> Result<Own, String> {
+        let cal = book.cal(&s.settings.vertical)?;
+        let w = ff::wpu(cal.record.gain);
+        if ff::OffsetDac::of(&cal) != s.dac
+            || w.effective != s.gain
+            || ff::coarse_gain_word(w.code) != s.scope.fpga.s105c
+        {
+            return Err("the calibration files do not give the start's offset DAC inputs and gain".into());
+        }
+        let mut afe = [0u16; 0x40];
+        for (k, &r) in handover::AFE_REGS.iter().enumerate() {
+            afe[r as usize] = s.afe[ff::CHANNEL][k];
+        }
+        Ok(Own {
+            scope: s.scope,
+            view: ff::view(&s.horizontal)?,
+            settings: s.settings,
+            cal,
+            book,
+            afe,
+            probe: 1.0,
+            refused: None,
+            bank: 0,
+            seq: 0,
+            single_done: None,
+            waiting: false,
+            busy: false,
+        })
+    }
+
+    /// The status line while the thread acquires.
+    fn status(&self) -> String {
+        let s = &self.settings;
+        let v = s.vertical;
+        let h = self.view.h;
+        format!(
+            "MHO900 (OOS's own start): CH4, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH4 at {} \
+             mV; CH4's scale, offset, coupling and 20 MHz limit, the trigger level, the time base, depth and position, \
+             the sweep, RUN and STOP follow the screen, other settings not yet",
+            match v.coupling {
+                ff::Coupling::Dc => "DC",
+                ff::Coupling::Ac => "AC",
+                ff::Coupling::Gnd => "GND",
+            },
+            scale_text(v.scale_nv),
+            if v.band == ff::Band::Limit20 { ", 20 MHz limit" } else { "" },
+            s.offset_nv as f64 / 1e6,
+            ff::timebase_text(h.timebase_fs),
+            ff::depth_text(h.depth),
+            if h.delay_fs != 0 { format!(", position {} us", h.delay_fs as f64 / 1e9) } else { String::new() },
+            s.level_nv as f64 / 1e6
+        )
+    }
+
+    /// The setting the screen asks for, Err with why it is not covered: a scale off the grid, 50 Ohm, a bandwidth
+    /// limit other than 20 MHz, a time base off the grid, the depth Auto; its calibration inputs (`Book::cal`, the
+    /// board's when the vertical setting is unchanged) and its limits (`check_settings`); the horizontal setting with
+    /// the position in whole sample periods of its view (the screen's binary32 seconds are not exact), which `view`
+    /// covers.
+    fn target(&self, w: &Wanted) -> Result<(ff::Settings, ff::Cal, ff::Horizontal), String> {
+        let scale_nv = w.scale_nv.ok_or("the scale is not one of the 1 MOhm grid (1 mV/div to 10 V/div)")?;
+        let coupling = w.coupling.ok_or("50 Ohm is not covered yet")?;
+        let band = w.band.ok_or("of the bandwidth limits only 20 MHz is covered")?;
+        let vertical = ff::Vertical { scale_nv, coupling, band };
+        let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, ..self.settings };
+        let same = |a: ff::Vertical, b: ff::Vertical| (a.scale_nv, a.band) == (b.scale_nv, b.band);
+        let cal = if same(vertical, self.settings.vertical) { self.cal.clone() } else { self.book.cal(&vertical)? };
+        ff::check_settings(&to, cal.offset_limit_nv())?;
+        let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
+        let depth = w.depth.ok_or("the memory depth Auto is not covered yet (1k, 10k, 100k, 1M)")?;
+        let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
+        let dt = ff::view(&h)?.dt;
+        let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
+        ff::view(&h)?;
+        Ok((to, cal, h))
+    }
+
+    /// The screen's setting on the board when it differs from the board's, with nothing armed or playing back (the
+    /// stop sequence first when a capture or its playback ran since the last): `Scope::change` from the board's
+    /// vertical setting, then the volts' ground and increment follow; `Scope::horizontal` for another horizontal
+    /// setting, whose view the next capture takes, from bank 0. A setting outside its limits or not covered is not
+    /// applied and the status line says so, once, until the screen asks for one that is applied or on the board again.
+    /// A status line it writes replaces a NORMAL capture's waiting note, which the next capture says again. Err (a
+    /// front-end write or gear line that failed) stops the thread.
+    fn follow(&mut self, io: &mut impl ff::Io, out: &HwShared, w: Wanted) -> Result<(), String> {
+        self.probe = w.probe();
+        let (to, cal, h) = match self.target(&w) {
+            Ok(t) => t,
+            Err(e) => {
+                if self.refused.replace(w) != Some(w) {
+                    self.waiting = false;
+                    lock(out).status = format!("{}; not applied: {}", self.status(), e);
+                }
+                return Ok(());
+            }
+        };
+        if to == self.settings && h == self.view.h {
+            if self.refused.take().is_some() {
+                self.waiting = false;
+                lock(out).status = self.status();
+            }
+            return Ok(());
+        }
+        self.refused = None;
+        self.idle(io);
+        if to != self.settings {
+            self.scope.change(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal))?;
+            (self.settings, self.cal) = (to, cal);
+        }
+        if h != self.view.h {
+            let v = &self.settings.vertical;
+            let w = ff::wpu_of(self.cal.record.gain, v.coupling, self.settings.offset_nv, v.scale_nv);
+            self.view = self.scope.horizontal(io, &h, &w, v.band, self.settings.sweep)?;
+            self.bank = 0;
+        }
+        self.waiting = false;
+        lock(out).status = self.status();
+        Ok(())
+    }
+
+    /// Whether what the screen asks now (`a`) differs on the board from `now`, the request the capture was armed for:
+    /// STOP, the sweep or SINGLE, the probe ratio, or a setting the board would take otherwise (`target`: the vertical
+    /// setting and the horizontal setting in whole samples), a refused one included. A position within the same sample
+    /// is no change, so it does not stop a capture that waits for its trigger; nor is the stamp alone: the capture's
+    /// frames keep the stamp of its arm.
+    fn changed(&self, a: Option<Asked>, now: &Asked) -> bool {
+        let Some(a) = a else { return true };
+        if (Asked { stamp: now.stamp, ..a }) == *now {
+            return false;
+        }
+        if (a.hold, a.auto, a.single) != (now.hold, now.auto, now.single) {
+            return true;
+        }
+        match (a.vertical, now.vertical) {
+            (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
+                (Ok(p), Ok(q)) => (p.0, p.2) != (q.0, q.2),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// The stop sequence, once, when a capture or its playback was started since the last.
+    fn idle(&mut self, io: &mut impl ff::Io) {
+        if std::mem::take(&mut self.busy) {
+            self.scope.stop(io);
+        }
+    }
+
+    /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep and CH4's setting the
+    /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then
+    /// every `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
+    /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
+    /// the screen's stamp of the request the capture was armed for (`Asked::stamp`); after a SINGLE's frame the stop,
+    /// and nothing armed while the screen asks the SINGLE of that stamp. Err stops the thread.
+    fn pass(
+        &mut self,
+        io: &mut impl ff::Io,
+        out: &HwShared,
+        watch: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<Pass, String> {
+        watch()?;
+        let Some(now) = asked(out) else { return Ok(Pass::Held) };
+        if now.hold {
+            self.idle(io);
+            let mut g = lock(out);
+            g.final_ack = g.final_req;
+            self.single_done = None;
+            return Ok(Pass::Held);
+        }
+        if now.single && self.single_done == Some(now.stamp) {
+            return Ok(Pass::Held);
+        }
+        self.single_done = None;
+        let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
+        if sweep != self.settings.sweep {
+            self.idle(io);
+            self.scope.sweep(io, sweep, &self.view);
+            self.settings.sweep = sweep;
+        }
+        if let Some(v) = now.vertical {
+            self.follow(io, out, v)?;
+        }
+        let v = self.view;
+        let (base, frames) = match (now.single, self.bank) {
+            (true, _) => (0, 1),
+            (false, 0) => (0, v.run_frames),
+            (false, _) => (v.cap, v.run_frames),
+        };
+        let stamp = now.stamp;
+        self.scope.capture(io, base, frames);
+        self.busy = true;
+        let t0 = io.now_us();
+        let n = loop {
+            watch()?;
+            if self.changed(asked(out), &now) {
+                self.idle(io);
+                return Ok(Pass::Rearm);
+            }
+            let us = io.now_us().saturating_sub(t0);
+            if sweep == Sweep::Auto && us > ff::TRIGGER_LIMIT_US {
+                return Err(format!(
+                    "no frame readable within {} s of the arm with the sweep AUTO, which triggers by itself",
+                    ff::TRIGGER_LIMIT_US / 1_000_000
+                ));
+            }
+            if let Some(n) = self.scope.gate(io, base, frames)? {
+                break n;
+            }
+            if sweep == Sweep::Normal && !self.waiting {
+                self.waiting = true;
+                lock(out).status = format!("{}; waiting for the trigger (NORMAL)", self.status());
+            }
+            io.sleep_us(ff::POLL_WAIT_US);
+        };
+        if std::mem::take(&mut self.waiting) {
+            lock(out).status = self.status();
+        }
+        let got = self.scope.read(io, base, n, v.points)?;
+        let s = &self.settings;
+        let (ground, inc) = (ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
+        for f in &got {
+            self.seq += 1;
+            publish_as(out, frame(f, &v, ground, inc, self.probe), self.seq, stamp);
+        }
+        if now.single {
+            self.single_done = Some(stamp);
+            self.idle(io);
+        } else {
+            self.bank ^= 1;
+        }
+        Ok(Pass::Published(n))
+    }
+}
+
+/// A frame of CH4 for the screen: volts (`first_frame::volts`), times the probe
+/// ratio (volts at the probe tip), the sample interval, the trigger point at its sample in the frame (the frame is the
+/// view's memory range, the part of the record where the screen is), the rate and the record's depth behind it, the
+/// range of codes 0 to 65535 in those volts.
+fn frame(f: &ff::Frame, v: &ff::View, ground: i64, inc: f32, probe: f64) -> Frame {
+    let mut out = Frame {
+        dt: v.dt as f64 / 1e15,
+        pre: v.trigger_index() as usize,
+        acq: (v.rate as f64, v.h.depth as usize),
+        ..Frame::default()
+    };
+    let p = probe as f32;
+    out.ch[ff::CHANNEL] = ff::volts(&f.codes, ground, inc).into_iter().map(|x| x * p).collect();
+    let lim = ff::volts(&[0, u16::MAX], ground, inc);
+    out.range[ff::CHANNEL] = Some((lim[0] * p, lim[1] * p));
+    out.basic = std::array::from_fn(|c| BasicStats::of(&out.ch[c]));
+    out
+}
+
+/// The thread's end after a failure, with the board's lock held: the acquisition stopped when the thread had a
+/// configured board (`board`), the ADCs' and front ends' supplies switched off (`off`, as after a failed start: no
+/// program drives the board any more), the reason in the status line and in the start's result file (`result`,
+/// `acq::START_RESULT`) so that System info shows it.
+fn fail<I: ff::Io>(
+    board: Option<(&mut Own, &mut I)>,
+    out: &HwShared,
+    why: &str,
+    result: &std::path::Path,
+    off: impl FnOnce() -> String,
+) {
+    if let Some((own, io)) = board {
+        own.scope.stop(io);
+    }
+    ACTIVE.store(false, Ordering::Relaxed);
+    let line = format!("RESULT: the screen's acquisition stopped: {}; {}", why, off());
+    eprintln!("oos-ui mho: {}", line);
+    lock(out).status = format!("MHO900: the acquisition stopped: {}", why);
+    // the start's warnings stay, before the new result line
+    let before = std::fs::read_to_string(result).unwrap_or_default();
+    let mut text: String = oos_hal::mho::acq::start_warnings(&before).iter().map(|w| format!("{}\n", w)).collect();
+    text += &line;
+    text.push('\n');
+    let tmp = result.with_extension("new");
+    let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, result));
+}
+
+/// The ADCs' and front ends' supplies switched off (`bringup::power_down`); what it did, or what failed.
+fn supplies_off() -> String {
+    use oos_hal::mho::afe_bus::Line;
+    oos_hal::mho::bringup::power_down(
+        &mut |n, on| Line::output(n, on).map(drop).map_err(|e| format!("{}: {}", n, e)),
+        &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    )
+    .unwrap_or_else(|e| e)
+}
+
+/// The zone the fan follows looked at once a second at most (`board::fan_zone`, `board::check_zone`): Err when the fan
+/// no longer follows it or it reaches its limit.
+fn zone_watch() -> impl FnMut() -> Result<(), String> {
+    use oos_hal::mho::board;
+    let mut last: Option<std::time::Instant> = None;
+    move || {
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return Ok(());
+        }
+        last = Some(std::time::Instant::now());
+        let (name, z) = board::fan_zone(std::path::Path::new("/sys/class/thermal"));
+        board::check_zone(name, &z).map(drop)
+    }
+}
+
+/// Starts the thread; its state is the board's `Shared`.
+pub(super) fn spawn() -> crate::board::HwShared {
+    let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(crate::board::Shared::default()));
+    lock(&out).status = "MHO900: taking the board from OOS's own start".into();
+    let shared = out.clone();
+    std::thread::spawn(move || run(&shared));
+    out
+}
+
+/// The board's access for the loop: the register window, a monotonic clock, the front ends' bus for CH4's front end
+/// alone (`screen_afe`), CH4's three gear lines (`gear`), the card-to-host stream (one read per capture, as the start
+/// reads it).
+struct OwnIo {
+    bar: oos_hal::mho::bus::Bar1,
+    t0: std::time::Instant,
+    afe: oos_hal::mho::afe_init::GpioBus,
+    /// CH4's gear lines a, b, c once requested, and the code they hold (the start's from the hand-over until then)
+    gear: Option<[oos_hal::mho::afe_bus::Line; 3]>,
+    gear_now: Option<u8>,
+}
+
+/// The front-end writes the screen makes: CH4's registers 6, 7 and 0x20 to 0x37 (the range, coupling, corrections and
+/// offset DAC; `first_frame::check_before` keeps the efuse read's fields out of them), nothing on another chip.
+fn screen_afe(chip: usize, reg: u8) -> Result<(), String> {
+    if chip == ff::CHANNEL && matches!(reg, 6 | 7 | 0x20..=0x37) {
+        Ok(())
+    } else {
+        Err(format!("the screen writes CH4's front end alone, not register {:#04x} of CH{}", reg, chip + 1))
+    }
+}
+
+/// The order in which the three gear lines of a gear code change from the code `from` (None: not known) to `to`, as
+/// (line, level), line 0 = a (code bit 0), 1 = b, 2 = c: the lines that go low first, then those that go high, so that
+/// between two of the valid codes (0, 1, 2, 4: one line high at most) the lines pass through code 0, another fixed
+/// code, and never hold two lines high; lines that keep their level are not set (all three when `from` is not known).
+fn gear_steps(from: Option<u8>, to: u8) -> Vec<(usize, bool)> {
+    let level = |code: u8, k: usize| code >> k & 1 != 0;
+    let changes = |k: usize| from.is_none_or(|f| level(f, k) != level(to, k));
+    let low = (0..3).filter(|&k| changes(k) && !level(to, k)).map(|k| (k, false));
+    let high = (0..3).filter(|&k| changes(k) && level(to, k)).map(|k| (k, true));
+    low.chain(high).collect()
+}
+
+/// The order and levels of the first request of the three gear lines: at the levels of the code they hold (`now`, the
+/// start's from the hand-over, which checks it against the record's input gain), or, not known, at the new code `to`'s;
+/// the low lines first either way, so that no request raises a line while another may still be high.
+fn gear_request(now: Option<u8>, to: u8) -> Vec<(usize, bool)> {
+    match now {
+        Some(n) => gear_steps(None, n),
+        None => gear_steps(None, to),
+    }
+}
+
+impl oos_hal::mho::bus::Bus for OwnIo {
+    fn wr(&mut self, off: u32, v: u32) {
+        self.bar.wr(off, v)
+    }
+    fn rd(&mut self, off: u32) -> u32 {
+        self.bar.rd(off)
+    }
+}
+
+impl oos_hal::mho::adc_start::Io for OwnIo {
+    fn sleep_us(&mut self, us: u64) {
+        std::thread::sleep(std::time::Duration::from_micros(us))
+    }
+    fn now_us(&mut self) -> u64 {
+        self.t0.elapsed().as_micros() as u64
+    }
+}
+
+impl ff::Io for OwnIo {
+    fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
+        screen_afe(chip, reg)?;
+        oos_hal::mho::afe_init::Bus::write(&mut self.afe, chip, reg, value)
+    }
+    /// CH4's gear code on its select lines a, b, c (GPIO122, 123, 124; code bit 0 on a, 1 on b, 2 on c): requested
+    /// once, each at the level the start left (the hand-over's code), so that the request changes nothing; then the
+    /// lines in `gear_steps`' order.
+    fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
+        use oos_hal::mho::acq::afe::{select_name, SELECT_A, SELECT_B, SELECT_C};
+        use oos_hal::mho::afe_bus::Line;
+        if chip != ff::CHANNEL || code.count_ones() > 1 || code > 7 {
+            return Err(format!(
+                "the screen sets CH4's gear lines to a valid code alone, not code {} of CH{}",
+                code,
+                chip + 1
+            ));
+        }
+        let names: Vec<String> = [SELECT_A[chip], SELECT_B[chip], SELECT_C[chip]]
+            .iter()
+            .map(|&g| select_name(g).unwrap_or_default())
+            .collect();
+        let steps = gear_steps(self.gear_now, code);
+        if self.gear.is_none() {
+            let request = gear_request(self.gear_now, code);
+            let mut held: [Option<Line>; 3] = [None, None, None];
+            for (k, level) in request {
+                held[k] = Some(Line::output(&names[k], level).map_err(|e| format!("{}: {}", names[k], e))?);
+            }
+            let [Some(a), Some(b), Some(c)] = held else { return Err("a gear line was not requested".into()) };
+            self.gear = Some([a, b, c]);
+            if self.gear_now.is_none() {
+                self.gear_now = Some(code);
+                return Ok(());
+            }
+        }
+        if let Some(lines) = &self.gear {
+            for (k, level) in steps {
+                lines[k].set(level).map_err(|e| format!("{}: {}", names[k], e))?;
+            }
+        }
+        self.gear_now = Some(code);
+        Ok(())
+    }
+    fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+        use oos_hal::mho::acq::C2H_DEVICE;
+        let f = std::fs::File::open(C2H_DEVICE).map_err(|e| format!("{}: {}", C2H_DEVICE, e))?;
+        ff::read_once(f, bytes).map_err(|e| format!("{}: {}", C2H_DEVICE, e))
+    }
+}
+
+/// CH4's calibration (`first_frame::book`) from the files the start read (`handover::State::cal`: one path a file,
+/// each checked again, `calfiles::check`), for the model selector the start used.
+fn read_book(s: &handover::State) -> Result<ff::Book, String> {
+    use oos_hal::mho::calfiles;
+    let load = |name: &str| -> Result<Vec<u8>, String> {
+        let f = calfiles::FILES.iter().find(|f| f.name == name).ok_or_else(|| format!("{}: not a known file", name))?;
+        let path = s
+            .cal
+            .iter()
+            .find(|p| std::path::Path::new(p).file_name().is_some_and(|n| n == name))
+            .ok_or_else(|| format!("the start read no {}", name))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
+        calfiles::check(f, &bytes).map(|c| c.payload.to_vec()).map_err(|e| format!("{}: {}", path, e))
+    };
+    let p = ["cal_vertical.hex", "cal_lsb.hex", "cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"].map(load);
+    let [v, l, z, b, a] = p;
+    ff::book(&v?, &l?, &z?, &b?, &a?, s.selector)
+}
+
+/// The thread: the lock, the hand-over (`handover::take`: this boot, the last start's serial, not taken before), CH4's
+/// calibration from the start's files (`read_book`), the register window and the front ends' bus, the start's setting
+/// and the offset limits for the screen (`START`, `LIMITS`), then the loop until a failure. Every failure after the
+/// lock is taken ends with the supplies off (`fail`): an oos-ui started again after a crash finds the hand-over taken
+/// and so switches them off too.
+fn run(out: &HwShared) {
+    use oos_hal::mho::acq;
+    use std::path::Path;
+    let status = |s: String| {
+        eprintln!("oos-ui mho: {}", s);
+        lock(out).status = s;
+    };
+    let Some(_lock) = super::board_lock(&status) else { return };
+    let result = Path::new(acq::START_RESULT);
+    let none: Option<(&mut Own, &mut OwnIo)> = None;
+    let text = std::fs::read_to_string(result).unwrap_or_default();
+    let taken = handover::boot_id()
+        .and_then(|boot| handover::take(Path::new(handover::STATE), &boot, &text, std::process::id()));
+    let state = match taken {
+        Ok(s) => s,
+        Err(e) => return fail(none, out, &format!("the own start's state is not taken: {}", e), result, supplies_off),
+    };
+    let book = match read_book(&state) {
+        Ok(b) => b,
+        Err(e) => return fail(none, out, &format!("CH4's calibration: {}", e), result, supplies_off),
+    };
+    let bar = match oos_hal::mho::bus::Bar1::open_len(acq::WINDOW_USED) {
+        Ok(b) => b,
+        Err(e) => return fail(none, out, &format!("{}: {}", acq::BAR_DEVICE, e), result, supplies_off),
+    };
+    let afe = match oos_hal::mho::afe_init::GpioBus::open() {
+        Ok(a) => a,
+        Err(e) => return fail(none, out, &format!("the front ends' bus: {}", e), result, supplies_off),
+    };
+    let gear_now = state.gear[ff::CHANNEL];
+    let mut io = OwnIo { bar, t0: std::time::Instant::now(), afe, gear: None, gear_now };
+    let mut own = match Own::new(&state, book) {
+        Ok(o) => o,
+        Err(e) => return fail(none, out, &e, result, supplies_off),
+    };
+    *lock(&LIMITS) = Some([own.book.offset_limits(ff::Band::Full), own.book.offset_limits(ff::Band::Limit20)]);
+    let s = own.settings;
+    *lock(&START) = Some(Start {
+        scale_nv: s.vertical.scale_nv,
+        offset_nv: s.offset_nv,
+        level_nv: s.level_nv,
+        horizontal: own.view.h,
+    });
+    ACTIVE.store(true, Ordering::Relaxed);
+    status(own.status());
+    let mut watch = zone_watch();
+    loop {
+        match own.pass(&mut io, out, &mut watch) {
+            Ok(Pass::Held) => io_sleep(PERIOD_US),
+            Ok(_) => {}
+            Err(e) => return fail(Some((&mut own, &mut io)), out, &e, result, supplies_off),
+        }
+    }
+}
+
+fn io_sleep(us: u64) {
+    std::thread::sleep(std::time::Duration::from_micros(us))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Shared;
+    use oos_hal::mho::adc_start;
+    use oos_hal::mho::bus::Bus;
+
+    /// A board for the loop: logs every access; makes `ready` frames readable after `gate_after` looks at the gate;
+    /// answers the stream with frames whose codes rise from 32768 (or `short` bytes fewer); `then` changes what the
+    /// screen asks at the given look.
+    #[derive(Default)]
+    struct Board {
+        log: Vec<(char, u32, u32)>,
+        base: u32,
+        looks: usize,
+        gate_after: usize,
+        ready: u32,
+        never: bool,
+        short: usize,
+        now: u64,
+        reads: Vec<usize>,
+        afe: Vec<(usize, u8, u16)>,
+        gears: Vec<u8>,
+    }
+
+    impl Bus for Board {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.log.push(('w', off, v));
+            if off == 0x4014 {
+                self.base = v;
+                self.looks = 0;
+            }
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            self.log.push(('r', off, 0));
+            match off {
+                0x4034 => 1 << 13,
+                0x4080 => {
+                    self.looks += 1;
+                    if !self.never && self.looks > self.gate_after {
+                        1 << 30
+                    } else {
+                        0
+                    }
+                }
+                0x4010 => self.base + self.ready.max(1) - 1,
+                0x4014 => self.base,
+                _ => 0,
+            }
+        }
+    }
+
+    impl adc_start::Io for Board {
+        fn sleep_us(&mut self, us: u64) {
+            self.log.push(('s', us as u32, 0));
+            self.now += us;
+        }
+        fn now_us(&mut self) -> u64 {
+            self.now += 1;
+            self.now
+        }
+    }
+
+    impl ff::Io for Board {
+        fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
+            screen_afe(chip, reg)?;
+            self.afe.push((chip, reg, value));
+            self.log.push(('a', reg as u32, value as u32));
+            Ok(())
+        }
+        fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
+            assert_eq!(chip, ff::CHANNEL);
+            self.gears.push(code);
+            self.log.push(('g', code as u32, 0));
+            Ok(())
+        }
+        fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+            self.reads.push(bytes);
+            self.log.push(('c', bytes as u32, 0));
+            let mut frame = vec![0u8; 16];
+            frame.extend((0..10_000u32).flat_map(|i| (32768 + i as u16 % 7500).to_le_bytes()));
+            let mut out: Vec<u8> = frame.iter().copied().cycle().take(bytes).collect();
+            out.truncate(bytes - self.short.min(bytes));
+            Ok(out)
+        }
+    }
+
+    fn want(auto: bool, single: bool) -> super::super::Want {
+        super::super::Want {
+            chans: Vec::new(),
+            tdiv: 200e-6,
+            trig: super::super::Trig { ch: 4, level: 0.0, slope: oos_hal::mho::tpu::Slope::Rising },
+            peak: false,
+            depth: Some((5e6, 10_000)),
+            la: None,
+            auto,
+            single,
+            holdoff: 0.0,
+            delay: 0.0,
+            own_seeded: false,
+        }
+    }
+
+    /// `want` with CH4 on at `offset` and the trigger at `level` (volts), the screen holding the start's (seeded).
+    fn want_at(auto: bool, offset: f64, level: f64) -> super::super::Want {
+        let mut w = want(auto, false);
+        w.chans = vec![super::super::Chan {
+            ch: 4,
+            scale: 0.05,
+            probe: 1.0,
+            vertical: oos_hal::mho::vertical::Vertical { offset, ac: false, bw_mhz: 0 },
+            gnd: false,
+            fifty: false,
+        }];
+        w.trig.level = level;
+        w.own_seeded = true;
+        w
+    }
+
+    fn shared(w: super::super::Want) -> HwShared {
+        let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
+        lock(&out).want = Some(w);
+        out
+    }
+
+    /// The input gain of the calibration records at `scale_nv`: 1 from 66 mV/div, 2 from 275 mV/div, 3 from 2.8 V/div.
+    fn input_at(scale_nv: i64) -> i32 {
+        match scale_nv {
+            ..66_000_000 => 0,
+            66_000_000..275_000_000 => 1,
+            275_000_000..2_800_000_000 => 2,
+            _ => 3,
+        }
+    }
+
+    /// A synthetic calibration of CH4 (model 17): every record of banks 0 and 3 with its grid key, the calibration
+    /// records' input gain (VGA 1 for input 0, else 2), gain 1 and zero 32768; the coefficients 2^-14 V a count for
+    /// input 0, 2^-11 for 1, 2^-10 for 2, 2^-8 for 3; zero and bandwidth blocks of counters. Nothing of a unit.
+    fn book() -> ff::Book {
+        use oos_hal::mho::calfiles;
+        let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
+        let mut v = vec![0u8; f("cal_vertical.hex")];
+        for bank in [0, 3] {
+            for (slot, key) in oos_hal::dho::afe::scale_ladder().iter().enumerate() {
+                let o = calfiles::vertical_offset(bank, ff::CHANNEL, slot).unwrap();
+                let input = input_at(*key);
+                let g = [input, if input == 0 { 1 } else { 2 }, 1, 1, 0, 3, 0];
+                v[o..o + 8].copy_from_slice(&key.to_le_bytes());
+                for (k, x) in g.iter().enumerate() {
+                    v[o + 8 + 4 * k..o + 12 + 4 * k].copy_from_slice(&x.to_le_bytes());
+                }
+                v[o + 40..o + 48].copy_from_slice(&1.0f64.to_le_bytes());
+                v[o + 48..o + 52].copy_from_slice(&32_768i32.to_le_bytes());
+            }
+        }
+        let mut l = vec![0u8; f("cal_lsb.hex")];
+        for (k, c) in [1.0 / 16_384.0f64, 1.0 / 2048.0, 1.0 / 1024.0, 1.0 / 256.0].iter().enumerate() {
+            l[96 + 8 * k..104 + 8 * k].copy_from_slice(&c.to_le_bytes());
+        }
+        let z: Vec<u8> = (0..f("cal_afe_zero.hex") / 4).flat_map(|i| (i as u32).to_le_bytes()).collect();
+        let b: Vec<u8> = (0..f("cal_afe_bandwidth.hex") / 4).flat_map(|i| (i as u32).to_le_bytes()).collect();
+        ff::book(&v, &l, &z, &b, &vec![0u8; f("cal_adc.hex")], 17).unwrap()
+    }
+
+    fn own() -> Own {
+        let scope = ff::Scope { s226c: 1, ..ff::Scope::default() };
+        let book = book();
+        let mut afe = [0u16; 0x40];
+        afe[7] = 0xc440;
+        afe[0x2e] = 0x1ecb;
+        Own {
+            scope,
+            view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
+            settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
+            cal: book.cal(&ff::FIRST).unwrap(),
+            book,
+            afe,
+            probe: 1.0,
+            refused: None,
+            bank: 0,
+            seq: 0,
+            single_done: None,
+            waiting: false,
+            busy: false,
+        }
+    }
+
+    /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
+    fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
+        Wanted {
+            scale_nv: Some(ff::SCALE_NV),
+            offset_nv,
+            level_nv,
+            coupling: Some(ff::Coupling::Dc),
+            band: Some(ff::Band::Full),
+            probe: 1.0f64.to_bits(),
+            timebase_fs: Some(ff::TIMEBASE_FS),
+            depth: Some(ff::DEPTH),
+            delay_fs: 0,
+        }
+    }
+
+    fn ok() -> Result<(), String> {
+        Ok(())
+    }
+
+    fn writes(b: &Board, off: u32) -> Vec<u32> {
+        b.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
+    }
+
+    // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
+    // frame of another channel, volts off by the scale, the trigger point or the sample interval off, a sweep write
+    // with the sweep unchanged.
+    #[test]
+    fn one_pass_captures_reads_and_hands_the_frames_over() {
+        let out = shared(want(true, false));
+        let mut b = Board { gate_after: 2, ready: 3, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
+        assert_eq!(writes(&b, 0x226c), Vec::<u32>::new(), "the sweep as handed over");
+        assert_eq!(b.reads, [3 * 20_016]);
+        let c = b.log.iter().position(|x| x.0 == 'c').unwrap();
+        let gate = b.log.iter().rposition(|x| x.0 == 'r' && x.1 == 0x4080).unwrap();
+        assert!(gate < c);
+        assert_eq!(writes(&b, 0x4018)[..2], [8, 2], "9 frames armed, 3 played back");
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
+        let bases = writes(&b, 0x4014);
+        assert_eq!(bases, [0, 0, 30_720, 30_720], "the second capture in bank 1");
+        let g = lock(&out);
+        assert_eq!((g.decoded, g.frame.seq), (6, 6));
+        let f = &g.frame;
+        assert!(f.ch[..3].iter().all(Vec::is_empty));
+        assert_eq!((f.ch[3].len(), f.pre, f.dt), (10_000, 5000, 2e-7));
+        assert_eq!(f.ch[3][0], 0.0);
+        assert!((f.ch[3][7499] - 0.05 * 7499.0 / 7500.0).abs() < 1e-6, "{}", f.ch[3][7499]);
+        let (lo, hi) = f.range[3].unwrap();
+        assert!((lo + 0.218_453).abs() < 1e-4 && (hi - 0.218_447).abs() < 1e-4, "{} {}", lo, hi);
+        assert!(f.basic[3].valid);
+    }
+
+    // Break it catches: the screen's offset or level not on the board before the next capture, written with another
+    // code or words than the start composes for them, in another order (the DAC in its bracket, then the pairs), again
+    // when unchanged, a level change writing the DAC, the volts not following the offset.
+    #[test]
+    fn the_screens_offset_and_level_go_to_the_board_before_the_next_capture() {
+        let out = shared(want_at(true, -0.15, 0.15));
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let s =
+            ff::Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto, vertical: ff::FIRST };
+        let (a, bb) = ff::levels(&s, 1.0);
+        let dac = ff::OffsetDac::of(&o.cal).code(s.offset_nv);
+        assert_eq!(dac, 32_768 + 2457, "0.15 V over 2^-14 V a count, truncated");
+        let first: Vec<(char, u32, u32)> = b.log[..5].to_vec();
+        assert_eq!(
+            first,
+            [('w', 0x1000, 0x100), ('a', 0x28, dac as u32), ('w', 0x1000, 0), ('w', 0x20c0, a), ('w', 0x20c4, bb)]
+        );
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
+        assert!(arm > 5, "applied before the capture");
+        assert_eq!(b.afe, [(ff::CHANNEL, 0x28, dac)]);
+        // the volts with the new ground: the first code 32768 is 0.15 V above the ground 32768 - 22500
+        let f = lock(&out).frame.clone();
+        assert!((f.ch[3][0] - 0.15).abs() < 1e-6, "{}", f.ch[3][0]);
+        assert!(lock(&out).status.contains("offset -150 mV") && lock(&out).status.contains("CH4 at 150 mV"));
+        // unchanged: nothing written again
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(!b.log[n..].iter().any(|x| x.0 == 'a' || x.1 == 0x20c0 || x.1 == 0x1000 && x.2 == 0x100));
+        // the level alone, after the stop of the last read's playback: its two pairs, no DAC
+        lock(&out).want = Some(want_at(true, -0.15, 0.1));
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let (a, bb) = ff::levels(&ff::Settings { level_nv: 100_000_000, ..s }, 1.0);
+        let at = n + b.log[n..].iter().position(|x| x.1 == 0x20c0).unwrap();
+        assert_eq!(b.log[at..at + 2], [('w', 0x20c0, a), ('w', 0x20c4, bb)]);
+        let stop = &b.log[n..at];
+        let last = stop.iter().rev().find(|x| x.0 == 'w').map(|x| x.1);
+        assert!(stop.iter().any(|x| x.1 == 0x4080) && last == Some(0x4004), "stopped first");
+        assert!(!b.log[n..].iter().any(|x| x.0 == 'a'));
+        assert_eq!(b.afe.len(), 1);
+    }
+
+    // Break it catches: the screen's values taken before it holds the start's (the board moved to the screen's
+    // default for a pass), a setting outside the limits written, its refusal not said or said at every pass, the
+    // last good setting lost, a front-end write the screen does not make let through.
+    #[test]
+    fn the_screen_is_followed_only_within_the_limits_and_once_it_holds_the_starts_setting() {
+        let mut early = want_at(true, -0.15, 0.15);
+        early.own_seeded = false;
+        let out = shared(early);
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty(), "not seeded: the start's setting stays");
+        lock(&out).want = Some(want_at(true, 1.5, 0.0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty());
+        assert!(lock(&out).status.contains("not applied: the offset is beyond ±1000 mV"), "{}", lock(&out).status);
+        lock(&out).status.clear();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(lock(&out).status.is_empty(), "said once");
+        lock(&out).want = Some(want_at(true, 0.0, 0.3));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(lock(&out).status.contains("not applied: the trigger level is outside -225 to 225 mV"));
+        assert_eq!((o.settings.offset_nv, o.settings.level_nv), (0, 0), "the last good setting");
+        // back at the setting on the board: the refusal no longer said; a NORMAL capture's waiting note said again
+        // after the status line of a change
+        assert!(o.follow(&mut b, &out, wanted(0, 0)).is_ok());
+        assert!(!lock(&out).status.contains("not applied"), "{}", lock(&out).status);
+        o.waiting = true;
+        o.follow(&mut b, &out, wanted(0, 100_000_000)).unwrap();
+        assert!(!o.waiting && lock(&out).status == o.status());
+        assert!(screen_afe(ff::CHANNEL, 0x28).is_ok());
+        assert!(screen_afe(ff::CHANNEL, 0x2e).is_ok() && screen_afe(ff::CHANNEL, 7).is_ok());
+        assert!(screen_afe(ff::CHANNEL, 0x08).unwrap_err().contains("register 0x08 of CH4"));
+        assert!(screen_afe(0, 0x28).unwrap_err().contains("of CH1"));
+        // the screen starts from the start's setting, once
+        let h = ff::Horizontal { timebase_fs: 2_000_000_000, depth: 1000, delay_fs: -4_000_000_000 };
+        let start = Mutex::new(Some(Start {
+            scale_nv: ff::SCALE_NV,
+            offset_nv: -150_000_000,
+            level_nv: 150_000_000,
+            horizontal: h,
+        }));
+        let mut m = Model::default();
+        m.ch[3].probe = 1.0;
+        assert!(seed(&start, &mut m));
+        assert_eq!((m.ch[3].offset, m.trig_level), (-0.15, 0.15));
+        assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "the start's time base");
+        assert_eq!((crate::model::mdepths()[m.mdepth].1, m.delay), (1000, -4e-6), "the start's depth and position");
+        assert_eq!(crate::model::VSCALES[m.ch[3].vscale] * m.ch[3].vfine, 0.05);
+        assert_eq!(
+            (super::super::screen_nv(m.ch[3].offset as f64), super::super::screen_nv(m.trig_level as f64)),
+            (-150_000_000, 150_000_000)
+        );
+        m.trig_level = 0.0;
+        assert!(!seed(&start, &mut m) && m.trig_level == 0.0);
+    }
+
+    /// `want_at` with CH4 at `scale` V/div, the probe ratio `probe`, the coupling (dc, ac, gnd or 50) and the bandwidth
+    /// limit `bw_mhz`.
+    fn want_ch4(scale: f64, probe: f64, offset: f64, level: f64, coupling: &str, bw_mhz: u32) -> super::super::Want {
+        let mut w = want_at(true, offset, level);
+        let c = &mut w.chans[0];
+        (c.scale, c.probe, c.vertical.bw_mhz) = (scale, probe, bw_mhz);
+        (c.vertical.ac, c.gnd, c.fifty) = (coupling == "ac", coupling == "gnd", coupling == "50");
+        w
+    }
+
+    /// `want_at` (AUTO, offset and level 0) at the time base `tdiv` s/div, the depth `depth` (None: Auto) and the
+    /// position `delay` s, as the screen's binary32 values give them.
+    fn want_h(tdiv: f32, depth: Option<u32>, delay: f32) -> super::super::Want {
+        let mut w = want_at(true, 0.0, 0.0);
+        (w.tdiv, w.depth, w.delay) = (tdiv as f64, depth.map(|d| (0.0, d)), delay as f64);
+        w
+    }
+
+    // Break it catches: the screen's time base, depth or position not on the board before the next capture, written
+    // otherwise than `Scope::horizontal` writes it (the depth, pre and post points, the rate), a capture of the old
+    // view's frames, size or bank, the trigger point of the frames not the new view's, the position not in whole
+    // samples (the binary32 value's error rewriting the board at every pass), a setting not covered applied or its
+    // refusal not said, the status not naming it.
+    #[test]
+    fn the_screens_time_base_depth_and_position_go_to_the_board() {
+        let out = shared(want_h(2e-6, Some(1000), -4e-6));
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        o.bank = 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let h = ff::Horizontal { timebase_fs: 2_000_000_000, depth: 1000, delay_fs: -4_000_000_000 };
+        let v = ff::view(&h).unwrap();
+        assert_eq!(o.view, v);
+        assert_eq!((writes(&b, 0x10e4), writes(&b, 0x4050), writes(&b, 0x4054)), (vec![1000], vec![700], vec![300]));
+        assert_eq!(writes(&b, 0x10d8), [5], "50 MSa/s");
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
+        let last_config = b.log.iter().rposition(|x| x.0 == 'w' && x.1 == 0x10e4).unwrap();
+        assert!(last_config < arm, "applied before the capture");
+        assert_eq!(writes(&b, 0x4014)[0], 0, "bank 0 after the change");
+        assert_eq!(writes(&b, 0x4018)[0], v.run_frames - 1, "the new view's frames");
+        assert_eq!(b.reads, [ff::frame_bytes(1000, 1)]);
+        let f = lock(&out).frame.clone();
+        assert_eq!((f.ch[3].len(), f.pre, f.dt), (1000, 700, 2e-8));
+        assert!(lock(&out).status.contains("2 us/div, 1k points, position -4 us"), "{}", lock(&out).status);
+        // a position within half a sample of the board's: nothing written again
+        lock(&out).want = Some(want_h(2e-6, Some(1000), -4.009e-6));
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(!b.log[n..].iter().any(|x| x.1 == 0x10e4 || x.1 == 0x4050), "the same whole samples");
+        // the depth alone, 1M at 200 µs/div
+        lock(&out).want = Some(want_h(200e-6, Some(1_000_000), 0.0));
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(
+            b.log[n..].iter().filter(|x| x.0 == 'w' && x.1 == 0x10e4).map(|x| x.2).collect::<Vec<_>>(),
+            [1_000_000]
+        );
+        assert_eq!(b.reads.last(), Some(&ff::frame_bytes(1_000_000, 1)));
+        // 50 µs/div with 10k: the frame is the record's middle half, the record's depth behind it
+        lock(&out).want = Some(want_h(50e-6, Some(10_000), 0.0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let f = lock(&out).frame.clone();
+        assert_eq!((f.ch[3].len(), f.pre, f.acq), (5000, 2500, (10e6, 10_000)));
+        lock(&out).want = Some(want_h(200e-6, Some(1_000_000), 0.0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        // not covered: refused and said once, the board's setting kept
+        for (w, why) in [
+            (want_h(1e-6, Some(10_000), 0.0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
+            (want_h(200e-6, None, 0.0), "the memory depth Auto is not covered yet"),
+            (want_h(200e-6, Some(10_000_000), 0.0), "the depth 10M points is not one covered"),
+            (want_h(3e-6, Some(10_000), 0.0), "the time base is not a step of the 1-2-5 grid"),
+            (want_h(200e-6, Some(1_000_000), 1e-3), "the trigger point on the screen"),
+        ] {
+            lock(&out).want = Some(w);
+            let n = b.log.len();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            assert!(!b.log[n..].iter().any(|x| x.1 == 0x10e4), "{}", why);
+            assert!(lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
+            assert_eq!(o.view.h, ff::Horizontal { timebase_fs: 200_000_000_000, depth: 1_000_000, delay_fs: 0 });
+        }
+    }
+
+    // Break it catches: a sweep or horizontal change written before the stop sequence of the last read's playback, a
+    // waiting capture stopped and armed anew for a position within the same sample, one not stopped for another sample.
+    #[test]
+    fn changes_wait_for_the_stop_and_a_sub_sample_position_keeps_the_capture() {
+        for h in [None, Some(want_h(2e-6, Some(1000), 0.0))] {
+            let mut w = h.clone().unwrap_or_else(|| want_h(200e-6, Some(10_000), 0.0));
+            let out = shared(want_h(200e-6, Some(10_000), 0.0));
+            let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+            let mut o = own();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            w.auto = false;
+            lock(&out).want = Some(w);
+            let n = b.log.len();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            let at = |off: u32| n + b.log[n..].iter().position(|x| x.0 == 'w' && x.1 == off).unwrap();
+            let stop_end = n + b.log[n..at(0x226c)].iter().rposition(|x| x.0 == 'w' && x.1 == 0x4004).unwrap();
+            assert!(b.log[n..stop_end].iter().any(|x| x.1 == 0x4080), "the stop sequence before the sweep");
+            assert!(stop_end < at(0x226c) && at(0x226c) < at(0x4014), "{:?}", h.is_some());
+        }
+        // NORMAL waiting at 2 µs/div with 1k: -4.009 µs is the board's -4 µs; -4.02 µs is the next sample
+        for (to, rearm) in [(-4.009e-6f32, false), (-4.02e-6, true)] {
+            let mut first = want_h(2e-6, Some(1000), -4e-6);
+            first.auto = false;
+            let out = shared(first.clone());
+            let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+            let mut o = own();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            let mut then = first;
+            then.delay = to as f64;
+            b.gate_after = 3;
+            let mut looks = 0;
+            let o2 = std::sync::Arc::clone(&out);
+            let mut io = Watch { b: &mut b, at: 1, out: o2, looks: &mut looks, swap: Some(then) };
+            let p = o.pass(&mut io, &out, &mut ok).unwrap();
+            assert_eq!(p == Pass::Rearm, rearm, "{}", to);
+        }
+    }
+
+    // Break it catches: another scale from the screen not on the board before the next capture (no range application,
+    // no gear code of its input gain, the triplet written with the scale alone, the old DAC record), the frames in the
+    // old scale's volts, the shadows not following (a second change composed from the start's words), the status not
+    // naming the scale.
+    #[test]
+    fn the_screens_scale_goes_to_the_board_with_its_record() {
+        let out = shared(want_ch4(0.1, 1.0, 0.0, 0.0, "dc", 0));
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.gears, [4], "input gain 1 at 100 mV/div: gear 4");
+        assert!(b.afe.iter().all(|x| x.0 == ff::CHANNEL && x.1 != 0x2e || x.2 & 0x06ff == o.afe[0x2e] & 0x06ff));
+        assert!(
+            b.afe.iter().any(|x| x.1 == 0x20) && b.afe.iter().any(|x| x.1 == 0x26),
+            "input 1's fields and zero group"
+        );
+        let to = o.book.cal(&ff::Vertical { scale_nv: 100_000_000, ..ff::FIRST }).unwrap();
+        assert_eq!(b.afe.last(), Some(&(ff::CHANNEL, 0x28, ff::OffsetDac::of(&to).code(0))));
+        assert_eq!((o.settings.vertical.scale_nv, o.cal.selection.slot), (100_000_000, to.selection.slot));
+        assert_eq!(o.afe[0x28], ff::OffsetDac::of(&to).code(0));
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
+        let last_afe = b.log.iter().rposition(|x| x.0 == 'a').unwrap();
+        assert!(last_afe < arm, "applied before the capture");
+        let f = lock(&out).frame.clone();
+        assert!((f.ch[3][7499] - 0.1 * 7499.0 / 7500.0).abs() < 1e-6, "{}", f.ch[3][7499]);
+        assert!(lock(&out).status.contains("CH4, 1 MOhm, DC, 100 mV/div, offset 0 mV"), "{}", lock(&out).status);
+        // 2 V/div: input gain 2, gear 0, the offset within ±20 V
+        lock(&out).want = Some(want_ch4(2.0, 1.0, -15.0, 15.0, "dc", 0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.gears, [4, 0]);
+        assert_eq!(o.settings.offset_nv, -15_000_000_000);
+        assert!(lock(&out).status.contains("2 V/div, offset -15000 mV"), "{}", lock(&out).status);
+    }
+
+    // Break it catches: a setting the start does not cover (50 Ohm, another bandwidth limit, a scale off the grid, an
+    // offset beyond the scale's limit) applied, its refusal not said; AC not register 7's bit; GND not the waveform
+    // gain 0; the 20 MHz limit without its triplet and flags; the probe ratio not in the frames' volts or the level.
+    #[test]
+    fn the_coupling_bandwidth_and_probe_follow_the_screen_within_what_is_covered() {
+        let out = shared(want_ch4(0.05, 1.0, 0.0, 0.0, "50", 0));
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert!(b.afe.is_empty() && lock(&out).status.contains("not applied: 50 Ohm"), "{}", lock(&out).status);
+        for (w, why) in [
+            (want_ch4(0.05, 1.0, 0.0, 0.0, "dc", 100), "only 20 MHz"),
+            (want_ch4(0.0505, 1.0, 0.0, 0.0, "dc", 0), "not one of the 1 MOhm grid"),
+            (want_ch4(0.065, 1.0, -1.5, 1.5, "dc", 0), "beyond ±1000 mV at 65 mV/div"),
+        ] {
+            lock(&out).want = Some(w);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            assert!(b.afe.is_empty() && lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
+        }
+        lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "ac", 0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.afe, [(ff::CHANNEL, 7, 0x4440)], "AC: register 7 bit 15 cleared, alone");
+        lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "gnd", 0));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(b.afe.len(), 1, "GND: nothing on the front end");
+        assert_eq!(writes(&b, 0x14c8), [0], "the waveform gain 0");
+        lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "dc", 20));
+        let n = b.afe.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!((b.afe[n].1, b.afe[n].2 & 0x06ff), (0x2e, 0x0005), "the 20 MHz limit's triplet first");
+        assert!(writes(&b, 0x1004).last().is_some_and(|v| v & 0x00f0_0000 == 0x00f0_0000));
+        assert!(b.afe.iter().any(|x| x.1 == 7 && x.2 & 0x8000 != 0), "DC again");
+        assert_eq!(writes(&b, 0x14c8).last(), Some(&0x400), "the gain back from GND (gain 1)");
+        // probe 10: the level at the tip over the probe at the input, the frames times the probe
+        lock(&out).want = Some(want_ch4(0.05, 10.0, 0.0, 1.5, "dc", 20));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.settings.level_nv, 150_000_000);
+        let f = lock(&out).frame.clone();
+        assert!((f.ch[3][7499] - 10.0 * 0.05 * 7499.0 / 7500.0).abs() < 1e-5, "{}", f.ch[3][7499]);
+        assert!(lock(&out).status.contains("20 MHz limit"), "{}", lock(&out).status);
+    }
+
+    // Break it catches: two gear lines high between two valid codes, a line set that keeps its level, a line left out
+    // when the level is not known.
+    #[test]
+    fn the_gear_lines_pass_through_code_0() {
+        assert_eq!(gear_steps(Some(4), 1), [(2, false), (0, true)]);
+        assert_eq!(gear_steps(Some(1), 4), [(0, false), (2, true)]);
+        assert_eq!(gear_steps(Some(0), 4), [(2, true)]);
+        assert_eq!(gear_steps(Some(4), 4), []);
+        assert_eq!(gear_steps(None, 4), [(0, false), (1, false), (2, true)]);
+        assert_eq!(
+            gear_request(Some(4), 1),
+            [(0, false), (1, false), (2, true)],
+            "at the start's code, low lines first"
+        );
+        assert_eq!(gear_request(None, 1), [(1, false), (2, false), (0, true)]);
+        for from in [0u8, 1, 2, 4] {
+            for to in [0u8, 1, 2, 4] {
+                let mut now = from;
+                for (k, level) in gear_steps(Some(from), to) {
+                    now = if level { now | 1 << k } else { now & !(1 << k) };
+                    assert!(now.count_ones() <= 1, "{} to {}: {}", from, to, now);
+                }
+                assert_eq!(now, to);
+            }
+        }
+    }
+
+    // Break it catches: a hand-over taken whose calibration files no longer give the start's offset DAC inputs or gain,
+    // CH4's front-end shadows taken from another chip or register.
+    #[test]
+    fn the_hand_over_is_taken_only_with_the_starts_calibration() {
+        let book = book();
+        let cal = book.cal(&ff::FIRST).unwrap();
+        let mut afe = [[0u16; 26]; 4];
+        afe[ff::CHANNEL] = std::array::from_fn(|i| 0x100 + i as u16);
+        let state = handover::State {
+            boot: String::new(),
+            serial: 1,
+            hw_code: 3,
+            model: "MHO984".into(),
+            selector: 14,
+            cal: Vec::new(),
+            settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
+            horizontal: ff::FIRST_HORIZONTAL,
+            gain: ff::wpu(cal.record.gain).effective,
+            dac: ff::OffsetDac::of(&cal),
+            scope: ff::Scope {
+                fpga: adc_start::Fpga { s105c: ff::coarse_gain_word(1), ..Default::default() },
+                ..ff::Scope::default()
+            },
+            adc: adc_start::Shadows {
+                logical: [[0; 0x80]; adc_start::UNITS],
+                written: [[None; 0x80]; adc_start::UNITS],
+            },
+            afe,
+            gear: [None, None, None, Some(0)],
+            taken: None,
+        };
+        let o = Own::new(&state, book.clone()).unwrap();
+        assert_eq!((o.afe[6], o.afe[7], o.afe[0x20], o.afe[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
+        let mut other = state.clone();
+        other.dac.zero += 1;
+        assert!(Own::new(&other, book.clone()).err().unwrap().contains("do not give the start's"));
+        let mut other = state.clone();
+        other.gain *= 1.5;
+        assert!(Own::new(&other, book.clone()).is_err());
+        let mut other = state.clone();
+        other.scope.fpga.s105c = ff::coarse_gain_word(2);
+        assert!(Own::new(&other, book).is_err(), "the same effective gain at another ADC gain code");
+    }
+
+    // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking
+    // more than one frame or arming again before the screen stops, SINGLE in AUTO.
+    #[test]
+    fn stop_arms_nothing_and_single_takes_one_frame_in_normal() {
+        let out = shared(want(true, false));
+        {
+            let mut g = lock(&out);
+            g.hold = true;
+            g.final_req = 4;
+        }
+        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(b.log.is_empty() && lock(&out).final_ack == 4);
+        let out = shared(want(false, true));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let w: Vec<(u32, u32)> = b.log[..3].iter().map(|x| (x.1, x.2)).collect();
+        assert_eq!(w, [(0x226c, 0), (0x2274, 0x1312d0), (0x2270, 0x2faf080)], "NORMAL first, then the sweep timers");
+        assert_eq!((writes(&b, 0x4014), writes(&b, 0x4018)), (vec![0, 0], vec![0, 0]), "one frame from frame 0");
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
+        lock(&out).hold = true;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(lock(&out).want.is_some(), "STOP leaves the screen's request to its one writer, `wave::publish_hw`");
+        // RUN releases STOP in the lock that publishes the screen's request and moves its stamp (`Source::hw_hold`)
+        {
+            let mut g = lock(&out);
+            (g.hold, g.stamp, g.want) = (false, g.stamp + 1, Some(want(false, true)));
+        }
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
+        assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
+    }
+
+    // Break it catches: a SINGLE whose frame the screen leaves out (its stamp moved while the capture waited, a CLEAR
+    // or a position within the same sample) held for good, so the screen waits for a frame that never comes; the
+    // SINGLE of the new stamp armed more than once; a frame stamped with a stamp read after its request.
+    #[test]
+    fn a_single_the_screen_moved_on_from_is_armed_again() {
+        let out = shared(want(false, true));
+        lock(&out).stamp = 7;
+        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
+        let mut o = own();
+        {
+            let mut stamped = Stamp { b: &mut b, out: std::sync::Arc::clone(&out) };
+            assert_eq!(o.pass(&mut stamped, &out, &mut ok).unwrap(), Pass::Published(1));
+        }
+        let g = lock(&out);
+        assert_eq!((g.frame.stamp, g.stamp), (7, 8), "the SINGLE's frame of the stamp of its arm");
+        drop(g);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "armed again for the new stamp");
+        assert_eq!(lock(&out).frame.stamp, 8);
+        let n = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "the SINGLE of the new stamp taken");
+        assert_eq!((b.log.len(), b.reads.len()), (n, 2), "nothing armed again");
+    }
+
+    // Break it catches: a NORMAL capture given up by a time limit, a STOP pressed while it waits not ending the capture
+    // with the stop sequence, the waiting not said.
+    #[test]
+    fn a_normal_capture_waits_until_the_screen_stops_it() {
+        let out = shared(want(false, false));
+        let mut b = Board { never: true, ..Default::default() };
+        let mut o = own();
+        let o2 = std::sync::Arc::clone(&out);
+        // the screen presses STOP after 400 looks (4 s of 10 ms waits)
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 400, out: o2, looks: &mut looks, swap: None };
+        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(lock(&out).status.contains("waiting for the trigger"));
+        let stops = b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
+        assert!(stops >= 6, "the capture's stop and the stop after it: {}", stops);
+        assert!(b.reads.is_empty());
+    }
+
+    /// The board, and the screen pressing STOP at a given look at the gate.
+    struct Watch<'a> {
+        b: &'a mut Board,
+        at: usize,
+        out: HwShared,
+        looks: &'a mut usize,
+        /// what the screen asks from that look on instead of STOP
+        swap: Option<super::super::Want>,
+    }
+
+    impl Bus for Watch<'_> {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.b.wr(off, v)
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            if off == 0x4080 {
+                *self.looks += 1;
+                if *self.looks == self.at {
+                    match self.swap.take() {
+                        Some(w) => lock(&self.out).want = Some(w),
+                        None => lock(&self.out).hold = true,
+                    }
+                }
+            }
+            self.b.rd(off)
+        }
+    }
+
+    impl adc_start::Io for Watch<'_> {
+        fn sleep_us(&mut self, us: u64) {
+            self.b.sleep_us(us)
+        }
+        fn now_us(&mut self) -> u64 {
+            self.b.now_us()
+        }
+    }
+
+    impl ff::Io for Watch<'_> {
+        fn afe_write(&mut self, c: usize, r: u8, v: u16) -> Result<(), String> {
+            self.b.afe_write(c, r, v)
+        }
+        fn gear(&mut self, c: usize, g: u8) -> Result<(), String> {
+            self.b.gear(c, g)
+        }
+        fn c2h(&mut self, n: usize) -> Result<Vec<u8>, String> {
+            self.b.c2h(n)
+        }
+    }
+
+    // Break it catches: a short read or AUTO without a frame taken as frames, the thread going on after them, the
+    // board left armed, the reason missing from the status line or System info's file.
+    #[test]
+    fn a_read_error_or_no_frame_in_auto_stops_the_thread_with_its_reason() {
+        let out = shared(want(true, false));
+        let mut b = Board { gate_after: 1, ready: 1, short: 2, ..Default::default() };
+        let mut o = own();
+        let e = o.pass(&mut b, &out, &mut ok).unwrap_err();
+        assert!(e.contains("returned 20014 bytes"), "{}", e);
+        let path = std::env::temp_dir().join(format!("oos-mho-own-result-{}", std::process::id()));
+        std::fs::write(&path, "WARNING: ADC 1 data line(s) 7 (8 taps)\nRESULT: acquiring CH4 (own start 1)\n").unwrap();
+        ACTIVE.store(true, Ordering::Relaxed);
+        let n = b.log.len();
+        let mut switched = false;
+        fail(Some((&mut o, &mut b)), &out, &e, &path, || {
+            switched = true;
+            "the supplies are off".into()
+        });
+        assert!(switched, "the supplies switched off");
+        assert!(b.log[n..].iter().any(|x| x.0 == 'w' && x.1 == 0x4004), "the stop sequence");
+        assert!(!ACTIVE.load(Ordering::Relaxed));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(
+            "WARNING: ADC 1 data line(s) 7 (8 taps)\nRESULT: the screen's acquisition stopped: the \
+                                  read returned 20014 bytes"
+        ));
+        assert_eq!(oos_hal::mho::acq::start_warnings(&text).len(), 1, "the start's warning kept");
+        assert!(text.trim_end().ends_with("; the supplies are off"), "{}", text);
+        assert!(oos_hal::mho::acq::start_failure(&text).is_some());
+        assert!(lock(&out).status.contains("the acquisition stopped"));
+        std::fs::remove_file(&path).unwrap();
+        let mut b = Board { never: true, ..Default::default() };
+        let e = own().pass(&mut b, &out, &mut ok).unwrap_err();
+        assert!(e.contains("within 2 s of the arm with the sweep AUTO"), "{}", e);
+        assert!(b.reads.is_empty());
+    }
+
+    // Break it catches: STOP or a completed SINGLE leaving the board playing back (no stop sequence), a stop written
+    // again on every held pass.
+    #[test]
+    fn stop_and_a_single_leave_the_board_stopped_once() {
+        let out = shared(want(true, false));
+        let mut b = Board { gate_after: 0, ready: 3, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
+        let stops = |b: &Board| b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
+        let before = stops(&b);
+        lock(&out).hold = true;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert_eq!(stops(&b), before + 3, "one stop sequence on entering STOP");
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert_eq!(stops(&b), before + 3, "no second one");
+        let out = shared(want(false, true));
+        b.ready = 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let last = b.log.iter().rposition(|x| x.0 == 'c').unwrap();
+        assert!(b.log[last..].iter().any(|x| x.0 == 'w' && x.1 == 0x4080), "stopped after the SINGLE's read");
+        assert!(!o.busy);
+    }
+
+    // Break it catches: a gate taken after the screen asked for something else (a RUN frame shown as the SINGLE), a
+    // gate first seen after AUTO's limit taken, frames stamped with a stamp of after their arm, the FPGA's zone not
+    // looked at while a capture waits.
+    #[test]
+    fn a_changed_request_late_gate_or_hot_fpga_takes_no_frame() {
+        let out = shared(want(true, false));
+        let o2 = std::sync::Arc::clone(&out);
+        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 1, out: o2, looks: &mut looks, swap: None };
+        // the screen presses STOP during the first look; at the next the gate is ready, but the request comes first
+        assert_eq!(own().pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(b.reads.is_empty());
+        // the gate first ready after 2 s with AUTO
+        let out = shared(want(true, false));
+        let mut b = Board { gate_after: 201, ready: 1, ..Default::default() };
+        assert!(own().pass(&mut b, &out, &mut ok).unwrap_err().contains("within 2 s"));
+        assert!(b.reads.is_empty());
+        // the stamp of the arm, not of the read
+        let out = shared(want(true, false));
+        lock(&out).stamp = 7;
+        let o2 = std::sync::Arc::clone(&out);
+        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
+        let mut stamped = Stamp { b: &mut b, out: o2 };
+        assert_eq!(own().pass(&mut stamped, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(lock(&out).frame.stamp, 7);
+        // the zone checked before the arm and while the capture waits
+        let out = shared(want(false, false));
+        let mut b = Board { never: true, ..Default::default() };
+        let mut n = 0;
+        let mut hot = || {
+            n += 1;
+            if n > 3 {
+                Err("the FPGA reads 76.0 degC, at or above the zone's hot trip of 75.0 degC".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(own().pass(&mut b, &out, &mut hot).unwrap_err().contains("hot trip"));
+        assert!(b.reads.is_empty());
+    }
+
+    /// The board, and the screen changing its settings (the stamp) during the capture's first look at the gate.
+    struct Stamp<'a> {
+        b: &'a mut Board,
+        out: HwShared,
+    }
+
+    impl Bus for Stamp<'_> {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.b.wr(off, v)
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            if off == 0x4080 {
+                lock(&self.out).stamp = 8;
+            }
+            self.b.rd(off)
+        }
+    }
+
+    impl adc_start::Io for Stamp<'_> {
+        fn sleep_us(&mut self, us: u64) {
+            self.b.sleep_us(us)
+        }
+        fn now_us(&mut self) -> u64 {
+            self.b.now_us()
+        }
+    }
+
+    impl ff::Io for Stamp<'_> {
+        fn afe_write(&mut self, c: usize, r: u8, v: u16) -> Result<(), String> {
+            self.b.afe_write(c, r, v)
+        }
+        fn gear(&mut self, c: usize, g: u8) -> Result<(), String> {
+            self.b.gear(c, g)
+        }
+        fn c2h(&mut self, n: usize) -> Result<Vec<u8>, String> {
+            self.b.c2h(n)
+        }
+    }
+}

@@ -2,9 +2,12 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 # What rcS asks of the board, the MHO900 here (docs/mho.md): a port of the platform. rcS takes the demo signal; touch,
-# screen and network are the board's.
+# screen and network are the board's. The acquisition board starts at boot (oos-mho-live --boot, after oos-ui runs)
+# with OOS's own start when the owner created /oos/mho-own-start (docs/mho.md); a file /oos/mho-manual leaves that to
+# the owner.
 #
-#   oos-board has-hardware       exit 1: rcS starts no acquisition hardware
+#   oos-board has-hardware       exit 1: rcS starts no acquisition hardware (oos-mho-live does, in the background)
+#   oos-board live-at-boot       exit 0 when the owner asks for acquisition at this boot
 #   oos-board early STATUS       binds the FPGA's configuration port to spidev; gives the CPU's thermal zone the step_wise governor, which drives the fan from the
 #                                zone's active trips (the device tree); mounts /rigol read only (oos-mount-rigol), so
 #                                vendor.bin gives the model and the MAC
@@ -15,8 +18,14 @@
 #   oos-board ui-args STATUS     prints nothing (demo signal)
 #   oos-board bring-up STATUS    exit 1: no acquisition hardware comes up
 #   oos-board mac                prints the unit's own LAN MAC (vendor.bin, read only), nothing if it cannot be read
+data=${OOS_DATA:-/oos}
+live_at_boot() {
+	[ ! -e "$data/mho-manual" ] || return 1
+	[ -e "$data/mho-own-start" ] || [ -L "$data/mho-own-start" ]
+}
 case "$1" in
 has-hardware) exit 1;;
+live-at-boot) live_at_boot;;
 early)
 	# the FPGA's configuration port: a mainline device tree describes it as what it is (Xilinx slave serial), and
 	# no kernel driver takes it; spidev gives the bring-up /dev/spidev5.0
@@ -40,5 +49,5 @@ drivers)
 ui-args) exit 0;;
 bring-up) exit 1;;
 mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
-*) echo "usage: oos-board has-hardware | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;
+*) echo "usage: oos-board has-hardware | live-at-boot | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;
 esac

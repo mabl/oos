@@ -4,9 +4,10 @@
 //! The Rigol MHO900 (MHO934, MHO954, MHO984, MHO98): the same RK3399 main board family as the DHO800/DHO900 with
 //! another acquisition board (a Kintex-7 the SoC loads at every start, two ADCs on 28 data lines each, no JESD204,
 //! other front ends), docs/mho.md. The platform does not drive that board by itself (`target::MHO`, `acquisition:
-//! false`); the bring-up by hand (`oos-fpgad bringup`) brings it up from OOS's own source (`bringup`, `lmk04826`,
-//! `afe_init`, `adc_start`) and reads its first frames with `first_frame`. `acq` describes the board (registers,
-//! read-out format, protocols/mho-acquisition.md).
+//! false`); OOS's own start (`oos-fpgad mho-start --own`, started by `oos-mho-live`) brings it up from OOS's own
+//! source (`bringup`, `lmk04826`, `afe_init`, `adc_start`) and hands it over to the screen (`handover`), whose own path
+//! acquires with `first_frame`. `acq` describes the board (registers, read-out format,
+//! protocols/mho-acquisition.md).
 
 pub mod acq;
 pub mod adc_start;
@@ -46,8 +47,10 @@ pub mod bringup;
 pub mod calfiles;
 pub mod datalines;
 pub mod first_frame;
+pub mod handover;
 pub mod horizontal;
 pub mod lmk04826;
 pub mod lock;
 pub mod range;
 pub mod target;
+pub mod vertical;

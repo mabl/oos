@@ -8,6 +8,8 @@
 //!   oos-ui --safe                  on the scope: start with the default setup, the card's copy set aside
 //!   oos-ui --script FILE           anywhere: run a command script off-screen and write screenshots (tests)
 //!   oos-ui --replay FRAME.bin --pre "<:WAV:PRE? string>"   show a captured raw frame (CH1) instead of the demo source
+//!   oos-ui --hw --mho-own          on the MHO900, started by oos-mho-live only (docs/mho.md, "OOS's own start"): the
+//!                                  board `oos-fpgad mho-start --own` handed over, measured live
 //!   --store-dir DIR                storage directory for setups, CSV and PNG (default /tmp/oos; scripts: the script's dir)
 //!   --model NAME                   act as this model (DHO802 .. DHO924S), instead of /rigol/data/vendor.bin
 //!   --limits FILE                  experimental limits (default /oos/limits.conf, docs/models.md)

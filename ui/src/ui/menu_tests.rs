@@ -893,8 +893,8 @@ fn plus_raises_every_cursor() {
     }
 }
 
-// Break it catches: Auto memory offered on a board whose Auto record does not take it, where the choice would change
-// nothing, or missing on one that takes it.
+// Break it catches: Auto memory offered on a board whose Auto record does not take it (the MHO900's own path, which
+// holds the depth to what it covers), where the choice would change nothing, or missing on one that takes it.
 #[test]
 fn auto_memory_is_offered_only_where_the_boards_auto_record_takes_it() {
     use super::*;
@@ -902,6 +902,8 @@ fn auto_memory_is_offered_only_where_the_boards_auto_record_takes_it() {
     let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
     assert_eq!(mdepths()[ui.m.mdepth].1, 0, "Memory on Auto");
     assert_eq!(ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth), board().auto_depth());
+    #[cfg(oos_board = "mho")]
+    assert!(!board().auto_depth(), "the MHO900's own path holds the depth");
     #[cfg(oos_board = "dho")]
     assert!(board().auto_depth());
     ui.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();

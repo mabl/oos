@@ -253,6 +253,9 @@ pub(super) fn run(args: &[String]) -> i32 {
         }
         return 0;
     }
+    if !super::forget_handover("bringup: refused") {
+        return 2;
+    }
     let starts = std::cell::RefCell::new(Vec::new());
     let started = std::cell::RefCell::new(None);
     let chips = std::cell::RefCell::new(Vec::new());

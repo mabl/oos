@@ -6,8 +6,9 @@
 //! format.
 //!
 //! The register map covers the MHO900. The board has `acquisition: false` (`target::MHO`, ADR 0028): the image never
-//! starts the acquisition by itself. Only the bring-up by hand brings it up (`oos-fpgad bringup`, docs/mho.md); what of
-//! it has run on units is in docs/protocols/mho-acquisition.md.
+//! starts the acquisition by itself. Only OOS's own start brings it up, opted in by the owner (`oos-mho-live` with
+//! `oos-fpgad mho-start --own`, or `bringup` by hand, docs/mho.md "OOS's own start"); what of it has run on units is in
+//! docs/protocols/mho-acquisition.md.
 
 /// The register window: the XDMA bypass device, mapped whole. The mapping spans 16 MiB; the blocks below reach
 /// 0x30000.
@@ -133,6 +134,26 @@ pub fn fpga_image(hw_code: u32) -> Option<&'static str> {
         8..=11 => Some("sparrow3_K160T_LR.bit"),
         _ => None,
     }
+}
+
+/// Where `oos-mho-live` leaves the `RESULT:` line of its last start of the board, in RAM (a new boot has none), for
+/// System info (`start_failure`): the owner's start fails with a reason, the screen stays on the demo signal, and the
+/// reason shows there until a later start does not fail.
+pub const START_RESULT: &str = "/tmp/oos-mho-start.result";
+
+/// Why the last start failed, from the text of `START_RESULT`: its last `RESULT:` line, unless the start handed the
+/// board over (`acquiring`, OOS's own start, `handover::result_line`): then oos-ui takes the board; None for a start
+/// that did not fail or no line.
+pub fn start_failure(text: &str) -> Option<String> {
+    let last = text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim();
+    let taken = last.starts_with("acquiring ");
+    (!taken).then(|| last.to_string())
+}
+
+/// The warnings of the last start, from the text of `START_RESULT`: its `WARNING:` lines (the margin report of the
+/// own start's data lines, `adc_start::margin_lines`), whether or not it failed.
+pub fn start_warnings(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| l.starts_with("WARNING:")).map(str::to_string).collect()
 }
 
 /// Power and detect lines of the acquisition board the startup sequence drives through sysfs, in its order:
@@ -280,6 +301,44 @@ mod tests {
     fn an_adc_read_sets_bit_23() {
         assert_eq!(adc_read(0, 0x05), Some([(0x3000, 0x0585_0000), (0x3000, 0x0185_0000)]));
         assert_eq!(adc_read(1, 0x05), Some([(0x3000, 0x0685_0000), (0x3000, 0x0285_0000)]));
+    }
+
+    // Break it catches: a failed start not reported, a start that read a frame reported as failed, an earlier result
+    // taken over the last one (a failure, then a start that measured: nothing to report).
+    #[test]
+    fn the_last_start_result_says_whether_the_start_failed() {
+        let failed = "RESULT: the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)\n";
+        assert_eq!(
+            start_failure(failed).as_deref(),
+            Some("the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)")
+        );
+        assert!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n").is_some(), "no start's");
+        assert_eq!(
+            start_failure(&format!(
+                "{}\n{}\n",
+                failed,
+                super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL)
+            )),
+            None
+        );
+        let stopped = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal";
+        assert_eq!(start_failure(stopped).as_deref(), Some(&stopped[8..]));
+        let ui = "RESULT: the screen's acquisition stopped: the read returned 2 bytes";
+        assert!(start_failure(&format!(
+            "{}\n{}",
+            super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL),
+            ui
+        ))
+        .is_some());
+        assert_eq!(start_failure("no result\n"), None);
+        assert!(start_failure("RESULT: no acquisition was read; the lines above say how far it got").is_some());
+        let warned = format!(
+            "WARNING: ADC 1 data line(s) 7 (8 taps) hold ...\n{}\n",
+            super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL)
+        );
+        assert_eq!(start_warnings(&warned), ["WARNING: ADC 1 data line(s) 7 (8 taps) hold ..."]);
+        assert_eq!(start_failure(&warned), None);
+        assert!(start_warnings(failed).is_empty());
     }
 
     #[test]

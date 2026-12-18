@@ -1,10 +1,19 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The MHO900 behind `Board` (docs/mho.md): a port of the platform. OOS drives none of its acquisition hardware, so the
-//! screen shows the demo signal (`Platform::drives_hardware` is false for this build), and `--hw` is refused. Neither
-//! the generators nor the logic analyser of this board are driven. Of the front panel it reads the keys and sets the
+//! The MHO900 behind `Board` (docs/mho.md). Its acquisition thread runs only when `oos-mho-live` started the board
+//! and oos-ui with `--hw --mho-own`: after OOS's own start (`oos-fpgad mho-start --own`, which hands the board's state
+//! over in RAM) the thread `own` acquires the started inputs with their scale, offset, coupling and band, the trigger,
+//! the time base, depth and position, the acquisition mode, the sweep, RUN and STOP from the screen, and holds the
+//! screen's other settings there (`hold_to`). Otherwise the screen shows the demo signal (`Platform::drives_hardware`
+//! is false for this build). OOS drives neither the generators nor the logic analyser of this board: the platform
+//! offers neither (the model's capabilities, `oos_hal::mho::target`). Of the front panel it reads the keys and sets the
 //! LEDs. Here are the UI's terms of the board: channels, scales, couplings, depths, and the SoC's temperatures.
+
+#[cfg(target_os = "linux")]
+mod frames;
+#[cfg(target_os = "linux")]
+mod own;
 
 use super::{Board, PanelCmd, Slow, Zone};
 use crate::model::{AcqMode, Coupling, GenCh, Model, TrigMode};
@@ -14,9 +23,65 @@ use std::sync::Mutex;
 /// The Rigol MHO900.
 pub struct Mho;
 
+/// What the screen asks of the board: the channels on (in order, none: nothing measured), the time base in s/div, the
+/// trigger, peak detect, the logic analyser, and a depth the screen fixes (sample rate in Sa/s, points; `None` with
+/// depth
+/// Auto).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Want {
+    pub chans: Vec<Chan>,
+    pub tdiv: f64,
+    pub trig: Trig,
+    pub peak: bool,
+    pub depth: Option<(f64, u32)>,
+    /// the logic analyser on, with its pods' thresholds in V: the own path takes no acquisition with it (the platform
+    /// offers no logic analyser on the MHO900 until it is rebuilt; the field keeps a screen's request visible to the
+    /// own path's refusal)
+    pub la: Option<[f64; 2]>,
+    /// the sweep: AUTO (else NORMAL, also for a single), SINGLE, and the trigger's holdoff in s
+    pub auto: bool,
+    pub single: bool,
+    pub holdoff: f64,
+    /// the horizontal position: the screen's centre relative to the trigger in s (`Model::delay`), as the DHO800/DHO900
+    /// take it (`hz::prep`): positive shows more after the trigger
+    pub delay: f64,
+    /// the screen holds the own start's scale, offset and trigger level (`own::seed`): only then does the own start's
+    /// thread take the screen's
+    pub own_seeded: bool,
+}
+
+/// One channel on: its number (1 to 4), its scale at the BNC in V/div, the probe's ratio (the frames are volts at the
+/// probe tip), offset at the BNC, AC coupling and bandwidth limit (`vertical::Vertical`), GND coupling (a flat line at
+/// 0 V, the board stays at DC) and 50 ohm (which the own path does not take: `hold_to` puts the input back at 1 MOhm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chan {
+    pub ch: usize,
+    pub scale: f64,
+    pub probe: f64,
+    pub vertical: oos_hal::mho::vertical::Vertical,
+    pub gnd: bool,
+    pub fifty: bool,
+}
+
+/// The edge trigger: its channel (1 to 4; the first channel on when that one is off), its level in V at the probe tip
+/// and its slope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trig {
+    pub ch: usize,
+    pub level: f64,
+    pub slope: oos_hal::mho::tpu::Slope,
+}
+
 /// A generator's settings on this board: none, as no generator is driven (`Board::gen`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoGen;
+
+/// The argument with which `oos-mho-live` starts oos-ui after the own start (`own`).
+pub const OWN_ARG: &str = "--mho-own";
+
+/// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
+/// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
+static HELD_TSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
 const ROLL_TDIV: f64 = 0.2;
@@ -26,19 +91,65 @@ pub(crate) static ARB: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 
 impl Board for Mho {
     const MAX_CHANNELS: usize = 4;
-    /// the one generator slot the screen's model always has (`NGEN`); no generator of the MHO900 is driven
+    /// the one generator slot the screen's model always has (`NGEN`); the platform offers no generator on the MHO900
+    /// until its generators are rebuilt on OOS's own source (`gen_count` is 0)
     const MAX_GENERATORS: usize = 1;
+    const LIVE_BY_HAND: bool = true;
 
-    /// nothing: no acquisition of this board is driven
-    type Want = ();
-    /// no generator is driven on this board
+    /// what the screen asks of the own path (`Want`)
+    type Want = Want;
+    /// no generator is driven on this board: the model's capabilities offer none (`oos_hal::mho::target`)
     type Gen = NoGen;
 
     fn name(&self) -> &'static str {
         "MHO900"
     }
 
-    fn want(&self, _: &Model) -> Self::Want {}
+    fn want(&self, m: &Model) -> Self::Want {
+        let chans = (0..4)
+            .filter(|&c| m.ch[c].on)
+            .map(|c| {
+                let k = &m.ch[c];
+                let probe = (k.probe as f64).max(1e-9);
+                Chan {
+                    ch: c + 1,
+                    scale: (crate::model::VSCALES[k.vscale] * k.vfine) as f64,
+                    probe,
+                    vertical: oos_hal::mho::vertical::Vertical {
+                        offset: k.offset as f64 / probe,
+                        ac: k.coupling == Coupling::Ac,
+                        bw_mhz: crate::model::BWS.get(k.bw).map_or(0, |b| b.1),
+                    },
+                    gnd: k.coupling == Coupling::Gnd,
+                    fifty: k.coupling == Coupling::Dc50,
+                }
+            })
+            .collect();
+        Want {
+            chans,
+            tdiv: m.hw_time_per_div() as f64,
+            trig: Trig {
+                ch: m.trig_src.min(3) + 1,
+                level: m.trig_level as f64,
+                slope: match m.slope {
+                    crate::model::Slope::Rise => oos_hal::mho::tpu::Slope::Rising,
+                    crate::model::Slope::Fall => oos_hal::mho::tpu::Slope::Falling,
+                    crate::model::Slope::Either => oos_hal::mho::tpu::Slope::Either,
+                },
+            },
+            peak: m.acq == AcqMode::Peak,
+            la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
+            auto: m.trig_mode == TrigMode::Auto,
+            single: m.trig_mode == TrigMode::Single,
+            holdoff: m.holdoff as f64,
+            delay: m.delay as f64,
+            own_seeded: own_seeded(),
+            depth: (m.mdepth != 0).then(|| {
+                let (rate, depth) = m.srate_depth();
+                (rate, depth.min(u32::MAX as u64) as u32)
+            }),
+        }
+    }
 
     fn slow_mode(&self, m: &Model) -> Slow {
         // the stock rule of the DHO800/DHO900: Auto Roll on -> roll, off -> scan from 200 ms/div unless averaging
@@ -66,9 +177,48 @@ impl Board for Mho {
 
     #[cfg(target_os = "linux")]
     fn spawn(&self, _: super::Spawn) -> super::HwShared {
+        // only after oos-mho-live started the board with OOS's own start (main keeps --hw for this board where the
+        // platform drives no hardware, `LIVE_BY_HAND`), named by `--mho-own`: `own` takes its hand-over or refuses.
+        // Without it there is no start to take the board from: nothing is acquired, and the status says why.
+        if std::env::args().any(|a| a == OWN_ARG) {
+            return own::spawn();
+        }
         let out = super::HwShared::default();
-        crate::board::lock(&out).status = "MHO900: OOS does not drive this board's acquisition".into();
+        crate::board::lock(&out).status =
+            format!("MHO900: --hw takes the board from OOS's own start only ({}, oos-mho-live)", OWN_ARG);
         out
+    }
+
+    /// While the own start's thread acquires (`own::ACTIVE`): first the start's scale, offset and trigger level into
+    /// the screen, once (`own::seed`); then every setting the own start does not cover back at the first target's
+    /// value, CH4's scale onto the grid, its offset and the level into their limits (`own::LIMITS`), and which were
+    /// put back, for the screen to say (`own_target`).
+    fn hold_to(&self, m: &mut Model) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        let active = own::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_os = "linux"))]
+        let active = false;
+        if !active {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if own::seed(&own::START, m) {
+            own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
+        #[cfg(target_os = "linux")]
+        let back = own_target_from(m, crate::board::lock(&own::LIMITS).as_ref(), last);
+        #[cfg(not(target_os = "linux"))]
+        let back = own_target_from(m, None, last);
+        HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
+        (!back.is_empty()).then(|| {
+            format!(
+                "MHO900: OOS's own start acquires CH4 alone for now, with its scale (1 mV/div to 10 V/div at the input), \
+                 offset, coupling and 20 MHz limit, the trigger level, the time base and depth (1k to 1M points, up to \
+                 500 MSa/s, 20 ms/div at most) and the position (the trigger point on the screen); not applied: {}",
+                back.join(", ")
+            )
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -88,8 +238,9 @@ impl Board for Mho {
         false
     }
 
+    /// The own path holds the depth to what it covers (`hold_to`): its Auto record does not take the policy
     fn auto_depth(&self) -> bool {
-        true
+        false
     }
 
     fn dvm_hw(&self) -> bool {
@@ -197,6 +348,18 @@ impl Board for Mho {
         0
     }
 
+    /// From the result line `oos-mho-live` leaves in RAM (`acq::START_RESULT`, `acq::start_failure`).
+    fn start_failure(&self) -> Option<String> {
+        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).ok()?;
+        oos_hal::mho::acq::start_failure(&text)
+    }
+
+    /// The warnings `oos-mho-live` left beside the start's result line (`acq::start_warnings`).
+    fn start_warnings(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).unwrap_or_default();
+        oos_hal::mho::acq::start_warnings(&text)
+    }
+
     fn temp_limits(&self) -> (f32, f32) {
         // the SoC's (the same RK3399 as on the DHO800/DHO900); the FPGA's zone's hot trip (its device tree)
         (85.0, 75.0)
@@ -245,6 +408,209 @@ impl Board for Mho {
     }
 }
 
+/// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
+fn own_seeded() -> bool {
+    #[cfg(target_os = "linux")]
+    return own::SEEDED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// The screen's volts (binary32 values) in nanovolts, rounded to whole microvolts: below the offset DAC's step and the
+/// trigger comparator's (50 mV/div over 7500 codes), and above binary32's resolution up to a few volts, so that a value
+/// the screen took from nanovolts comes back as it was.
+pub(super) fn screen_nv(v: f64) -> i64 {
+    ((v * 1e6).round() as i64).saturating_mul(1000)
+}
+
+/// The board's lock for an acquisition thread (`oos_hal::mho::lock`: one driver of the board at a time), held for the
+/// thread's life; None after the refusal went to its status line.
+#[cfg(target_os = "linux")]
+fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
+    use oos_hal::mho::lock;
+    lock::take(std::path::Path::new(lock::LOCK), "oos-ui")
+        .map_err(|e| status(format!("MHO900: {}: `oos-mho-live` again when it has ended", e)))
+        .ok()
+}
+
+/// The offset limits of the grid's scales at full bandwidth and with the 20 MHz limit
+/// (`first_frame::Book::offset_limits`).
+pub(super) type OffsetLimits = [Vec<(i64, Option<i64>)>; 2];
+
+/// The screen at the horizontal setting `h`: its time base's step, its depth's entry of the menu and its position.
+pub(super) fn set_horizontal(m: &mut Model, h: &oos_hal::mho::first_frame::Horizontal) {
+    use oos_hal::mho::first_frame as ff;
+    if let Some(i) = crate::model::tscales().iter().position(|&t| ff::timebase_key(t as f64) == Some(h.timebase_fs)) {
+        m.tscale = i;
+    }
+    if let Some(i) = crate::model::mdepths().iter().position(|d| d.1 == h.depth as u64) {
+        m.mdepth = i;
+    }
+    m.delay = (h.delay_fs as f64 / 1e15) as f32;
+}
+
+/// `delay_fs` to the nearest whole multiple of `dt` (half away from 0; a `dt` below 1 taken as 1), saturated: the
+/// screen's position in whole sample periods.
+pub(super) fn whole_samples(delay_fs: i64, dt: i64) -> i64 {
+    let (d, t) = (delay_fs as i128, dt.max(1) as i128);
+    let n = (d.abs() + t / 2) / t * d.signum();
+    (n * t).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// The screen's CH4 at the scale `nv` (nV/div at the input): the 1-2-5 step at or below it and the fine factor to it,
+/// as the screen's fine steps through the grid set them.
+pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
+    use crate::model::VSCALES;
+    let want = (nv as f64 * 1e-9) as f32;
+    let i = VSCALES.iter().rposition(|&s| s <= want * 1.000001).unwrap_or(0);
+    let f = want / VSCALES[i];
+    (k.vscale, k.vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f });
+}
+
+/// What OOS's own start covers in the screen's terms (`oos_hal::mho::first_frame`): CH4 alone at 1 MOhm, its scale a
+/// key of the grid from 1 mV/div to 10 V/div at the input (the probe ratio the screen's factor), DC, AC or GND, full
+/// bandwidth or the 20 MHz limit, its offset within the limit of its scale and bandwidth (`limits`: the offset limits
+/// the thread read, `Book::offset_limits`; without them the data sheet's ranges, `nominal_offset_limit_nv`; a scale
+/// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); a depth of 1k,
+/// 10k, 100k or 1M points, a time base that `first_frame::view` covers at it, the position within its limit
+/// (`first_frame::delay_limit_fs`: the trigger point on the screen; the thread takes it in whole sample periods),
+/// Normal acquisition; an edge trigger on CH4, rising, DC, its level within 4.5 divisions of the screen's centre
+/// (`first_frame::level_limits`), noise rejection off, the shortest holdoff; the logic analyser off. Sets every setting
+/// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
+/// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; another depth, Auto among
+/// them, to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
+/// knob's direction); a position beyond its limit to the
+/// limit) and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and STOP and what only the screen does (display,
+/// measurements, cursors) stay the screen's.
+#[cfg(test)]
+fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str> {
+    own_target_from(m, limits, None)
+}
+
+/// `own_target` with the step `last` the screen's time base held before (`HELD_TSCALE`): a step not covered moves on
+/// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
+/// the nearest covered one.
+fn own_target_from(m: &mut Model, limits: Option<&OffsetLimits>, last: Option<usize>) -> Vec<&'static str> {
+    use crate::model::{tscales, Slope, TrigCoup, TrigType, VSCALES};
+    use oos_hal::mho::first_frame as ff;
+    let mut back = Vec::new();
+    let mut pin = |differs: bool, what: &'static str| {
+        if differs {
+            back.push(what);
+        }
+        differs
+    };
+    for c in 0..3 {
+        if pin(m.ch[c].on, ["CH1", "CH2", "CH3"][c]) {
+            m.ch[c].on = false;
+        }
+    }
+    let k = &mut m.ch[3];
+    if pin(!k.on, "CH4 off") {
+        k.on = true;
+    }
+    let v = VSCALES[k.vscale] as f64 * k.vfine as f64;
+    let scale = match ff::grid_key(v) {
+        Some(nv) => nv,
+        None => {
+            let ladder = oos_hal::mho::board::scale_ladder();
+            let nv = ladder.iter().copied().find(|&s| s as f64 >= v * 1e9).unwrap_or(ff::SCALE_MAX_NV);
+            pin(
+                true,
+                if v * 1e9 < ff::SCALE_MIN_NV as f64 {
+                    "the scale below 1 mV/div"
+                } else {
+                    "the scale off the 1 MOhm grid"
+                },
+            );
+            set_scale(k, nv);
+            nv
+        }
+    };
+    if pin(k.coupling == Coupling::Dc50, "50 Ohm") {
+        k.coupling = Coupling::Dc;
+    }
+    let bw = crate::model::BWS.get(k.bw).map_or(0, |b| b.1);
+    if pin(bw != 0 && bw != 20, "the bandwidth limit (20 MHz only)") {
+        k.bw = crate::model::BW_AUTO;
+    }
+    let band = (crate::model::BWS.get(k.bw).map_or(0, |b| b.1) == 20) as usize;
+    let probe = (k.probe as f64).max(1e-9);
+    let limit = match limits {
+        Some(l) => l[band].iter().find(|x| x.0 == scale).and_then(|x| x.1),
+        None => Some(ff::nominal_offset_limit_nv(scale)),
+    };
+    if let Some(limit) = limit {
+        let offset = screen_nv(k.offset as f64 / probe);
+        if pin(offset.unsigned_abs() > limit as u64, "the offset beyond the scale's range") {
+            let lim = (limit as f64 / 1e9 * probe) as f32;
+            k.offset = k.offset.clamp(-lim, lim);
+        }
+    }
+    let offset = screen_nv(k.offset as f64 / probe);
+    let depths = crate::model::mdepths();
+    let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
+    if pin(!ff::DEPTHS.iter().any(|&d| d as u64 == points(m.mdepth)), "the memory depth (1k to 1M)") {
+        m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
+    }
+    let depth = points(m.mdepth) as u32;
+    let ts = tscales();
+    let at = |i: usize| {
+        let timebase_fs = ff::timebase_key(ts[i] as f64)?;
+        ff::view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }).ok()
+    };
+    if pin(at(m.tscale).is_none(), "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)") {
+        let now = ts[m.tscale];
+        let far = |i: usize| (ts[i] / now).ln().abs();
+        let onward = match last.filter(|&l| l < ts.len()) {
+            Some(l) if l < m.tscale => (m.tscale + 1..ts.len()).find(|&i| at(i).is_some()),
+            Some(l) if l > m.tscale => (0..m.tscale).rev().find(|&i| at(i).is_some()),
+            _ => None,
+        };
+        let nearest = || (0..ts.len()).filter(|&i| at(i).is_some()).min_by(|&a, &b| far(a).total_cmp(&far(b)));
+        if let Some(i) = onward.or_else(nearest) {
+            m.tscale = i;
+        }
+    }
+    if let Some(v) = at(m.tscale) {
+        let limit = ff::delay_limit_fs(v.h.timebase_fs, v.dt);
+        let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
+        if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point on the screen)") {
+            m.delay = (limit as f64 / 1e15) as f32 * m.delay.signum();
+        }
+    }
+    if pin(m.acq != AcqMode::Normal, "the acquisition mode") {
+        m.acq = AcqMode::Normal;
+    }
+    if pin(m.trig_type != TrigType::Edge, "the trigger type") {
+        m.trig_type = TrigType::Edge;
+    }
+    if pin(m.trig_src != 3 || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
+        (m.trig_src, m.trig_ref, m.trig_la) = (3, None, None);
+    }
+    if pin(m.slope != Slope::Rise, "the slope") {
+        m.slope = Slope::Rise;
+    }
+    let (lo, hi) = ff::level_limits(offset, scale);
+    let level = screen_nv(m.trig_level as f64 / probe);
+    if pin(!(lo..=hi).contains(&level), "the trigger level beyond 4.5 divisions of the screen's centre") {
+        m.trig_level = (level.clamp(lo, hi) as f64 / 1e9 * probe) as f32;
+    }
+    if pin(m.trig_coup != TrigCoup::Dc, "the trigger coupling") {
+        m.trig_coup = TrigCoup::Dc;
+    }
+    if pin(m.trig_nrej, "noise rejection") {
+        m.trig_nrej = false;
+    }
+    if pin(m.holdoff > 8e-9, "the holdoff") {
+        m.holdoff = 0.0;
+    }
+    if pin(m.la.on, "the logic analyser") {
+        m.la.on = false;
+    }
+    back
+}
+
 /// Where the frames of the panel MCU are written, for owners who try the panel (docs/mho.md); it stops at `LOG_MAX`.
 #[cfg(all(target_os = "linux", not(test)))]
 const PANEL_LOG: &str = "/tmp/oos-panel.log";
@@ -284,6 +650,7 @@ fn log_panel(pieces: &[panel::Piece]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Slope, TrigCoup, TrigType};
 
     // Break it catches: every shape taking the square's limit again, or a limit in the wrong place of AFG_WAVES.
     #[test]
@@ -296,5 +663,190 @@ mod tests {
         // the limits measured on a unit (issue #4): a sine to 100 MHz, the other shapes to 25 MHz
         assert!(m.sine >= 100e6 && m.square >= 25e6 && m.ramp >= 25e6 && m.pulse >= 25e6);
         assert!(m.sine > m.square);
+    }
+
+    fn at(v: f32) -> usize {
+        crate::model::VSCALES.iter().position(|&x| x == v).unwrap()
+    }
+
+    // Break it catches: a setting the own start does not cover left at the screen's value, one put back but not named,
+    // a covered one (a scale of the grid, the probe ratio, AC, GND, the 20 MHz limit, the sweep) put back, a scale off
+    // the grid or below 1 mV/div kept, 50 Ohm or another bandwidth limit kept.
+    #[test]
+    fn the_own_target_holds_what_the_start_does_not_cover_and_names_it() {
+        let mut m = Model::default();
+        let back = own_target(&mut m, None);
+        for what in ["CH1", "CH4 off", "the memory depth (1k to 1M)", "the trigger source"] {
+            assert!(back.contains(&what), "{}: {:?}", what, back);
+        }
+        let fixed = m.clone();
+        assert!(own_target(&mut m, None).is_empty());
+        assert_eq!(m, fixed);
+        let k = &mut m.ch[3];
+        (k.vscale, k.vfine, k.probe, k.coupling, k.bw, k.offset) = (at(0.1), 1.0, 10.0, Coupling::Ac, 2, 0.0);
+        m.trig_level = 0.0;
+        m.trig_mode = TrigMode::Single;
+        assert!(own_target(&mut m, None).is_empty(), "covered: 100 mV/div, probe 10, AC, 20 MHz, SINGLE");
+        m.ch[3].coupling = Coupling::Gnd;
+        assert!(own_target(&mut m, None).is_empty(), "GND");
+        m.ch[3].coupling = Coupling::Dc50;
+        assert_eq!(own_target(&mut m, None), ["50 Ohm"]);
+        assert_eq!(m.ch[3].coupling, Coupling::Dc);
+        m.ch[3].bw = 4;
+        assert_eq!(own_target(&mut m, None), ["the bandwidth limit (20 MHz only)"]);
+        assert_eq!(m.ch[3].bw, crate::model::BW_AUTO);
+        (m.ch[3].vscale, m.ch[3].vfine) = (at(500e-6), 1.0);
+        assert_eq!(own_target(&mut m, None), ["the scale below 1 mV/div"]);
+        assert_eq!(crate::model::VSCALES[m.ch[3].vscale] * m.ch[3].vfine, 1e-3);
+        (m.ch[3].vscale, m.ch[3].vfine) = (at(0.05), 1.013);
+        assert_eq!(own_target(&mut m, None), ["the scale off the 1 MOhm grid"]);
+        let v = crate::model::VSCALES[m.ch[3].vscale] as f64 * m.ch[3].vfine as f64;
+        assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(51_000_000), "the first key above 50.65 mV/div");
+        m.ch[1].on = true;
+        m.tscale = crate::model::tscales().iter().position(|&t| t == 1e-6).unwrap();
+        m.trig_type = TrigType::Pulse;
+        m.slope = Slope::Fall;
+        m.trig_coup = TrigCoup::HfReject;
+        m.acq = AcqMode::Peak;
+        m.la.on = true;
+        let back = own_target(&mut m, None);
+        for what in [
+            "CH2",
+            "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)",
+            "the trigger type",
+            "the slope",
+            "the trigger coupling",
+            "the acquisition mode",
+            "the logic analyser",
+        ] {
+            assert!(back.contains(&what), "{}: {:?}", what, back);
+        }
+        assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
+        assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
+    }
+
+    // Break it catches: a covered time base, depth or position put back, one not covered left at the screen's value or
+    // put elsewhere than at the nearest covered time base of the depth or the position's limit, Auto or a depth beyond
+    // 1M kept, the position's limit not the time base's and depth's, a clamped position that the next look moves again.
+    #[test]
+    fn the_time_base_depth_and_position_are_the_screens_where_covered() {
+        let ts = crate::model::tscales();
+        let step = |t: f32| ts.iter().position(|&x| x == t).unwrap();
+        let depth = |d: u64| crate::model::mdepths().iter().position(|x| x.1 == d).unwrap();
+        let mut m = Model::default();
+        own_target(&mut m, None);
+        for (t, d) in [(200e-9, 1000), (2e-6, 10_000), (20e-6, 100_000), (500e-6, 1_000_000), (20e-3, 10_000)] {
+            (m.tscale, m.mdepth, m.delay) = (step(t), depth(d), 0.0);
+            assert!(own_target(&mut m, None).is_empty(), "{} s/div at {}", t, d);
+        }
+        (m.tscale, m.mdepth) = (step(200e-6), depth(10_000_000));
+        assert_eq!(own_target(&mut m, None), ["the memory depth (1k to 1M)"]);
+        assert_eq!((ts[m.tscale], crate::model::mdepths()[m.mdepth].1), (200e-6, 10_000));
+        m.mdepth = 0;
+        assert_eq!(own_target(&mut m, None), ["the memory depth (1k to 1M)"], "Auto");
+        (m.tscale, m.mdepth) = (step(2e-6), depth(1_000_000));
+        assert_eq!(own_target(&mut m, None).len(), 1);
+        assert_eq!(ts[m.tscale], 200e-6, "1M: from 200 us/div");
+        (m.tscale, m.mdepth) = (step(500e-9), depth(1000));
+        own_target(&mut m, None);
+        assert_eq!(ts[m.tscale], 200e-9, "1k: 200 ns/div nearer than 2 us/div");
+        (m.tscale, m.mdepth) = (step(50e-3), depth(10_000));
+        own_target(&mut m, None);
+        assert_eq!(ts[m.tscale], 20e-3, "beyond 20 ms/div");
+        // the knob turned into a gap goes on to the next covered step in its direction
+        for (from, to, d, now) in [
+            (200e-9, 500e-9, 1000, 2e-6),
+            (2e-6, 1e-6, 1000, 200e-9),
+            (10e-6, 5e-6, 10_000, 2e-6),
+            (2e-6, 5e-6, 10_000, 10e-6),
+            (20e-3, 50e-3, 10_000, 20e-3),
+        ] {
+            (m.tscale, m.mdepth) = (step(to), depth(d));
+            assert_eq!(own_target_from(&mut m, None, Some(step(from))).len(), 1);
+            assert_eq!(ts[m.tscale], now, "{} to {} s/div at {}", from, to, d);
+        }
+        // the position: within 5 divisions less a sample of the centre
+        (m.tscale, m.mdepth, m.delay) = (step(2e-6), depth(10_000), -4e-6);
+        assert!(own_target(&mut m, None).is_empty());
+        m.delay = 9.998e-6;
+        assert!(own_target(&mut m, None).is_empty(), "10 us less 2 ns");
+        for wide in [10e-6f32, -12e-6, 1.0] {
+            m.delay = wide;
+            assert_eq!(own_target(&mut m, None), ["the horizontal position (the trigger point on the screen)"]);
+            assert!((m.delay.abs() - 9.998e-6).abs() < 1e-12 && m.delay.signum() == wide.signum(), "{}", m.delay);
+            assert!(own_target(&mut m, None).is_empty(), "the clamped position stays");
+        }
+        assert_eq!(
+            (whole_samples(-4_000_000_001, 2_000_000), whole_samples(4_000_999_999, 2_000_000)),
+            (-4_000_000_000, 4_000_000_000)
+        );
+        assert_eq!(
+            (whole_samples(1_000_000, 2_000_000), whole_samples(-1_000_000, 2_000_000)),
+            (2_000_000, -2_000_000)
+        );
+        assert_eq!((whole_samples(i64::MAX, 2), whole_samples(0, 0)), (i64::MAX, 0));
+    }
+
+    // Break it catches: an offset or level within the scale's limits put back, one beyond them left or set elsewhere
+    // than at the limit, the limits not following the scale, the bandwidth, the probe ratio or the thread's table, a
+    // refused record's offset clamped, a screen scale not set back to its grid key.
+    #[test]
+    fn the_offset_and_level_are_the_screens_within_the_scales_limits() {
+        let mut m = Model::default();
+        own_target(&mut m, None);
+        let k = &mut m.ch[3];
+        (k.vscale, k.vfine, k.probe, k.offset) = (at(0.05), 1.0, 1.0, -0.15);
+        m.trig_level = 0.15;
+        assert!(own_target(&mut m, None).is_empty(), "the bench's setting");
+        (m.ch[3].offset, m.trig_level) = (-1.5, 1.0);
+        assert_eq!(own_target(&mut m, None), ["the offset beyond the scale's range"]);
+        assert_eq!((m.ch[3].offset, m.trig_level), (-1.0, 1.0));
+        (m.ch[3].vscale, m.ch[3].offset, m.trig_level) = (at(0.1), -5.0, 5.4);
+        assert!(own_target(&mut m, None).is_empty(), "±10 V at 100 mV/div, the level within 4.5 divisions");
+        m.trig_level = 5.5;
+        assert_eq!(own_target(&mut m, None), ["the trigger level beyond 4.5 divisions of the screen's centre"]);
+        assert!((m.trig_level - 5.45).abs() < 1e-6, "{}", m.trig_level);
+        // probe 10: the screen's volts at the tip, the limits at the input
+        (m.ch[3].probe, m.ch[3].offset, m.trig_level) = (10.0, -50.0, 54.0);
+        assert!(own_target(&mut m, None).is_empty());
+        m.ch[3].offset = -150.0;
+        assert_eq!(own_target(&mut m, None)[0], "the offset beyond the scale's range");
+        assert_eq!(m.ch[3].offset, -100.0);
+        // the thread's table: its limit, or none for a refused record
+        (m.ch[3].vscale, m.ch[3].probe, m.ch[3].offset, m.trig_level) = (at(0.05), 1.0, -1.5, 1.5);
+        let table = [vec![(50_000_000, Some(2_000_000_000))], vec![(50_000_000, None)]];
+        assert!(own_target(&mut m, Some(&table)).is_empty(), "the table's 2 V");
+        (m.ch[3].offset, m.trig_level) = (-2.5, 2.0);
+        assert_eq!(own_target(&mut m, Some(&table)), ["the offset beyond the scale's range"]);
+        assert_eq!(m.ch[3].offset, -2.0);
+        (m.ch[3].bw, m.ch[3].offset, m.trig_level) = (2, -3.0, 3.0);
+        assert!(own_target(&mut m, Some(&table)).is_empty(), "20 MHz: the record refused, the thread says so");
+        let s = oos_hal::mho::first_frame::Settings {
+            offset_nv: screen_nv(-0.15),
+            level_nv: screen_nv(-0.075),
+            sweep: oos_hal::mho::first_frame::Sweep::Auto,
+            vertical: oos_hal::mho::first_frame::FIRST,
+        };
+        assert!(oos_hal::mho::first_frame::check_settings(&s, 1_000_000_000).is_ok());
+        assert_eq!(screen_nv(0.123_456_7), 123_457_000);
+    }
+
+    // Break it catches: a key of the grid that the screen's scale and fine factor do not give back.
+    #[test]
+    fn every_scale_of_the_grid_is_a_screen_scale() {
+        let mut k = Model::default().ch[3].clone();
+        for nv in oos_hal::mho::board::scale_ladder() {
+            set_scale(&mut k, nv);
+            let v = crate::model::VSCALES[k.vscale] as f64 * k.vfine as f64;
+            assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(nv));
+        }
+    }
+
+    // Break it catches: the settings held while no own start acquires (the demo).
+    #[test]
+    fn nothing_is_held_without_the_own_start() {
+        let mut m = Model::default();
+        assert_eq!(Mho.hold_to(&mut m), None);
+        assert_eq!(m, Model::default());
     }
 }

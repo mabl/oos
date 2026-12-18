@@ -2,9 +2,9 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Collects what an MHO900 test build saw on this unit into one text file for its GitHub issue (docs/mho.md,
-# "Reporting back"): the build, the screen's log, the fan and the temperatures. It reads only; it changes nothing on
-# the board. Lines that hold a MAC address, a network address or the word "serial" are left out, so the file can be
-# posted as it is.
+# "Reporting back"): the build, the start's report, the screen's log and its own path's lines, the fan and the
+# temperatures. It reads only; it changes nothing on the board. Lines that hold a MAC
+# address, a network address or the word "serial" are left out, so the file can be posted as it is.
 #
 #   oos-mho-report    writes /oos/mho-report-<date>.txt, copies it to a USB stick in the front port if one is
 #                     mounted (/mnt/usb), and prints the file's name
@@ -30,6 +30,12 @@ collect() {
 	for h in /sys/class/hwmon/hwmon*; do
 		[ -r "$h/pwm1" ] && echo "$(basename "$h") $(cat "$h/name" 2>/dev/null) pwm1 $(cat "$h/pwm1")"
 	done
+	section "start (oos-fpgad mho-start)"
+	tail -n 150 /oos/mho-start.txt 2>/dev/null
+	section "oos-mho-live"
+	tail -n 100 /tmp/oos-mho-live.log 2>/dev/null
+	section "own path (oos-ui mho), last 200 lines"
+	grep 'oos-ui mho: ' /tmp/oos-ui.log 2>/dev/null | tail -n 200
 	section "screen log (oos-ui), last 600 lines"
 	tail -n 600 /tmp/oos-ui.log 2>/dev/null
 }

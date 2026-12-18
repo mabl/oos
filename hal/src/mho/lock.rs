@@ -4,8 +4,9 @@
 //! One program drives the MHO900's acquisition board at a time. Loading the FPGA while another program reads the
 //! board through the register window locked an MHO98 up (issue #491); two programs writing the same registers would
 //! each compose their words from shadows the other has changed. So every program that powers, loads, writes or reads
-//! the board takes this lock first and holds it for as long as it drives the board: `oos-fpgad bringup` for its run. A
-//! program that finds it held refuses, naming the holder; nothing waits for it.
+//! the board takes this lock first and holds it for as long as it drives the board: `oos-fpgad bringup` and
+//! `mho-start` for their run, oos-ui's acquisition thread for its life. A program that finds it held refuses, naming
+//! the holder; nothing waits for it.
 //!
 //! The lock is an advisory `flock` on `LOCK` in a folder of its own in RAM (`RUN_DIR`, made 0700), so it ends with
 //! the process that holds it, whatever way that ends, and a new boot has none.
