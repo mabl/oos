@@ -275,6 +275,134 @@ fn the_offset_reply_of_a_held_position_written_back_keeps_the_single_and_its_rec
     }
 }
 
+/// The screen running on the inputs of `mask`, triggered by `source`, at 20 ms/div and 100M, its request published by
+/// one step.
+fn running_at_100m(out: &HwShared, mask: u32, source: usize) -> super::requests::Screen {
+    crate::board::mho::test_own_hold(mask, source);
+    let mut s = super::requests::unstepped(out, super::requests::Kind::Edge);
+    let m = &mut s.ui.m;
+    for (c, k) in m.ch.iter_mut().enumerate() {
+        k.on = mask & (1 << c) != 0;
+    }
+    m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
+    m.tscale = tscales().iter().position(|&t| t == 20e-3).unwrap();
+    m.mdepth = mdepths().iter().position(|d| d.1 == 100_000_000).unwrap();
+    s.ui.step(0.02);
+    assert_eq!(s.ui.m.run, crate::model::RunState::Run);
+    s
+}
+
+// Break it catches (G-ACQ-73): `:TIMebase:OFFSet?` while running, after a position beyond the record (20 ms/div,
+// 100M, ±0.2 s), in its line or the next, answered as written until the screen's next step (2.000000E-01) instead of
+// the held position the step applies and the record starts at: 9.9999994E-02 on one input, on a group the edge of the
+// record its depth ceiling leaves (the depth held first, the position within that record); the setting left as
+// written for the step; the query moving the request or the position; one layout, source or sign only.
+#[test]
+fn the_offset_reply_before_the_step_states_the_held_position() {
+    let mut elsewhere = 0;
+    for (mask, source, shape) in shapes() {
+        let s0 = running_at_100m(&Default::default(), mask, source);
+        // the record the screen's holds leave at 20 ms/div and 100M, the position aside, and the edge of it
+        let mut record = Model { delay: 0.0, ..s0.ui.m.clone() };
+        hold(&mut record, shape);
+        let v = covered_view(&record, shape).expect("a record the screen covers");
+        for delay in ["0.2", "-0.2"] {
+            let delay_fs = (delay.parse::<f64>().unwrap() * 1e15) as i64;
+            let reply = crate::words::e_exact(screen_delay(delay_fs, v.dt, v.delay_limit()));
+            if mask.count_ones() == 1 {
+                assert_eq!(reply.trim_start_matches('-'), "9.9999994E-02", "{mask:#06b}: one input alone");
+            }
+            elsewhere += usize::from(reply.trim_start_matches('-') != "9.9999994E-02");
+            for same_line in [true, false] {
+                let case = format!("{mask:#06b} CH{} {delay} same_line={same_line}", source + 1);
+                let out: HwShared = Default::default();
+                let mut s = running_at_100m(&out, mask, source);
+                let set = format!(":TIM:MAIN:OFFS {delay}");
+                let answer = if same_line {
+                    s.scpi.exec_line(&mut s.ui, &s.cv, &format!("{set};:TIM:MAIN:OFFS?"))
+                } else {
+                    s.scpi_line(&set);
+                    s.scpi.exec_line(&mut s.ui, &s.cv, ":TIM:MAIN:OFFS?")
+                };
+                assert_eq!(String::from_utf8_lossy(&answer).trim(), reply, "{case}: before the step");
+                let held = s.ui.m.delay;
+                assert_eq!(crate::words::e_exact(held), reply, "{case}: held at the command");
+                let published = (s.ui.m.hw_stamp, lock(&out).mho_raw.revision);
+                s.scpi.exec_line(&mut s.ui, &s.cv, ":TIM:MAIN:OFFS?");
+                assert_eq!((s.ui.m.hw_stamp, lock(&out).mho_raw.revision), published, "{case}: published at the step");
+                assert_eq!(s.ui.m.delay.to_bits(), held.to_bits(), "{case}: the query holds nothing");
+                s.ui.step(0.02);
+                assert_eq!(crate::words::e_exact(s.ui.m.delay), reply, "{case}: the step holds it so");
+                let answer = s.scpi.exec_line(&mut s.ui, &s.cv, ":TIM:MAIN:OFFS?");
+                assert_eq!(String::from_utf8_lossy(&answer).trim(), reply, "{case}: after the step");
+            }
+        }
+    }
+    assert!(elsewhere > 0, "a group whose depth ceiling puts the edge elsewhere");
+}
+
+// Break it catches (G-ACQ-73): a pending Single at the held edge (20 ms/div, 100M, CH4 alone), the position written
+// beyond the record and its reply written back before the screen's step, the Single cancelled or moved although the
+// request the step then holds is the one it was taken for, or kept although it is not; the outcome differing from the
+// reply taken after the step and written back. The written 0.2 s is no change of the effective request (the holds put
+// it back to the Single's position), so the Single and its receipt stay in both orders; a position within the record
+// (0.05 s) is a change in both orders, which cancels the receipt and moves the stamp and the request's revision.
+#[test]
+fn a_reply_written_back_before_the_step_keeps_the_single_as_after_it() {
+    use super::effective::{opc, single_at};
+    use super::requests::{owner, Kind};
+    use crate::ui::OperationState::{Cancelled, Complete, Pending};
+    for (written, kept) in [("0.2", true), ("-0.2", true), ("0.05", false)] {
+        let mut outcomes = Vec::new();
+        for before_step in [true, false] {
+            let case = format!("{written} before_step={before_step}");
+            let out: HwShared = Default::default();
+            let start = if written.starts_with('-') { -0.2 } else { 0.2 };
+            let s = single_at(&out, 20e-3, 100_000_000, start);
+            let mut guard = s.borrow_mut();
+            let screen = &mut *guard;
+            let held = screen.ui.m.delay;
+            // the owner's first look: the generation the Single waits in
+            let mut o = owner(Kind::Edge);
+            assert!(asked(&out, o.scope(), o.primary).is_some_and(|a| a.single), "{case}");
+            let _fence = opc(screen, "*OPC?");
+            let (receipt, stamp, revision) =
+                (screen.ui.scpi_operations(), screen.ui.m.hw_stamp, lock(&out).mho_raw.revision);
+            let set = format!(":TIM:OFFS {written}");
+            let reply = if before_step {
+                let reply = screen.scpi.exec_line(&mut screen.ui, &screen.cv, &format!("{set};:TIM:OFFS?"));
+                let reply = String::from_utf8(reply).unwrap().trim().to_owned();
+                screen.scpi_line(&format!(":TIM:OFFS {reply}"));
+                screen.ui.step(0.02);
+                reply
+            } else {
+                screen.edit(&set);
+                let reply = screen.scpi.exec_line(&mut screen.ui, &screen.cv, ":TIM:OFFS?");
+                let reply = String::from_utf8(reply).unwrap().trim().to_owned();
+                screen.edit(&format!(":TIM:OFFS {reply}"));
+                reply
+            };
+            let moved = (screen.ui.m.hw_stamp != stamp, lock(&out).mho_raw.revision > revision);
+            let state = receipt.state(&screen.ui);
+            if kept {
+                assert_eq!(screen.ui.m.delay.to_bits(), held.to_bits(), "{case}: {reply}");
+                assert_eq!((moved, state), ((false, false), Pending), "{case}: the Single and its receipt");
+            } else {
+                assert_eq!(reply, "5.000000E-02", "{case}");
+                assert_eq!((moved, state), ((true, true), Cancelled), "{case}: a new request");
+            }
+            outcomes.push((reply, screen.ui.m.delay.to_bits(), moved, state));
+            if kept {
+                let mut b = Board { ready: 1, ..Default::default() };
+                assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{case}");
+                screen.ui.step(0.02);
+                assert_eq!(receipt.state(&screen.ui), Complete, "{case}: the capture it waited for");
+            }
+        }
+        assert_eq!(outcomes[0], outcomes[1], "{written}: before the step as after it");
+    }
+}
+
 // Break it catches: the reply of a binary32 that 7 digits read back as given more digits, or one they do not read
 // back as left at 7.
 #[test]

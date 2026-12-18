@@ -630,6 +630,28 @@ pub(crate) fn own_seeded() -> bool {
     false
 }
 
+/// Whether a remote setting takes the screen's holds at once (`Ui::hold_remote_setting`): once the screen holds the
+/// own start's settings (`own_seeded`). A test thread can leave them to the step (`test_remote_holds_off`).
+pub(crate) fn remote_holds() -> bool {
+    #[cfg(test)]
+    if TEST_REMOTE_HOLDS_OFF.get() {
+        return false;
+    }
+    own_seeded()
+}
+
+#[cfg(test)]
+thread_local! {
+    // The holds of a remote setting left to the screen's step on this test thread, as before they were taken at the
+    // command: for tests that compare the two.
+    static TEST_REMOTE_HOLDS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_remote_holds_off(off: bool) {
+    TEST_REMOTE_HOLDS_OFF.set(off);
+}
+
 #[cfg(test)]
 thread_local! {
     // A fake own-acquisition source, scoped to the calling test thread.

@@ -1,0 +1,450 @@
+// Copyright (C) 2026 NixOOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! A remote setting on the own path takes the screen's holds before the next command (G-ACQ-73): what a query in the
+//! setting's line or the next answers before the screen's step, the order of the holds in one line, and that taking
+//! them at the command moves no Single, receipt, counted claim, FORCE or generation otherwise than the step did.
+
+use super::requests::{owner, screen, unstepped, Kind, Screen};
+use super::*;
+use crate::board::mho::Mho;
+use crate::board::Board as _;
+use crate::model::{mdepths, tscales, RunState, WaveId};
+
+/// Every started layout with each of its inputs as the source.
+fn layouts() -> impl Iterator<Item = (u32, usize)> {
+    (1u32..=15).flat_map(|mask| (0..4).filter(move |c| mask & (1 << c) != 0).map(move |source| (mask, source)))
+}
+
+/// The screen running on the inputs of `mask`, triggered by `source`, at `tdiv` and `depth` points, its request
+/// published by one step.
+fn running(out: &HwShared, mask: u32, source: usize, tdiv: f32, depth: u64) -> Screen {
+    crate::board::mho::test_own_hold(mask, source);
+    let mut s = unstepped(out, Kind::Edge);
+    let m = &mut s.ui.m;
+    let fixture = m.ch[FIXTURE_CHANNEL].clone();
+    for (c, k) in m.ch.iter_mut().enumerate() {
+        (k.probe, k.offset, k.vscale, k.on) = (fixture.probe, fixture.offset, fixture.vscale, mask & (1 << c) != 0);
+    }
+    m.set_trigger_wave(WaveId::Ch(source), false);
+    m.tscale = tscales().iter().position(|&t| t == tdiv).unwrap();
+    m.mdepth = mdepths().iter().position(|d| d.1 == depth).unwrap();
+    s.ui.step(0.02);
+    assert_eq!(s.ui.m.run, RunState::Run);
+    s
+}
+
+fn q(s: &mut Screen, line: &str) -> String {
+    String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, line)).unwrap().trim().to_owned()
+}
+
+/// `set` and then `query`, in one line or two, before the screen's step: the answer then and after the step. The
+/// step holds nothing more: it publishes the request the command left.
+fn answered(s: &mut Screen, set: &str, query: &str, same_line: bool) -> (String, String) {
+    let first = if same_line {
+        q(s, &format!("{set};{query}"))
+    } else {
+        s.scpi_line(set);
+        q(s, query)
+    };
+    let held = Mho.want(&s.ui.m);
+    s.ui.step(0.02);
+    assert_eq!(Mho.want(&s.ui.m), held, "{set}: held at the command");
+    (first, q(s, query))
+}
+
+/// For every layout `cases` gives (mask, source, the setting, the query, the answer that states the setting as
+/// written): the answer before the step is the one after it, in one line and in two. How many answers differ from
+/// the setting as written.
+fn held_answers(tdiv: f32, depth: u64, cases: impl Fn(u32, usize) -> Vec<(String, String, String)>) -> usize {
+    let mut held = 0;
+    for (mask, source) in layouts() {
+        for (set, query, written) in cases(mask, source) {
+            for same_line in [true, false] {
+                let case = format!("{mask:#06b} CH{} {set} {query} same_line={same_line}", source + 1);
+                let mut s = running(&Default::default(), mask, source, tdiv, depth);
+                let (before, after) = answered(&mut s, &set, &query, same_line);
+                assert_eq!(before, after, "{case}: before the step as after it");
+                held += usize::from(before != written);
+            }
+        }
+    }
+    held
+}
+
+// Break it catches (G-ACQ-73): a time base the record does not cover (200 us/div at 10M) answered by `:TIMebase:SCALe?`
+// as written until the screen's next step instead of the 2 ms/div it holds; a time base answered otherwise than the
+// step then holds it; one layout or source only.
+#[test]
+fn a_held_time_base_is_answered_as_held() {
+    let held = held_answers(2e-3, 10_000_000, |_, _| {
+        vec![(":TIM:SCAL 2e-4".into(), ":TIM:SCAL?".into(), "2.000000E-04".into())]
+    });
+    assert!(held > 0);
+    let mut s = running(&Default::default(), 1, 0, 2e-3, 10_000_000);
+    assert_eq!(answered(&mut s, ":TIM:SCAL 2e-4", ":TIM:SCAL?", true).0, "2.000000E-03", "one input alone");
+}
+
+// Break it catches (G-ACQ-73): Peak where the layout covers Normal only (three or four inputs) answered by
+// `:ACQuire:TYPE?` as PEAK until the screen's next step instead of NORM; Peak put back where it is covered; one layout
+// or source only.
+#[test]
+fn a_held_acquisition_mode_is_answered_as_held() {
+    let held = held_answers(200e-6, 10_000, |_, _| vec![(":ACQ:TYPE PEAK".into(), ":ACQ:TYPE?".into(), "PEAK".into())]);
+    for (mask, source) in layouts() {
+        let peak = own_shape_of(mask, source).supports_processing(ff::Processing::Peak);
+        let mut s = running(&Default::default(), mask, source, 200e-6, 10_000);
+        let answer = answered(&mut s, ":ACQ:TYPE PEAK", ":ACQ:TYPE?", true).0;
+        assert_eq!(answer, if peak { "PEAK" } else { "NORM" }, "{mask:#06b} CH{}", source + 1);
+    }
+    assert!(held > 0);
+}
+
+fn own_shape_of(mask: u32, source: usize) -> ff::AcquisitionShape {
+    crate::board::mho::own_shape(mask, source)
+}
+
+// Break it catches (G-ACQ-73): an offset beyond the input's limit or a trigger level beyond the source's answered by
+// `:CHANnel<n>:OFFSet?` or `:TRIGger:EDGE:LEVel?` as written until the screen's next step instead of the limit the
+// step holds them to; an input or a layout left out.
+#[test]
+fn a_held_offset_and_level_are_answered_as_held() {
+    let held = held_answers(200e-6, 10_000, |mask, _| {
+        let mut cases: Vec<_> = (0..4)
+            .filter(|c| mask & (1 << c) != 0)
+            .map(|c| (format!(":CHAN{}:OFFS 100", c + 1), format!(":CHAN{}:OFFS?", c + 1), "1.000000E+02".into()))
+            .collect();
+        cases.push((":TRIG:EDGE:LEV 100".into(), ":TRIG:EDGE:LEV?".into(), "1.000000E+02".into()));
+        cases
+    });
+    let cases = layouts().map(|(mask, _)| mask.count_ones() as usize + 1).sum::<usize>() * 2;
+    assert_eq!(held, cases, "every offset and level held");
+}
+
+// Break it catches (G-ACQ-73): an input switched on outside the started layout or a trigger source outside it
+// answered by `:CHANnel<n>:DISPlay?` or `:TRIGger:EDGE:SOURce?` as written until the screen's next step instead of
+// the input off and the source the step puts back; a layout or an input left out.
+#[test]
+fn a_held_input_and_trigger_source_are_answered_as_held() {
+    let held = held_answers(200e-6, 10_000, |mask, _| {
+        let mut cases = Vec::new();
+        for c in (0..4).filter(|c| mask & (1 << c) == 0) {
+            cases.push((format!(":CHAN{}:DISP ON", c + 1), format!(":CHAN{}:DISP?", c + 1), "1".into()));
+            cases.push((format!(":TRIG:EDGE:SOUR CHAN{}", c + 1), ":TRIG:EDGE:SOUR?".into(), format!("CHAN{}", c + 1)));
+        }
+        cases
+    });
+    let cases = layouts().map(|(mask, _)| 4 - mask.count_ones() as usize).sum::<usize>() * 2 * 2;
+    assert_eq!(held, cases, "every input and source held");
+}
+
+// Break it catches (G-ACQ-73): the time base that takes 1 GSa/s (1 us/div at 10k, one input) answered by
+// `:CHANnel<n>:BWLimit?` at the band asked until the screen's next step, instead of the 20 MHz the step holds every
+// input to there; an input left out.
+#[test]
+fn the_1_gsas_band_hold_is_answered_at_once() {
+    for source in 0..4 {
+        for same_line in [true, false] {
+            let case = format!("CH{} same_line={same_line}", source + 1);
+            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
+            let query = format!(":CHAN{}:BWL?", source + 1);
+            assert_ne!(q(&mut s, &query), "20M", "{case}: 500 MSa/s");
+            let (before, after) = answered(&mut s, ":TIM:SCAL 1e-6", &query, same_line);
+            assert_eq!((before.as_str(), after.as_str()), ("20M", "20M"), "{case}");
+        }
+    }
+}
+
+// Break it catches: a line of two settings held as one (the step's view of both at once) instead of one command after
+// the other as separate lines are: from 2 us/div and 10k on one input, `:TIMebase:SCALe 1e-6;:ACQuire:MDEPth 1K`
+// takes 1 us/div at 10k (1 GSa/s, covered), then 1k there, which 1 us/div does not cover: held to the nearest covered
+// time base, 2 us/div, with no direction left (the time base held last is 1 us/div). The step's view of both at once
+// came from 2 us/div and went on downward to 200 ns/div. Likewise `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps
+// Auto, which the mode's entry replaced when the step saw both at once. Also the outcome depending on the line's split.
+#[test]
+fn a_line_of_settings_is_held_one_command_at_a_time() {
+    for source in 0..4 {
+        let mut outcomes = Vec::new();
+        for lines in [&[":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K"][..], &[":TIM:MAIN:SCAL 1e-6", ":ACQ:MDEP 1K"][..]] {
+            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
+            for line in lines {
+                s.scpi_line(line);
+            }
+            s.ui.step(0.02);
+            outcomes.push(q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?"));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "CH{}: one line as two", source + 1);
+        assert_eq!(outcomes[0], "2.000000E-06;1.000000E+03", "CH{}", source + 1);
+        // High res, then Auto: the mode's entry takes its depth at the first command, Auto is the second's
+        let mut depths = Vec::new();
+        for lines in [&[":ACQ:TYPE HRES;:ACQ:MDEP AUTO"][..], &[":ACQ:TYPE HRES", ":ACQ:MDEP AUTO"][..]] {
+            let mut s = running(&Default::default(), 1 << source, source, 200e-6, 10_000);
+            for line in lines {
+                s.scpi_line(line);
+            }
+            s.ui.step(0.02);
+            depths.push((s.ui.m.acq, s.ui.m.mdepth));
+        }
+        assert_eq!(depths, [(crate::model::AcqMode::HiRes, 0); 2], "CH{}: Auto kept", source + 1);
+    }
+}
+
+/// What the screen and the owner's shared state show of a Single, a receipt, a claim, a FORCE and a generation.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    stamp: u64,
+    revision: u64,
+    published: String,
+    hold: bool,
+    force: bool,
+    average: String,
+    run: RunState,
+    records: u64,
+    receipts: Vec<crate::ui::OperationState>,
+    /// the owner's pass, where one ran just before
+    pass: String,
+    /// the screen's settings, after a step
+    settings: Option<crate::model::Model>,
+}
+
+fn seen(s: &Screen, out: &HwShared, receipts: &[crate::ui::Operations]) -> Seen {
+    let g = lock(out);
+    let r = &g.mho_raw;
+    Seen {
+        stamp: s.ui.m.hw_stamp,
+        revision: r.revision,
+        published: format!("{:?} {}", g.want, g.stamp),
+        hold: g.hold,
+        force: g.force,
+        average: format!("{:?} {:?} {:?} {}", r.average_generation, r.average_stop, r.average_abort, g.avg_clear),
+        run: s.ui.m.run,
+        records: s.ui.counts.records,
+        receipts: receipts.iter().map(|o| o.state(&s.ui)).collect(),
+        pass: String::new(),
+        settings: None,
+    }
+}
+
+/// `seen` after a step: the screen's settings too.
+fn stepped(s: &Screen, out: &HwShared, receipts: &[crate::ui::Operations]) -> Seen {
+    Seen { settings: Some(s.ui.m.clone()), ..seen(s, out, receipts) }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    /// running, a record of the request taken
+    Running,
+    /// a Single the owner has looked at, waiting for its trigger (2 us/div, 1k, -4 us)
+    Single,
+    /// a counted Average Single claimed by the owner, the line given after its first read
+    Counted,
+    /// stopped, holding the record taken while running
+    Stopped,
+}
+
+/// `line` given from `start`, the screen's step after it, the owner's pass and the step after that: what is seen at
+/// each, with the holds of a remote setting at the command or (`at_command` false) at the step, as before.
+fn outcome(start: Before, line: &'static str, at_command: bool) -> Vec<Seen> {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+    crate::board::mho::test_remote_holds_off(!at_command);
+    let out: HwShared = Default::default();
+    let mut views = Vec::new();
+    let (s, mut o, mut b) = match start {
+        Before::Running => {
+            let s = screen(&out, Kind::Edge, false);
+            let (mut o, mut b) = (owner(Kind::Edge), Board { ready: 1, ..Default::default() });
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            s.borrow_mut().ui.step(0.02);
+            (s, o, b)
+        }
+        Before::Stopped => {
+            let s = screen(&out, Kind::Edge, false);
+            let (mut o, mut b) = (owner(Kind::Edge), Board { ready: 1, ..Default::default() });
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            s.borrow_mut().ui.step(0.02);
+            s.borrow_mut().edit(":STOP");
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            for _ in 0..3 {
+                s.borrow_mut().ui.step(0.02);
+            }
+            let screen = s.borrow();
+            assert!(screen.ui.m.run == RunState::Stop && screen.ui.counts.records == 1, "the record held");
+            drop(screen);
+            (s, o, b)
+        }
+        Before::Single => {
+            let s = super::effective::single_at(&out, 2e-6, 1000, -4e-6);
+            let o = owner(Kind::Edge);
+            assert!(asked(&out, o.scope(), o.primary).is_some_and(|a| a.single));
+            (s, o, Board { ready: 1, ..Default::default() })
+        }
+        Before::Counted => {
+            let s = screen(&out, Kind::Counted, true);
+            let edit = s.clone();
+            let mut b = Board {
+                ready: 1,
+                counted_gate: true,
+                after_read: Some(Box::new(move || edit.borrow_mut().scpi_line(line))),
+                ..Default::default()
+            };
+            let mut o = owner(Kind::Counted);
+            let receipt = s.borrow().ui.scpi_operations();
+            let pass = format!("{:?}", o.pass(&mut b, &out, &mut ok));
+            views.push(Seen { pass, ..seen(&s.borrow(), &out, std::slice::from_ref(&receipt)) });
+            s.borrow_mut().ui.step(0.02);
+            views.push(stepped(&s.borrow(), &out, &[receipt]));
+            crate::board::mho::test_remote_holds_off(false);
+            return views;
+        }
+    };
+    let before = s.borrow().ui.scpi_operations();
+    s.borrow_mut().scpi_line(line);
+    let after = s.borrow().ui.scpi_operations();
+    let receipts = [before, after];
+    views.push(seen(&s.borrow(), &out, &receipts));
+    s.borrow_mut().ui.step(0.02);
+    views.push(stepped(&s.borrow(), &out, &receipts));
+    b.ready = 1;
+    let pass = format!("{:?}", o.pass(&mut b, &out, &mut ok));
+    views.push(Seen { pass, ..stepped(&s.borrow(), &out, &receipts) });
+    s.borrow_mut().ui.step(0.02);
+    views.push(stepped(&s.borrow(), &out, &receipts));
+    crate::board::mho::test_remote_holds_off(false);
+    views
+}
+
+// Break it catches: the holds taken at the command cancelling, keeping, re-arming or advancing anything otherwise than
+// the step's holds did: a Single's stamp, its receipt or the one of a Single given in the line, the published request
+// and its generation, the hold of STOP, a FORCE, the counted Average claim and its stop or abort, the Average clear,
+// the records taken, the screen's settings after the step; for an edit the holds put back (G-ACQ-67), one within the
+// same sample (G-ACQ-62), a real change, a position beyond the record, a Single before or after a setting in one line,
+// RUN, STOP, FORCE and CLEAR, from a running acquisition, a waiting Single, a claimed counted Average Single and STOP
+// with the record held.
+#[test]
+fn holds_at_the_command_move_nothing_the_step_did_not() {
+    use Before::*;
+    let edits = [
+        ":CHAN4:DISP OFF",
+        ":CHAN4:COUP DC50",
+        ":CHAN4:BWL 250M",
+        ":TIM:OFFS -4.009e-6",
+        ":TIM:OFFS -4.02e-6",
+        ":TIM:OFFS 1",
+        ":TRIG:EDGE:SOUR CHAN1",
+        ":TRIG:EDGE:LEV 100",
+    ];
+    let lines = [
+        ":SING;:CHAN4:DISP OFF",
+        ":CHAN4:DISP OFF;:SING",
+        ":SING;:TIM:OFFS 1",
+        ":TIM:OFFS 1;:SING",
+        ":SING;:TIM:OFFS -4.009e-6",
+        ":RUN",
+        ":STOP",
+        ":STOP;:RUN",
+        ":RUN;:STOP",
+        ":TFOR",
+        ":CLE",
+        ":STOP;:TIM:OFFS 1;:RUN",
+    ];
+    for start in [Running, Single, Stopped] {
+        for line in edits.iter().chain(&lines) {
+            assert_eq!(outcome(start, line, true), outcome(start, line, false), "{start:?} {line}");
+        }
+    }
+    for line in [":TIM:OFFS 5e-8", ":TIM:OFFS 1e-6", ":TIM:OFFS 1", ":CHAN4:DISP OFF", ":CHAN4:BWL 250M", ":STOP"] {
+        assert_eq!(outcome(Counted, line, true), outcome(Counted, line, false), "Counted {line}");
+    }
+}
+
+/// `line`'s answers to `query` after the screen's step, from the inputs of `mask` triggered by `source` at `tdiv` and
+/// `depth` points: with the holds at the command, and (`at_command` false) at the step only, as before.
+fn after_line(
+    mask: u32,
+    source: usize,
+    (tdiv, depth): (f32, u64),
+    line: &str,
+    query: &str,
+    at_command: bool,
+) -> String {
+    crate::board::mho::test_remote_holds_off(!at_command);
+    let mut s = running(&Default::default(), mask, source, tdiv, depth);
+    s.scpi_line(line);
+    s.ui.step(0.02);
+    crate::board::mho::test_remote_holds_off(false);
+    q(&mut s, query)
+}
+
+/// A setting limited by another, in both orders: `line` gives the limited setting first, `limiting_first` the same
+/// commands with the limiting one first. Held one command at a time, `line`'s limited setting is held against the
+/// limit in force when it arrives, not against the one the step's view of the whole line found; `limiting_first`
+/// gives what the step gave. `line`'s answer, its answer before (holds at the step only) and `limiting_first`'s.
+fn both_orders(
+    (mask, source): (u32, usize),
+    horizontal: (f32, u64),
+    (line, limiting_first): (&str, &str),
+    query: &str,
+) -> [String; 3] {
+    let case = format!("{mask:#06b} CH{} {line} | {limiting_first}", source + 1);
+    let held = after_line(mask, source, horizontal, line, query, true);
+    let before = after_line(mask, source, horizontal, line, query, false);
+    let first = after_line(mask, source, horizontal, limiting_first, query, true);
+    let first_before = after_line(mask, source, horizontal, limiting_first, query, false);
+    assert_eq!(first, first_before, "{case}: the limiting setting first gives what the step gave");
+    assert_ne!(held, before, "{case}: held against the limit in force at the command");
+    [held, before, first]
+}
+
+fn answers(a: [&str; 3]) -> [String; 3] {
+    a.map(String::from)
+}
+
+// Break it catches: a setting limited by another held against a limit other than the one in force when it arrives
+// (one command at a time, in order), or the limiting setting sent first giving other than the step's view of the
+// line gave: an offset against the scale or probe the line sets after it, a trigger level against its source's scale
+// set after it, a position against a time base and depth set after it, a time base against a depth set after it, High
+// res's entry depth replacing an Auto set after it; an input, a source or a layout left out where the case applies. On
+// one input alone the limited setting first gives 1.0 V where the step gave 2.0 V (the scale, or the probe of 10, set
+// after; 5.0 V first), 0.225 V for 3 V, 9.998 us for 99999.994 us, 2 us/div for 200 ns/div, and High res's Auto record
+// at 200 us/div (1M) for 1k.
+#[test]
+fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
+    for (mask, source) in layouts().filter(|&(mask, source)| source == mask.trailing_zeros() as usize) {
+        for c in (0..4).filter(|c| mask & (1 << c) != 0) {
+            let n = c + 1;
+            for limiting in [format!(":CHAN{n}:SCAL 1"), format!(":CHAN{n}:PROB 10")] {
+                let (line, first) = (format!(":CHAN{n}:OFFS 5;{limiting}"), format!("{limiting};:CHAN{n}:OFFS 5"));
+                let got = both_orders((mask, source), (200e-6, 10_000), (&line, &first), &format!(":CHAN{n}:OFFS?"));
+                if mask.count_ones() == 1 {
+                    assert_eq!(got, answers(["1.000000E+00", "2.000000E+00", "5.000000E+00"]), "{line}");
+                }
+            }
+        }
+    }
+    for (mask, source) in layouts() {
+        let n = source + 1;
+        let line = format!(":TRIG:EDGE:LEV 3;:CHAN{n}:SCAL 1");
+        let first = format!(":CHAN{n}:SCAL 1;:TRIG:EDGE:LEV 3");
+        let level = both_orders((mask, source), (200e-6, 10_000), (&line, &first), ":TRIG:EDGE:LEV?");
+        let line = ":TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M";
+        let first = ":TIM:SCAL 0.02;:ACQ:MDEP 100M;:TIM:OFFS 0.2";
+        let position = both_orders((mask, source), (2e-6, 10_000), (line, first), ":TIM:OFFS?");
+        if mask.count_ones() == 1 {
+            assert_eq!(level, answers(["2.250000E-01", "3.000000E+00", "3.000000E+00"]), "CH{n} alone");
+            assert_eq!(position, answers(["9.998000E-06", "9.9999994E-02", "9.9999994E-02"]), "CH{n} alone");
+            // 1 us/div at 10k is the 1 GSa/s cell of one input alone
+            let line = ":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K";
+            let first = ":ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6";
+            let timebase = both_orders((mask, source), (2e-6, 10_000), (line, first), ":TIM:SCAL?");
+            assert_eq!(timebase, answers(["2.000000E-06", "2.000000E-07", "2.000000E-07"]), "CH{n} alone");
+        }
+        if own_shape_of(mask, source).supports_processing(ff::Processing::HighRes(ff::HighRes::Six)) {
+            let line = ":ACQ:TYPE HRES;:ACQ:MDEP AUTO";
+            let first = ":ACQ:MDEP AUTO;:ACQ:TYPE HRES";
+            let depth = both_orders((mask, source), (200e-6, 10_000), (line, first), ":ACQ:MDEP?");
+            if mask.count_ones() == 1 {
+                assert_eq!(depth, answers(["1.000000E+06", "1.000000E+03", "1.000000E+03"]), "CH{n} alone");
+            }
+        }
+    }
+}

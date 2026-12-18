@@ -623,6 +623,19 @@ impl Ui {
         }
     }
 
+    /// On the MHO's own path, after a remote SCPI command that was taken (no error queued, not a query): the screen's
+    /// holds at once (`hold_to_board`, as the step runs them), so that the next command of the line, the next line and
+    /// every query find the settings the own path applies, not the ones written. Commands are held one at a time, in
+    /// order: a setting limited by another is held against the values in force when it arrives. Not before the step
+    /// held the own start's settings (`board::mho::remote_holds`), nor in a stored-reference or SIM session; keys and
+    /// knobs (`cmd::run`), other boards and paths hold at the step only.
+    pub(crate) fn hold_remote_setting(&mut self) {
+        #[cfg(oos_board = "mho")]
+        if !self.record_mode() && self.src.mho_own() && crate::board::mho::remote_holds() {
+            self.hold_to_board();
+        }
+    }
+
     /// Trigger level changes, SINGLE arming, the channels of the platform and the sources that point at them.
     fn step_guards(&mut self) {
         if (self.m.trig_level, self.m.trig_level2) != self.seen.level {
