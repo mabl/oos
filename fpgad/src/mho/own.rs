@@ -457,7 +457,7 @@ fn start(
     let e = step("fpga");
     bu::power(&[b::line::FPGA_POWER]).and_then(|_| bu::fpga(i.image)).map_err(e)?;
     let e = step("pcie");
-    bu::pcie().map_err(e)?;
+    let fpga_version = bu::pcie_version().map_err(e)?;
     let e = step("fpga-zone");
     println!("mho-start: {}", wait_zone().map_err(e)?);
     let e = step("afe");
@@ -517,6 +517,7 @@ fn start(
         boot: i.boot.clone(),
         serial: i.serial,
         hw_code: i.code,
+        fpga_version,
         model: i.model.clone(),
         selector: i.model_selector,
         cal: i.files.clone(),

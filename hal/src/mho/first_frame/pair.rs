@@ -21,8 +21,9 @@ impl Frame {
         std::array::from_fn(|lane| self.lane_codes(LaneMode::Pair, lane).expect("pair lane"))
     }
 
-    /// Copy the LE16 sample words belonging to one wire lane, in time order.
-    pub fn lane_codes(&self, layout: LaneMode, lane: usize) -> Option<Vec<u16>> {
+    /// Copy the LE16 sample words belonging to one wire lane, in time order (`Conversion::volts` reads the lanes).
+    #[cfg(test)]
+    pub(super) fn lane_codes(&self, layout: LaneMode, lane: usize) -> Option<Vec<u16>> {
         let lanes = layout.lanes() as usize;
         (lane < lanes).then(|| self.codes.iter().skip(lane).step_by(lanes).copied().collect())
     }

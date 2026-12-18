@@ -65,6 +65,8 @@ use std::num::NonZeroU32;
 
 mod capture_range;
 pub use capture_range::CaptureRange;
+mod conversion;
+pub use conversion::{Conversion, Error as ConversionError, PlannedInput};
 mod edge;
 mod pulse;
 pub use crate::mho::pulse_width::{Pulse, PulsePolarity, PulseWhen};
@@ -2324,7 +2326,7 @@ mod tests {
     /// selectors `g`, the gain 1.25 and the zero 32768, every other record of CH4 with its grid key on input gain 0 /
     /// VGA 1; the coefficients 1e-4 V a count for input gain 0, 1e-3 for 1, 2e-3 for 2, 1e-2 for 3; zero and bandwidth
     /// blocks of counters.
-    fn payloads(scale_nv: i64, band: Band, g: [i32; 7]) -> [Vec<u8>; 5] {
+    pub(super) fn payloads(scale_nv: i64, band: Band, g: [i32; 7]) -> [Vec<u8>; 5] {
         let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
         let mut v = vec![0u8; f("cal_vertical.hex")];
         let ladder = crate::dho::afe::scale_ladder();

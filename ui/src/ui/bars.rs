@@ -377,8 +377,7 @@ impl Ui {
             let (font, shown) = shown.map_or((&Fonts::get(0).s, &updates), |text| (&f.s, text));
             cv.text(font, x0, 25, shown, tcol);
         } else if live_acq {
-            let (sr, depth) =
-                self.src.hw_rate_depth().map(|(r, n)| (r, n as _)).unwrap_or_else(|| self.m.srate_depth());
+            let (sr, depth) = self.shown_rate_depth();
             let (bold, main, mode) = Self::top_acq(f, x0, room, sr, depth as f64, self.acq_name());
             let x = cv.text(if bold { &f.mb } else { &f.m }, x0, 25, &main, tcol);
             if let Some(m) = mode {

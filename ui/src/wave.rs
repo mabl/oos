@@ -858,24 +858,16 @@ impl Source {
     pub fn hw_rate_depth(&self) -> Option<(f64, usize)> {
         if let Source::Hw { shared, .. } = self {
             let g = hw(shared);
-            if !current_frame(&g) {
-                return None;
-            }
-            let n = g.frame.ch.iter().map(|c| c.len()).max().unwrap_or(0);
-            if g.frame.seq > 0 && g.frame.acq.1 > 0 {
-                return Some(g.frame.acq);
-            }
-            if g.frame.seq > 0 && g.frame.dt > 0.0 && n > 0 {
-                return Some((1.0 / g.frame.dt, n));
-            }
+            return current_frame(&g).then(|| frame_rate_depth(&g.frame)).flatten();
         }
         None
     }
 
-    /// Applied acquisition depth, or the model preview before hardware accepts a frame.
+    /// Applied acquisition depth, or before hardware accepts a frame the request's preview: `preview` where the board
+    /// has its own (`Ui::own_preview`), else the model's.
     /// Returns None in Roll and Scan, even while the last accepted frame is still a fixed acquisition.
     /// A streaming frame has no applied acquisition depth; its buffer length is only a display window.
-    pub fn applied_depth(&self, m: &Model) -> Option<u64> {
+    pub fn applied_depth(&self, m: &Model, preview: Option<u64>) -> Option<u64> {
         if board().slow_mode(m) != crate::board::Slow::Off {
             return None;
         }
@@ -885,12 +877,7 @@ impl Source {
                 return (g.frame.acq.1 > 0).then_some(g.frame.acq.1 as u64);
             }
         }
-        Some(m.srate_depth().1)
-    }
-
-    /// Sample rate and depth as the top bar shows them: of the hardware when it runs, else the model's choice.
-    pub fn rate_depth(&self, m: &Model) -> (f64, u64) {
-        self.hw_rate_depth().map(|(r, n)| (r, n as u64)).unwrap_or_else(|| m.srate_depth())
+        Some(preview.unwrap_or_else(|| m.srate_depth().1))
     }
 
     /// Hardware segments: tells the thread the recording number and whether the acquisition runs; returns phase,
@@ -1057,6 +1044,16 @@ struct ScreenGrid {
 #[cfg(oos_board = "mho")]
 fn mho_average_software_trigger(m: &Model) -> bool {
     m.trig_type != TrigType::Edge || m.zones.iter().any(crate::zone::Zone::usable)
+}
+
+/// Sample rate and points per channel of a hardware frame as it was taken: the acquisition's own numbers
+/// (`Frame::acq`), else its sample interval and length; None for a frame that is none of the board's.
+pub(crate) fn frame_rate_depth(f: &crate::board::Frame) -> Option<(f64, usize)> {
+    let n = f.ch.iter().map(|c| c.len()).max().unwrap_or(0);
+    if f.seq > 0 && f.acq.1 > 0 {
+        return Some(f.acq);
+    }
+    (f.seq > 0 && f.dt > 0.0 && n > 0).then(|| (1.0 / f.dt, n))
 }
 
 /// The latest frame describes the request asked of the hardware: on the MHO's own path only a frame of the current

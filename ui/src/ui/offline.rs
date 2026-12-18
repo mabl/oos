@@ -172,17 +172,112 @@ impl Ui {
         }
         let captured = self.last[0].as_ref().and_then(|r| {
             if let Some(raw) = r.raw.as_ref() {
-                return Some((raw.frame.acq.0, raw.frame.acq.1 as u64));
+                return Some((raw.frame.acq.0, raw.frame.acq.1));
             }
             if matches!(self.src, Source::Demo { .. }) {
                 let points = r.ch.iter().map(Vec::len).max().unwrap_or(0);
-                return (points > 0 && r.dt > 0.0).then_some((1.0 / r.dt, points as u64));
+                return (points > 0 && r.dt > 0.0).then_some((1.0 / r.dt, points));
             }
             None
         });
-        let (sr, depth) =
-            self.src.hw_rate_depth().map(|(r, n)| (r, n as u64)).or(captured).unwrap_or_else(|| self.m.srate_depth());
+        // the MHO's own path states the request's preview where it has no current frame, never an older record
+        #[cfg(oos_board = "mho")]
+        let captured = captured.filter(|_| !self.src.mho_own());
+        let (sr, depth) = self.rate_depth_or(captured);
         (format!("{} \u{b7} {}", si_digits(sr, "Sa/s", 3), si_digits(depth as f64, "pts", 3)), true)
+    }
+
+    /// Sample rate and depth the screen states for the live acquisition (the top bar, `:ACQuire:SRATe?` and
+    /// `:ACQuire:MDEPth?`, the system page): in STOP on the MHO's own path those of the record held
+    /// (`held_rate_depth`); else of the current request's latest hardware frame; else the request's preview
+    /// (`preview_rate_depth`). On the MHO's own path a frame is the current request's only while the request the
+    /// screen would publish now is the one published (`own_request_unpublished`).
+    pub(crate) fn shown_rate_depth(&self) -> (f64, u64) {
+        self.rate_depth_or(None)
+    }
+
+    /// `shown_rate_depth`, with `captured` (the record shown, for a source without a current hardware frame) before
+    /// the request's preview: the top line's caption.
+    fn rate_depth_or(&self, captured: Option<(f64, usize)>) -> (f64, u64) {
+        self.held_rate_depth()
+            .unwrap_or_else(|| self.src.hw_rate_depth().filter(|_| !self.own_request_unpublished()).or(captured))
+            .map_or_else(|| self.preview_rate_depth(), |(r, n)| (r, n as u64))
+    }
+
+    /// On the MHO's own path, a setting changed since the screen's last step publishes another request than the one
+    /// the owner has, the screen's holds applied to a copy (`Source::hw_request_moved`): until that step the owner's
+    /// latest frame still counts as current, and it is the previous request's, so a query right after the setting
+    /// stated the rate and depth before it for up to a step (G-ACQ-73). False on every other path and in a
+    /// stored-reference or SIM session.
+    fn own_request_unpublished(&self) -> bool {
+        #[cfg(oos_board = "mho")]
+        if !self.record_mode() && self.src.mho_own() {
+            let candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+            return self.src.hw_request_moved(candidate.as_ref().unwrap_or(&self.m));
+        }
+        false
+    }
+
+    /// The request's preview of rate and depth, for a request without a record: on the MHO's own path the record its
+    /// owner takes for it (`own_preview`), elsewhere the model's choice.
+    pub(super) fn preview_rate_depth(&self) -> (f64, u64) {
+        #[cfg(oos_board = "mho")]
+        if let Some(p) = self.own_preview() {
+            return (p.rate, p.depth);
+        }
+        self.m.srate_depth()
+    }
+
+    /// The depth of `own_preview`; None on every other path.
+    pub(super) fn own_preview_depth(&self) -> Option<u64> {
+        #[cfg(oos_board = "mho")]
+        return self.own_preview().map(|p| p.depth);
+        #[cfg(not(oos_board = "mho"))]
+        None
+    }
+
+    /// On the MHO's own path, the record its owner takes for the request the screen holds, once the screen's holds have
+    /// run (`board::mho::own_preview`): not the model's stock-system choice, which differs at many time bases, depths,
+    /// modes and layouts (G-ACQ-70). None in a stored-reference or SIM session and where the owner takes nothing.
+    #[cfg(oos_board = "mho")]
+    pub(super) fn own_preview(&self) -> Option<crate::board::mho::OwnPreview> {
+        if self.record_mode() || !self.src.mho_own() {
+            return None;
+        }
+        crate::board::mho::own_preview(&self.m)
+    }
+
+    /// In STOP on the MHO's own path, what the screen states is the live record it accepted and holds, as that record
+    /// was taken (from its own frame), or nothing (None inside: the request's preview stands) when it holds none of
+    /// the board's (G-ACQ-69). The own path withdraws the shared frame's numbers with each new generation, so a Single
+    /// cancelled over the held record left it without numbers; and a frame published in the current generation is not
+    /// a record the screen accepted: one in the queue at the STOP, one the zones refused, a counted result left out.
+    /// A record of the history viewed has no frame (the history drops it): it is stated as the rate and depth kept
+    /// with it when it was taken (G-ACQ-72).
+    /// None (no say) while running, where the latest frame of the request is stated, in a stored-reference or SIM
+    /// session, and on every other path.
+    pub(super) fn held_rate_depth(&self) -> Option<Option<(f64, usize)>> {
+        #[cfg(oos_board = "mho")]
+        if self.m.run == RunState::Stop && !self.record_mode() && self.src.mho_own() {
+            let shown = self.last[0].as_ref();
+            return Some(match shown.and_then(|r| r.raw.as_ref()) {
+                Some(raw) => crate::wave::frame_rate_depth(&raw.frame),
+                None => shown.and(self.history.viewed_acq()),
+            });
+        }
+        None
+    }
+
+    /// The sample rate and points per channel a live record of the MHO's own path was taken at, from its frame
+    /// (`wave::frame_rate_depth`), kept with its history entry (G-ACQ-72); None on every other path and in a
+    /// stored-reference or SIM session.
+    pub(super) fn own_record_rate_depth(&self, rec: &Record) -> Option<(f64, usize)> {
+        #[cfg(oos_board = "mho")]
+        if !self.record_mode() && self.src.mho_own() {
+            return rec.raw.as_ref().and_then(|raw| crate::wave::frame_rate_depth(&raw.frame));
+        }
+        let _ = rec;
+        None
     }
 
     /// Slot the DVM and the counter read while the mode is on.
@@ -264,6 +359,29 @@ mod tests {
 
     fn ui() -> Ui {
         crate::ui::testkit::demo_ui()
+    }
+
+    // Break it catches: the demo's caption (the top bar's layout) taken from the screen-resampled record (1.8 MSa/s,
+    // 3.60k) instead of the native frame behind it (40 MSa/s, 100k).
+    #[test]
+    fn the_demo_caption_states_the_native_frame() {
+        let mut u = ui();
+        u.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();
+        // full memory is prepared off the event thread (`acquire_display_record`)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let rec = loop {
+            if let Some(rec) = u.acquire_display_record(0.02) {
+                break rec;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(rec.ch[0].len(), 3600);
+        let acq = rec.raw.as_ref().map(|r| r.frame.acq).expect("a native frame");
+        assert_eq!(acq.1, 100_000);
+        u.last[0] = Some(rec);
+        let want = format!("{} \u{b7} {}", si_digits(acq.0, "Sa/s", 3), si_digits(acq.1 as f64, "pts", 3));
+        assert_eq!(u.acq_caption(), (want, true));
     }
 
     #[test]

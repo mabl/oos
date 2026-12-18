@@ -131,7 +131,7 @@ impl Scpi {
         } else {
             u32::try_from(self.wav_stop).map_err(|_| "waveform stop is outside the record")?
         };
-        oos_hal::mho::first_frame::check_retained_page_for(r.depth(), r.shape, &(first..end))?;
+        oos_hal::mho::first_frame::check_retained_page_for(r.depth(), r.shape(), &(first..end))?;
         crate::board::mho::retained::read(shared, r.seq, c, first..end)
     }
 

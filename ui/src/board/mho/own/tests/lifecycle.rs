@@ -131,8 +131,7 @@ fn pages_and_the_final_stop_fail_once_the_owner_ends() {
         let mut b = Board { ready: 1, ..Default::default() };
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         let (reply, result) = std::sync::mpsc::sync_channel(1);
-        let record =
-            retained::Record { seq: o.seq, slot: 0, view: o.view, shape: o.scope().shape, inputs: o.frame_settings() };
+        let record = retained::Record { seq: o.seq, slot: 0, conversion: o.conversion() };
         {
             let mut g = lock(&out);
             (g.hold, g.final_req) = (true, 1);

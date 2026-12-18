@@ -35,6 +35,11 @@ impl Scpi {
                 });
             } else if kw(last, "OFFSet") || kw(last, "POSition") {
                 if query {
+                    // On the MHO900 the reply written back is the same position: the own path's hold at the edge of a
+                    // deep record takes a binary32 whose 7 digits read back as another sample (G-ACQ-71).
+                    #[cfg(oos_board = "mho")]
+                    return t(&crate::words::e_exact(ui.m.delay));
+                    #[cfg(not(oos_board = "mho"))]
                     return t(&e(ui.m.delay as f64));
                 }
                 return self.set_arg(ui, arg, num(arg), |ui, v| ui.m.delay = v);

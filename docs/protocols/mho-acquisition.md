@@ -542,12 +542,14 @@ available, attempts both ADC and front-end supply requests and reports failures 
 
 **The identity across the hand-over.** The start resolves the unit's analog identity once, before its settings or
 the lock ([mho.md](../mho.md), "Model identity"), and reads every input's calibration with that model's
-full-bandwidth selector: 12, 14, 17 or 18. The hand-over (format 7) names the model and carries this selector,
+full-bandwidth selector: 12, 14, 17 or 18. The hand-over names the model and carries this selector,
 never the setting's effective one: at 1 MΩ an MHO984 or MHO98 acquires with 14, but the 1 GSa/s hold and its
 return need the model's own. Reading the hand-over refuses a model the own start does not take, another selector
 and inputs the model lacks. The screen's owner resolves the identity again, as the start does, and compares the
 model, the selector and the inputs with the hand-over before it reads the calibration or arms anything; a
-difference ends it with the failure cleanup. Host tests only.
+difference ends it with the failure cleanup. The hand-over (format 8) also carries the hardware code and the
+FPGA's version word as the start's first reads after PCIe gave it (`bringup::FPGA_VERSION`, 0x0004, read once).
+The screen does not read either from the board. Host tests only.
 
 **The request and its generation.** The screen publishes its request after the settings are held to what the own
 path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A
@@ -576,10 +578,34 @@ generation of its request and checks it again in the lock that publishes each fr
 frame of a batch and the stopped record behind the last; a frame of an older generation is not published, the rest
 of its batch neither, and the owner stops the capture and arms anew. A Single counts as taken only in the generation
 of its frame. The rate and depth of the latest frame count only while its generation is current; the frame itself
-stays, as does the trace drawn last. STOP itself is no new generation: an edge capture read while STOP stays held is
-published for its final request, while a pulse or Average capture read across it is not, as before. A held owner
-answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
-stopped page read are still current after it.
+stays, as does the trace drawn last. In STOP the screen states the record it holds as that record was taken (the top
+bar, `:ACQuire:SRATe?`, `:ACQuire:MDEPth?`, the system page and the depth menu), never a frame of the current generation
+the screen did not take (one queued at the STOP, a zone miss, a counted result left out), and with no record held the
+request's preview. While running the latest frame of the request is stated, but only while the request the screen
+would publish now is the one published: after a setting and before the screen's step publishes it, that frame is the
+previous request's, and the new request's preview is stated (a query 8 to 34 ms after `:ACQ:MDEP AUTO;:ACQ:TYPE HRES`
+answered the previous 5 MSa/s for 500 kSa/s, a unit, 2026-12-14; G-ACQ-73, host test only). An Average
+Single selected and cancelled over a held Normal record at 200 us/div and 10k points showed the preview, 4 MSa/s,
+for the record taken at 5 MSa/s until the next completed Single (a unit, 2026-12-13; G-ACQ-69); it keeps 5 MSa/s now
+(host test only). The
+request's preview is the record the owner takes for the request as the screen's holds leave it (also for a setting
+edited and not yet held): the owner's view of its time base, depth (Auto's prepared record, or the selector within the
+unit's memory limit the screen holds it to), position and acquisition mode in the started layout, as its frames state
+it, not the model's stock-system choice, which differs at many settings (CH1 and CH4 at 200 us/div: 4 MSa/s for
+5 MSa/s at 10k points, 400 MSa/s and 800k for Auto's 500 MSa/s and 1M; G-ACQ-70, host test only). The Acquire menu's
+alias warning takes the same preview, against the layout's ADC rate (4, 2 or 1 GSa/s for one, two or more lanes),
+and none in Peak, also Peak as the holds leave it.
+
+History keeps the rate and depth of each own-path record alongside the points drawn on the screen. It drops the
+native frame. At 200 us/div the screen can show 3600 points from a 10k record. Playback reports 10k. The depth menu
+shows the requested depth and adds the held depth when it is smaller. CLEAR, an accepted live RUN or Single, or a
+screen step that finds acquisition running ends playback. Even `:RUN;:STOP` in one line returns to the preview
+when no new record arrives (G-ACQ-72, host test only).
+
+STOP itself is no new generation: an edge capture read while STOP stays held is published for its final request,
+while a pulse or Average capture read across it is not, as before. A held owner answers a final-frame request and
+withdraws the request only if the hold and the final request it saw before a stopped page read are still current after
+it.
 
 **An explicit STOP with nothing shown.** A screen started in STOP takes its first record. An explicit STOP (the
 RUN/STOP key or `:STOP`) given while the own path shows no record is a different case: at the command the screen
@@ -682,6 +708,17 @@ With 10k points that is 2 us/div
 to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
 20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, for that setting.
+
+The screen holds its position in binary32 seconds, and the owner takes it in whole samples of the view, so the hold of
+a position beyond the record and the start's seed judge a binary32 by the position it reads back as. A binary32 does not
+reach every sample of a deep record: at 20 ms/div with 100M (2 ns a sample) the limit is ±99999.998 us, and the
+binary32 nearest it reads back as ±100000.002 us. The hold therefore takes the binary32 that reads back nearest the
+limit and within it (±99999.994 us there), the centre's side where two are as near (99999.990 us is held as
+99999.986 us, not 99999.994 us). The seed takes the binary32 that reads back as the start's position, or the nearest
+within the record where none does; the start and the hand-over refuse a position other than 0 today, so the seed of
+one is covered by host tests with synthetic starts only. `:TIMebase:OFFSet?` answers such a position with the digits
+that read back as it (`9.9999994E-02`, where the usual seven, `9.999999E-02`, are 99999.986 us), so its answer written
+back is the same request and keeps a pending Single and its `*OPC?` (the build's gap G-ACQ-71). Host tests only.
 
 **The unit's memory limit.** Below those caps a unit's profile can lower the deepest record per input: `mem.1ch`,
 `mem.2ch` and `mem.4ch` of [models.md](../models.md) section 4 (the logic analyser's keys play no part: the own path
@@ -1141,6 +1178,40 @@ design. Nothing writes these words. Clipping before gain, compression,
 Average and the record ends are not modelled. A word altered by any of
 them cannot be inverted.
 
+The own path's screen frames and stopped RAW pages convert words to volts
+through one `first_frame::Conversion` per capture. It is bound to the
+capture's shape, including the trigger source, and to its view. A pass
+builds it once for its frames and the stopped record behind them. The
+record plays back the conversion's own view. A frame is refused for a
+conversion of another shape or view. A page is refused when the record's
+shape is not the board's. Words that are not whole lane groups are
+refused. The present path builds the conversion with `Conversion::direct`:
+every input reads its words directly, with its setting and probe ratio at
+the capture. This is the existing FIR bypass and HighRes conversion, bit
+for bit.
+
+`Conversion::planned` binds a Normal plan's readouts. It refuses:
+
+- a calibration bypass;
+- a 50 Ohm input that is sampled or only uploaded;
+- an upload whose profile has no OOS design, or whose design has no taps;
+- a view that is not the plan shape's Normal view at the plan's rate;
+- a split readout on a compressed view;
+- a sampled input that is missing, off the grid, or of another scale or
+  band than the plan's;
+- a probe ratio that is not finite and positive;
+- a calibration of another physical input, scale or band, or with a gain
+  that the coupling cannot take.
+
+The waveform-gain words come from the input's own checked calibration. A
+split input is restored once per sample before the volts. Other inputs,
+unity designs and the adjacent mean keep their words. A word outside the
+design's reach refuses the whole frame or page; another input's page is
+unaffected. No group has a 1 GSa/s view (G-ACQ-49). Simulation and tests
+alone bind a group's arithmetic to its trigger input's 1 GSa/s view
+(`planned_grouped_sim`, behind `sim`). Nothing builds a planned
+conversion outside host tests. No setting, rate or bank write is offered.
+
 #### Normal FIR selection
 
 The host map returns the effective analogue triplet and vertical
@@ -1415,7 +1486,8 @@ none of it.
   programmed to zero. Retain the normal playback stop and read and decode exactly one record. Do not clear the
   accumulator, reapply configuration or play a second time between these cycles. Neither the readable bit nor
   the indices identify the accumulator's update count. The software count is conditional on qualification of
-  the exact path; it is not a hardware trigger counter. No counted cell is enabled by default.
+  the exact path; it is not a hardware trigger counter. One cell is enabled, the CH1+CH4 bench fixture of
+  G-ACQ-33 on its measured unit ([mho.md](../mho.md)); every other Single stops at its first readable record.
 - Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points). 0x1118 is the selected memory length + 56,
   which is the depth in these settings; where the two differ it is the memory length, not the depth.
 - 50 ohm changes, of the FPGA's words, only the channel's gain and offset (0x14c8 0x41d to 0x42f, 0x14d0 0xfffffc52

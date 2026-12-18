@@ -411,6 +411,12 @@ impl Ui {
         }
     }
 
+    /// The Acquire menu's depth row as shown, for the board's tests.
+    #[cfg(all(test, oos_board = "mho"))]
+    pub(crate) fn depth_shown(&self) -> String {
+        self.value_shown(Item::AcqDepth)
+    }
+
     /// Text shown in a value row; the picker retains `value` as the requested choice.
     pub(super) fn value_shown(&self, it: Item) -> String {
         if it != Item::AcqDepth {
@@ -421,13 +427,22 @@ impl Ui {
             return name.into();
         }
         // The model fallback previews the channels the board acquires, including hidden trigger sources.
-        // A live source uses its accepted acquisition depth; streaming buffers have no applied depth.
+        // A live source uses its accepted acquisition depth, the own path in STOP that of the record it holds
+        // (`held_rate_depth`); streaming buffers have no applied depth.
         let mut acquired = self.m.clone();
         let trigger = self.m.trig_channels();
         for (ch, needed) in acquired.ch.iter_mut().zip(trigger) {
             ch.on |= needed;
         }
-        let Some(depth) = self.src.applied_depth(&acquired) else { return name.into() };
+        let own = self.own_preview_depth();
+        let applied = match self.held_rate_depth() {
+            Some(held) if board().slow_mode(&acquired) == crate::board::Slow::Off => {
+                Some(held.map_or_else(|| own.unwrap_or_else(|| acquired.srate_depth().1), |(_, n)| n as u64))
+            }
+            Some(_) => None,
+            None => self.src.applied_depth(&acquired, own),
+        };
+        let Some(depth) = applied else { return name.into() };
         if depth >= want {
             return name.into();
         }

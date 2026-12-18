@@ -551,14 +551,24 @@ fn spidevs() -> String {
 
 /// PCIe host and xdma (the helper of the DHO800/DHO900, with its retries), then the first registers.
 pub(super) fn pcie() -> Result<(), String> {
+    pcie_version().map(drop)
+}
+
+/// `pcie`, giving the FPGA's version word among its first reads (`bringup::FPGA_VERSION`), read no second time.
+pub(super) fn pcie_version() -> Result<u32, String> {
     use oos_hal::dho::bus::Bus;
     let mut bar = crate::pcie::pcie_up().map_err(|e| e.to_string())?;
     let id = std::fs::read_to_string("/sys/bus/pci/devices/0000:01:00.0/device").unwrap_or_default();
     println!("bringup: PCIe endpoint 0000:01:00.0, device {}", id.trim());
+    let mut version = None;
     for (off, name) in b::FIRST_READS {
-        println!("bringup: {:#06x} {} = {:#010x}", off, name, bar.rd(off));
+        let word = bar.rd(off);
+        println!("bringup: {:#06x} {} = {:#010x}", off, name, word);
+        if off == b::FPGA_VERSION {
+            version = Some(word);
+        }
     }
-    Ok(())
+    version.ok_or_else(|| "the first reads do not hold the FPGA version".into())
 }
 
 /// The FPGA's clock meter and the ADCs through the FPGA's SPI bridge, read only (nothing is written to an ADC

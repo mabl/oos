@@ -398,6 +398,41 @@ impl Ui {
         self.stop.memory_hold
     }
 
+    /// Starting acquisition leaves playback, even if segmented recording was switched off. A record shown from it
+    /// keeps no raw frame: STOP before a record of this run has nothing of its own to read again, nor the rate and
+    /// depth kept with the history entry (G-ACQ-72).
+    fn leave_playback(&mut self) {
+        if self.history.pos.is_some() || self.seg.pos.is_some() {
+            if let Some(shown) = self.last[0].as_mut() {
+                shown.raw = None;
+            }
+        }
+        (self.history.pos, self.seg.pos) = (None, None);
+    }
+
+    /// On the MHO's own path a live RUN or Single accepted (the RUN/STOP and Single keys, `:RUN`, `:SINGle`) leaves
+    /// playback at once, not only at the step that sees the start: a STOP in the same command line comes before that
+    /// step, and the history entry's numbers would be stated again (G-ACQ-72). A stored-reference or SIM session keeps
+    /// what it shows; other paths are left as they are.
+    pub(crate) fn live_run_accepted(&mut self) {
+        #[cfg(oos_board = "mho")]
+        if self.m.run == RunState::Run && !self.record_mode() && self.src.mho_own() {
+            self.leave_playback();
+        }
+    }
+
+    /// On the MHO's own path a start no step sees as one (playback entered and left again by a RUN between two running
+    /// steps) leaves playback too (G-ACQ-72).
+    fn unseen_start_leaves_playback(&self, running: bool) -> bool {
+        #[cfg(oos_board = "mho")]
+        return running && self.history.pos.is_some() && !self.record_mode() && self.src.mho_own();
+        #[cfg(not(oos_board = "mho"))]
+        {
+            let _ = running;
+            false
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn memory_run_requested(&mut self) {
         self.stop.memory_run = true;
@@ -706,15 +741,8 @@ impl Ui {
             // the final-frame request of the next STOP, counted here so that a `*OPC?` taken with the STOP, before
             // this step sees it, waits for it (`OperationToken::Stop`)
             self.stop.final_req += 1;
-            // Starting acquisition leaves playback, even if segmented recording was switched off. A record shown from
-            // it keeps no raw frame: STOP before a record of this run has nothing of its own to read again.
-            if self.history.pos.is_some() || self.seg.pos.is_some() {
-                if let Some(shown) = self.last[0].as_mut() {
-                    shown.raw = None;
-                }
-            }
-            self.history.pos = None;
-            (self.seg.pos, self.seg.view) = (None, None);
+            self.leave_playback();
+            self.seg.view = None;
             self.seg.times.clear();
             if self.m.segments > 0 {
                 self.seg.n = 0;
@@ -723,6 +751,8 @@ impl Ui {
                     self.seg.run += 1;
                 }
             }
+        } else if self.unseen_start_leaves_playback(running) {
+            self.leave_playback();
         }
         // A live RUN ends an explicit empty STOP. Even if STOP and RUN fell between two steps, the owner may
         // have acknowledged the STOP already. Playback keeps the latch for the live screen it returns to.
@@ -1281,7 +1311,8 @@ impl Ui {
         }
         // a deep LA record is tens of MB: the history keeps the LA of short records only
         let la = rec.la.clone().filter(|l| l.words.len() <= HISTORY_LA_WORDS);
-        self.history.recs.push_back(Record { raw: None, la, ..rec.clone() });
+        let acq = self.own_record_rate_depth(&rec);
+        self.history.recs.push_back(super::records::HistoryEntry::new(Record { raw: None, la, ..rec.clone() }, acq));
         self.history.pos = None;
         self.mask_test(&rec);
         if take.deep_raw && rec.raw.as_ref().is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame)) {

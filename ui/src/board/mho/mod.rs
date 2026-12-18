@@ -44,6 +44,9 @@ pub struct Want {
     /// the sweep: AUTO (else NORMAL, also for a single), SINGLE, and the trigger's holdoff in s
     pub auto: bool,
     pub single: bool,
+    /// a Single the screen armed (SINGLE and running), not the Single sweep of a stopped screen waiting for its first
+    /// record; only such a Single can be counted (`own::average_single`)
+    pub single_armed: bool,
     pub holdoff: f64,
     /// the horizontal position: the screen's centre relative to the trigger in s (`Model::delay`), as the DHO800/DHO900
     /// take it (`hz::prep`): positive shows more after the trigger
@@ -86,12 +89,40 @@ pub struct NoGen;
 /// The argument with which `oos-mho-live` starts oos-ui after the own start (`own`).
 pub const OWN_ARG: &str = "--mho-own";
 
-/// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
-/// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
-static HELD_TSCALE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-static HELD_ACQ: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AcqMode::Normal as u8);
-/// Last accepted holdoff in the screen's units (f32 seconds).
-static HELD_HOLDOFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// What `hold_to` keeps for its next look: of the one screen of the process, of each test thread's own screen in the
+/// tests (`held`).
+struct Held {
+    /// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
+    /// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
+    tscale: std::sync::atomic::AtomicUsize,
+    acq: std::sync::atomic::AtomicU8,
+    /// Last accepted holdoff in the screen's units (f32 seconds).
+    holdoff: std::sync::atomic::AtomicU32,
+}
+
+impl Held {
+    const fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize};
+        Held {
+            tscale: AtomicUsize::new(usize::MAX),
+            acq: AtomicU8::new(AcqMode::Normal as u8),
+            holdoff: AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static HELD: Held = Held::new();
+
+fn held() -> &'static Held {
+    #[cfg(test)]
+    {
+        thread_local!(static HELD: &'static Held = Box::leak(Box::new(Held::new())));
+        HELD.with(|h| *h)
+    }
+    #[cfg(not(test))]
+    &HELD
+}
 
 /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
 const ROLL_TDIV: f64 = 0.2;
@@ -160,6 +191,7 @@ impl Board for Mho {
             la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
             auto: m.trig_mode == TrigMode::Auto,
             single: m.trig_mode == TrigMode::Single,
+            single_armed: m.trig_mode == TrigMode::Single && m.run == crate::model::RunState::Run,
             holdoff: m.holdoff as f64,
             delay: m.delay as f64,
             own_seeded: own_seeded(),
@@ -216,14 +248,14 @@ impl Board for Mho {
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
         if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
-            HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
-            HELD_ACQ.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
+            held().holdoff.store(0, std::sync::atomic::Ordering::Relaxed);
+            held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let (back, shape, channel) = own_hold(m)?;
-        HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
-        HELD_ACQ.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
+        held().holdoff.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        held().tscale.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
+        held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
                 format!("CH{} alone", channel + 1)
@@ -463,23 +495,13 @@ fn own_active() -> bool {
 /// mode entry, `own_target_with_stray` and the holdoff, from the time base, mode and holdoff held last. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
-    let test = test_own_hold_get();
-    if !own_active() && test.is_none() {
+    let Some((shape, channel)) = own_started() else {
         m.bw_held = false;
         return None;
-    }
-    let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
-    #[cfg(target_os = "linux")]
-    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(target_os = "linux"))]
-    let channel = 0;
-    #[cfg(target_os = "linux")]
-    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
-    #[cfg(not(target_os = "linux"))]
-    let mask = 1;
-    let (mask, channel) = test.unwrap_or((mask, channel));
-    let shape = own_shape(mask, channel);
-    if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let test = test_own_hold_get();
+    let last = Some(held().tscale.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
+    if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
         && shape.supports_processing(own_processing(m))
     {
         own_mode_entry(m, shape.is_pair());
@@ -499,10 +521,61 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     #[cfg(not(target_os = "linux"))]
     let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
     if let Err(why) = own_holdoff(m.holdoff as f64) {
-        m.holdoff = f32::from_bits(HELD_HOLDOFF.load(std::sync::atomic::Ordering::Relaxed));
+        m.holdoff = f32::from_bits(held().holdoff.load(std::sync::atomic::Ordering::Relaxed));
         back.push(why);
     }
     Some((back, shape, channel))
+}
+
+/// The layout the own start acquires and its first source; None where no own path acquires.
+fn own_started() -> Option<(oos_hal::mho::first_frame::AcquisitionShape, usize)> {
+    let test = test_own_hold_get();
+    if !own_active() && test.is_none() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let channel = 0;
+    #[cfg(target_os = "linux")]
+    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    #[cfg(not(target_os = "linux"))]
+    let mask = 1;
+    let (mask, channel) = test.unwrap_or((mask, channel));
+    Some((own_shape(mask, channel), channel))
+}
+
+/// What the own path takes for a request it has no record of yet (`own_preview`): the record's rate in Sa/s and depth,
+/// and the frequency above which a signal aliases in it (half the rate, while the rate is below the layout's ADC rate
+/// and the mode decimates; None in Peak, whose min/max see every sample).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OwnPreview {
+    pub rate: f64,
+    pub depth: u64,
+    pub alias_above: Option<f64>,
+}
+
+/// The record the own path takes for the request `m` gives once the screen's holds have run (`own_held_want`, also
+/// for an edit the step has not held yet): the owner's view of it (`own::preview`) in the started layout, within the
+/// unit's memory limit. None where no own path acquires, before the screen holds the start's settings (the owner arms
+/// nothing then), and for a request the owner refuses.
+pub(crate) fn own_preview(m: &Model) -> Option<OwnPreview> {
+    let (shape, _) = own_started()?;
+    #[cfg(target_os = "linux")]
+    {
+        let v = own::preview(shape, &own_held_want(m), own_ceiling(shape))?;
+        let decimated = !v.peak() && v.rate < shape.lane_mode().max_rate();
+        Some(OwnPreview {
+            rate: v.rate as f64,
+            depth: u64::from(v.depth),
+            alias_above: decimated.then_some(v.rate as f64 / 2.0),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (m, shape);
+        None
+    }
 }
 
 /// The request `m` gives once the screen's holds have run (`own_hold` on a copy): what an edit of a running Single
@@ -622,8 +695,15 @@ fn take_board_lock() -> Result<oos_hal::mho::lock::Lock, String> {
 /// (`first_frame::Book::offset_limits`).
 pub(super) type OffsetLimits = [Vec<(i64, Option<i64>)>; 2];
 
-/// The screen at the horizontal setting `h`: its time base's step, its depth's entry of the menu and its position.
-pub(super) fn set_horizontal(m: &mut Model, h: &oos_hal::mho::first_frame::Horizontal) {
+/// The screen at the horizontal setting `h` of `shape`: its time base's step, its depth's entry of the menu and its
+/// position, as the binary32 seconds that read back as `h`'s position or, where none does, the nearest within the
+/// record (`screen_delay`); a setting `shape` does not cover keeps the nearest
+/// binary32, for the screen's holds to judge.
+pub(super) fn set_horizontal(
+    m: &mut Model,
+    h: &oos_hal::mho::first_frame::Horizontal,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+) {
     use oos_hal::mho::first_frame as ff;
     if let Some(i) = crate::model::tscales().iter().position(|&t| ff::timebase_key(t as f64) == Some(h.timebase_fs)) {
         m.tscale = i;
@@ -631,7 +711,10 @@ pub(super) fn set_horizontal(m: &mut Model, h: &oos_hal::mho::first_frame::Horiz
     if let Some(i) = crate::model::mdepths().iter().position(|d| d.1 == h.depth as u64) {
         m.mdepth = i;
     }
-    m.delay = (h.delay_fs as f64 / 1e15) as f32;
+    m.delay = match shape.view(h, ff::Processing::Normal) {
+        Ok(v) => screen_delay(h.delay_fs, v.dt, v.delay_limit()),
+        Err(_) => (h.delay_fs as f64 / 1e15) as f32,
+    };
 }
 
 /// `delay_fs` to the nearest whole multiple of `dt` (half away from 0; a `dt` below 1 taken as 1), saturated: the
@@ -640,6 +723,49 @@ pub(super) fn whole_samples(delay_fs: i64, dt: i64) -> i64 {
     let (d, t) = (delay_fs as i128, dt.max(1) as i128);
     let n = (d.abs() + t / 2) / t * d.signum();
     (n * t).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// The position the own path takes from the screen's binary32 seconds `delay`: its femtoseconds as the request reads
+/// them (`Want::delay`, binary64 of the binary32), in whole sample periods of `dt` (`whole_samples`).
+fn screen_position(delay: f32, dt: i64) -> i64 {
+    whole_samples((f64::from(delay) * 1e15).round() as i64, dt)
+}
+
+/// The screen's binary32 seconds for the position `delay_fs` in a record of sample period `dt` whose positions lie
+/// within ±`limit` (`View::delay_limit`). Binary32 seconds do not reach every sample of a deep record, and the one
+/// nearest a whole-sample position can round to the next sample outward (20 ms/div, 100M: 99999.998 us is nearest
+/// 0.1000000015 s, read as 100000.002 us). So: the whole-sample position of `delay_fs` within ±`limit`; the binary32
+/// nearest it where that reads back as it; otherwise, of the two adjacent binary32 around it, the one that reads back
+/// within ±`limit` nearest it, the centre's side on a tie.
+pub(super) fn screen_delay(delay_fs: i64, dt: i64, limit: i64) -> f32 {
+    let limit = limit.max(0);
+    let target = whole_samples(delay_fs, dt).clamp(-limit, limit);
+    let at = |x: f32| screen_position(x, dt);
+    let nearest = (target as f64 / 1e15) as f32;
+    let (below, above) = match at(nearest).cmp(&target) {
+        std::cmp::Ordering::Equal => return nearest,
+        // The position is monotonic in the seconds: step to the first binary32 on the target's other side.
+        std::cmp::Ordering::Less => {
+            let mut above = nearest.next_up();
+            while at(above) < target {
+                above = above.next_up();
+            }
+            (above.next_down(), above)
+        }
+        std::cmp::Ordering::Greater => {
+            let mut below = nearest.next_down();
+            while at(below) > target {
+                below = below.next_down();
+            }
+            (below, below.next_up())
+        }
+    };
+    [below, above]
+        .into_iter()
+        .filter(|&x| at(x).abs() <= limit)
+        .min_by_key(|&x| ((at(x) - target).unsigned_abs(), at(x).unsigned_abs()))
+        // Two adjacent binary32 cannot both read back outside ±`limit` on either side of a target within it.
+        .unwrap_or(0.0)
 }
 
 /// The screen's CH4 at the scale `nv` (nV/div at the input): the 1-2-5 step at or below it and the fine factor to it,
@@ -673,7 +799,7 @@ fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str>
     own_target_from(m, [limits, None], None, 3, false)
 }
 
-/// `own_target` with the step `last` the screen's time base held before (`HELD_TSCALE`): a step not covered moves on
+/// `own_target` with the step `last` the screen's time base held before (`Held::tscale`): a step not covered moves on
 /// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
 /// the nearest covered one.
 #[cfg(test)]
@@ -858,9 +984,9 @@ fn own_target_within(
     hold_inputs(m, limits, active, high, &mut pin);
     if let Some(v) = at(m.tscale) {
         let limit = v.delay_limit();
-        let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
+        let delay = screen_position(m.delay, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
-            m.delay = (limit as f64 / 1e15) as f32 * m.delay.signum();
+            m.delay = screen_delay(delay, v.dt, limit);
         }
     }
     let processing = own_processing(m);

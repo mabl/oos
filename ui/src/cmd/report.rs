@@ -96,7 +96,7 @@ pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
         sys.push(format!("/oos free {} of {} kB", free / 1024, total / 1024));
     }
     r.add("system", "System", sys);
-    let (rate, depth) = ui.src.rate_depth(&ui.m);
+    let (rate, depth) = ui.shown_rate_depth();
     let mut state = vec![
         format!("source {} run {:?} status {:?}", ui.src.name(), ui.m.run, ui.m.status),
         format!("channels on {}, sample rate {:.4e} Sa/s, record {} pts", ui.m.n_on(), rate, depth),

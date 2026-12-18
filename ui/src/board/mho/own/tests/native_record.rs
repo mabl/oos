@@ -10,6 +10,10 @@ use super::*;
 use crate::model::{mdepths, tscales, AcqMode, RunState, TrigMode, WaveId, VSCALES};
 use crate::scpi::Scpi;
 use crate::ui::{testkit, Ui};
+use oos_hal::mho::fir::{
+    plan::{NormalPlan, PairPhase, Settings as PlanSettings},
+    selection::{Impedance, InputSetting, Model, Request},
+};
 use std::sync::atomic::AtomicBool;
 
 /// The code a page read gives for sample `n` of the record of wire lane `lane`.
@@ -23,6 +27,8 @@ struct Pages {
     lanes: usize,
     start: u32,
     reads: usize,
+    /// a record sample answered with word 0 on every lane
+    zero: Option<u32>,
 }
 
 impl Bus for Pages {
@@ -60,11 +66,36 @@ impl ff::Io for Pages {
         let mut out = vec![0u8; 16];
         for i in 0..points as u32 {
             for lane in 0..self.lanes {
-                out.extend(code(lane, self.start + i).to_le_bytes());
+                let word = if self.zero == Some(self.start + i) { 0 } else { code(lane, self.start + i) };
+                out.extend(word.to_le_bytes());
             }
         }
         Ok(out)
     }
+}
+
+/// What `ask` gives while the stopped owner `o` serves page reads beside it from `pages`, and the playbacks it made.
+fn serving<T>(o: &mut Own, out: &HwShared, mut pages: Pages, ask: impl FnOnce() -> T) -> (T, usize) {
+    pages.lanes = o.scope().lanes() as usize;
+    let done = AtomicBool::new(false);
+    let answers = std::thread::scope(|s| {
+        let pages = &mut pages;
+        let done = &done;
+        s.spawn(move || {
+            if lock(out).mho_raw.owner.ended() {
+                assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::End);
+                return;
+            }
+            while !done.load(Ordering::Acquire) {
+                assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::Held);
+                std::thread::yield_now();
+            }
+        });
+        let answers = ask();
+        done.store(true, Ordering::Release);
+        answers
+    });
+    (answers, pages.reads)
 }
 
 fn step_index(values: &[f32], value: f32) -> usize {
@@ -72,7 +103,7 @@ fn step_index(values: &[f32], value: f32) -> usize {
 }
 
 /// The owner on the inputs of `mask`, triggered by the lowest of them, each with its own calibration.
-fn owner(mask: u32) -> Own {
+pub(super) fn owner(mask: u32) -> Own {
     let mut o = own();
     let primary = ff::AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
     let shape = ff::AcquisitionShape::from_mask(mask, primary).unwrap();
@@ -175,30 +206,9 @@ impl Bench {
 
     /// `lines` answered one after the other while the stopped owner serves page reads beside them.
     fn read_lines(&mut self, lines: &[String]) -> (Vec<String>, usize) {
-        let mut pages = Pages { lanes: self.o.scope().lanes() as usize, ..Default::default() };
-        let done = AtomicBool::new(false);
-        let (o, out) = (&mut self.o, &self.out);
-        let answers = std::thread::scope(|s| {
-            let pages = &mut pages;
-            let done = &done;
-            s.spawn(move || {
-                if lock(out).mho_raw.owner.ended() {
-                    assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::End);
-                    return;
-                }
-                while !done.load(Ordering::Acquire) {
-                    assert_eq!(o.pass(pages, out, &mut ok).unwrap(), Pass::Held);
-                    std::thread::yield_now();
-                }
-            });
-            let answers = lines
-                .iter()
-                .map(|line| testkit::q(&mut self.scpi, &mut self.ui, &self.cv, line).trim().to_owned())
-                .collect();
-            done.store(true, Ordering::Release);
-            answers
-        });
-        (answers, pages.reads)
+        let (scpi, ui, cv) = (&mut self.scpi, &mut self.ui, &self.cv);
+        let ask = || lines.iter().map(|line| testkit::q(scpi, ui, cv, line).trim().to_owned()).collect();
+        serving(&mut self.o, &self.out, Pages::default(), ask)
     }
 
     /// The answer to `line` as bytes, a block's payload without its header.
@@ -220,8 +230,8 @@ impl Bench {
 
     /// The volts of `channel`'s native samples `first..=last` (1-based) as the capture's settings give them.
     fn expected(&self, record: retained::Record, channel: usize, first: u32, last: u32) -> Vec<f32> {
-        let (s, probe) = record.inputs[channel].unwrap();
-        let lane = record.shape.wire_lane(ff::AnalogChannel::from_index(channel).unwrap()).unwrap();
+        let (s, probe) = record.input(channel).unwrap();
+        let lane = record.shape().wire_lane(ff::AnalogChannel::from_index(channel).unwrap()).unwrap();
         let codes: Vec<u16> = (first - 1..last).map(|n| code(lane, n)).collect();
         let volts = ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
         volts.into_iter().map(|v| v * probe as f32).collect()
@@ -281,7 +291,7 @@ fn the_owner_and_the_screen_agree_which_frames_are_the_whole_record() {
                     assert_eq!(retained::whole(&f), whole, "{case}");
                     o.view = v;
                     let playback = matches!(processing, ff::Processing::Normal | ff::Processing::Peak);
-                    assert_eq!(o.retained(1, 0).is_some(), !whole && playback, "{case}");
+                    assert_eq!(o.retained(1, 0, o.conversion()).is_some(), !whole && playback, "{case}");
                     seen[usize::from(v.memory_start != 0) + 2 * usize::from(v.compression != 1)] += 1;
                 }
             }
@@ -352,7 +362,7 @@ fn a_windowed_record_is_read_from_the_retained_record() {
     let v = b.o.view;
     assert_eq!((v.memory_start, v.memory_length, v.compression), (2500, 5000, 1));
     let record = lock(&b.out).mho_raw.record.expect("a window keeps the record");
-    assert_eq!(record.view, v);
+    assert_eq!(record.view(), v);
     let ch = FIXTURE_CHANNEL;
     for mode in ["RAW", "MAX"] {
         b.q(":WAV:STAR 1;:WAV:STOP 10000");
@@ -597,4 +607,228 @@ fn a_stopped_record_keeps_its_settings_and_a_stale_one_is_unavailable() {
     lock(&b.out).mho_raw.owner = retained::Owner::Ready;
     b.ui.m.run = RunState::Run;
     stale(&mut b, "RUN");
+}
+
+/// The uncompressed 1 GSa/s Normal view of one input at 10 us/div: its whole 100k record.
+fn view_1g(o: &Own) -> ff::View {
+    let h = ff::Horizontal { timebase_fs: 10_000_000_000, depth: 100_000, delay_fs: 0 };
+    let v = ff::AcquisitionShape::Single(o.primary).view(&h, ff::Processing::Normal).unwrap();
+    assert_eq!((v.rate, v.compression), (ff::SINGLE_HIGH_RATE, 1));
+    v
+}
+
+/// The held Normal FIR plan on an MHO934 at 1 GSa/s of the owner's capture shape `shape`, each captured input at its
+/// scale and band (an input not captured at 50 mV/div, Full).
+fn held_plan(o: &Own, shape: ff::AcquisitionShape) -> NormalPlan {
+    let input = |c: usize| {
+        let ch = ff::AnalogChannel::from_index(c).unwrap();
+        let v = shape.wire_lane(ch).map_or(ff::FIRST, |_| o.channel_state(c).0.vertical);
+        InputSetting {
+            input: ch,
+            impedance: Impedance::OneMegohm,
+            request: if v.band == ff::Band::Limit20 { Request::Limit20 } else { Request::Full },
+            scale_nv: v.scale_nv,
+            hardware_code: Some(3),
+        }
+    };
+    let settings = PlanSettings {
+        model: Model::Mho934,
+        shape,
+        processing: ff::Processing::Normal,
+        rate: ff::SINGLE_HIGH_RATE,
+        inputs: std::array::from_fn(input),
+        calibration_bypass: false,
+    };
+    NormalPlan::new(settings, PairPhase::First).unwrap()
+}
+
+/// The owner's calibration of input `c`.
+fn cal_of(o: &Own, c: usize) -> &ff::Cal {
+    o.others[c].as_ref().map_or(&o.cal, |x| &x.cal)
+}
+
+/// The held conversion of `plan` on `view` with each captured input's own setting, probe ratio and calibration: the
+/// checked binding for one input, its simulation seam for a group.
+fn held(o: &Own, plan: &NormalPlan, view: &ff::View) -> Result<ff::Conversion, ff::ConversionError> {
+    let shape = plan.settings().shape;
+    let inputs = std::array::from_fn(|c| {
+        let ch = ff::AnalogChannel::from_index(c).unwrap();
+        shape.wire_lane(ch).map(|_| (o.channel_state(c).0, o.channel_state(c).1, cal_of(o, c)))
+    });
+    if shape.lanes() == 1 {
+        ff::Conversion::planned(plan, view, inputs)
+    } else {
+        ff::Conversion::planned_grouped_sim(plan, view, inputs)
+    }
+}
+
+/// The unity path's word for a split input's neutral word, from its written bank words: `32 G + O + floor(h G /
+/// (64 p))`, `h` the word less 32768 and `p` the taps' numerator, saturated; the floor by hand.
+fn reference(o: &Own, plan: &NormalPlan, ch: ff::AnalogChannel, word: u16) -> u16 {
+    let s = o.channel_state(ch.index()).0;
+    let w = ff::wpu_of(cal_of(o, ch.index()).record.gain, s.vertical.coupling, s.offset_nv, s.vertical.scale_nv);
+    if plan.split_readout(ch, &w).is_none() {
+        return word;
+    }
+    let design = plan.input(ch).second_pass.and_then(|p| p.candidate()).unwrap().design;
+    let p = i64::from(design.scaling().unwrap().numerator());
+    let (g, offset) = (i64::from(w.gain_word), i64::from(w.offset_word as i32));
+    let t = (i64::from(word) - 32_768) * g;
+    let floor = if t < 0 && t % (64 * p) != 0 { t / (64 * p) - 1 } else { t / (64 * p) };
+    (32 * g + offset + floor).clamp(0, 65_535) as u16
+}
+
+/// The wire words of the record's samples `range` as the page board answers them, or each lane's reference word.
+fn record_wire(o: &Own, range: std::ops::Range<u32>, to: Option<&NormalPlan>) -> Vec<u16> {
+    let shape = o.scope().shape;
+    let mut out = Vec::new();
+    for n in range {
+        for lane in 0..shape.lanes() as usize {
+            let word = code(lane, n);
+            out.push(match (to, shape.physical_input(lane)) {
+                (Some(plan), Some(ch)) => reference(o, plan, ch, word),
+                _ => word,
+            });
+        }
+    }
+    out
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Every consumer's part of a frame, compared bit for bit.
+fn same_frame(a: &Frame, b: &Frame, case: &str) {
+    for c in 0..4 {
+        assert_eq!(bits(&a.ch[c]), bits(&b.ch[c]), "{case} CH{}", c + 1);
+        let stats = |f: &Frame| (f.basic[c].valid, f.basic[c].values.map(f64::to_bits));
+        assert_eq!(stats(a), stats(b), "{case} CH{}: basic statistics", c + 1);
+        assert_eq!((a.range[c], a.own_scale[c]), (b.range[c], b.own_scale[c]), "{case} CH{}", c + 1);
+    }
+    assert_eq!((a.dt, a.pre, a.nominal_ti, a.acq, a.hw_peak), (b.dt, b.pre, b.nominal_ti, b.acq, b.hw_peak), "{case}");
+}
+
+fn wire_frame(codes: Vec<u16>) -> ff::Frame {
+    ff::Frame { prefix: [0; 16], codes }
+}
+
+/// The planned frame of the record's first `depth` samples, checked against the present frame of their reference
+/// words; whether each captured input was restored.
+fn held_frame(b: &Bench, plan: &NormalPlan, planned: &ff::Conversion, case: &str) -> (Frame, [bool; 4]) {
+    let depth = b.o.view.depth;
+    let frame = b.o.frame_of(&wire_frame(record_wire(&b.o, 0..depth, None)), planned).unwrap();
+    let reference = wire_frame(record_wire(&b.o, 0..depth, Some(plan)));
+    same_frame(&frame, &b.o.screen_frame(&reference).unwrap(), case);
+    let unrestored = b.o.screen_frame(&wire_frame(record_wire(&b.o, 0..depth, None))).unwrap();
+    let restored = std::array::from_fn(|c| bits(&frame.ch[c]) != bits(&unrestored.ch[c]));
+    (frame, restored)
+}
+
+/// The held conversion refuses a frame with a word out of reach, or of words that are not whole lane groups, and a
+/// capture of another view of the owner.
+fn held_refusals(b: &mut Bench, planned: &ff::Conversion, views: [ff::View; 2]) {
+    let shape = b.o.scope().shape;
+    let mut bad = record_wire(&b.o, 0..16, None);
+    bad[7 * shape.lanes() as usize + shape.wire_lane(ff::AnalogChannel::Ch4).unwrap()] = 0;
+    let unreadable = Err(ff::ConversionError::Unreadable(ff::AnalogChannel::Ch4, 7));
+    assert_eq!(b.o.frame_of(&wire_frame(bad), planned).map(|_| ()), unreadable);
+    if shape.lanes() > 1 {
+        let short = wire_frame(record_wire(&b.o, 0..16, None)[..7].to_vec());
+        assert_eq!(b.o.frame_of(&short, planned).map(|_| ()), Err(ff::ConversionError::Length(7)));
+    }
+    for v in views {
+        b.o.view = v;
+        let words = wire_frame(record_wire(&b.o, 0..16, None));
+        assert_eq!(b.o.frame_of(&words, planned).map(|_| ()), Err(ff::ConversionError::Stale), "{v:?}");
+        assert!(b.o.screen_frame(&words).is_ok());
+    }
+}
+
+// Break it catches: a split input's words converted without restoration or restored twice, the screen's frame and
+// the stopped record's page of the same samples converted differently, a refused word answered with a partial frame
+// or page, or the held conversion used for a capture of another view (5 MSa/s, Peak). The owner captures CH4 at
+// 1 GSa/s as it admits it (20 MHz); the test then gives it a Full setting with its calibration, which the owner does
+// not admit at this rate, so that the held plan uploads the ordinary 350 MHz split design.
+#[test]
+fn a_held_split_readout_reaches_frames_and_pages_as_its_reference_words() {
+    let mut b = Bench::new(FIXTURE_MASK, 1e-6, 10_000, AcqMode::Normal, |_| {});
+    valid_stray(&mut b.o);
+    b.arm();
+    b.take(Board { mask: Some(FIXTURE_MASK), ready: 1, ..Default::default() });
+    assert_eq!((b.o.view.rate, b.o.settings.vertical.band), (ff::SINGLE_HIGH_RATE, ff::Band::Limit20));
+    assert!(lock(&b.out).mho_raw.record.is_none(), "a whole record is read from its frame");
+    b.o.settings.vertical.band = ff::Band::Full;
+    b.o.cal = b.o.book.cal(&b.o.settings.vertical).unwrap();
+    let shape = b.o.scope().shape;
+    let plan = held_plan(&b.o, shape);
+    let planned = held(&b.o, &plan, &b.o.view).unwrap();
+    let (frame, restored) = held_frame(&b, &plan, &planned, "CH4");
+    assert_eq!(restored, [false, false, false, true]);
+    let record = retained::Record { seq: lock(&b.out).frame.seq, slot: 0, conversion: planned };
+    assert_eq!(record.view(), b.o.view, "a record plays back the view of its own conversion");
+    lock(&b.out).mho_raw.record = Some(record);
+    let (out, depth) = (b.out.clone(), b.o.view.depth);
+    let page = |range: std::ops::Range<u32>| retained::read(&out, record.seq, FIXTURE_CHANNEL, range);
+    let (pages, reads) = serving(&mut b.o, &b.out, Pages::default(), || [page(0..depth), page(4_000..4_100)]);
+    assert_eq!(reads, 2);
+    let [whole, part] = pages.map(Result::unwrap);
+    assert_eq!(bits(&whole), bits(&frame.ch[FIXTURE_CHANNEL]), "the whole record's page is the frame");
+    assert_eq!(bits(&part), bits(&frame.ch[FIXTURE_CHANNEL][4_000..4_100]));
+    let zero = Pages { zero: Some(4_007), ..Default::default() };
+    let (refused, _) = serving(&mut b.o, &b.out, zero, || page(4_000..4_100));
+    assert!(refused.unwrap_err().contains("outside its split readout's reach"), "no page");
+    let (out, seq) = (b.out.clone(), record.seq);
+    let (other, reads) = serving(&mut b.o, &b.out, Pages::default(), || retained::read(&out, seq, 0, 0..8));
+    assert_eq!((other, reads), (Err("the stopped record has changed".into()), 0), "CH1 was not captured");
+    let low = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+    let peak = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Peak).unwrap();
+    held_refusals(&mut b, &planned, [low, peak]);
+}
+
+// Break it catches: the same for groups, a split input read with another input's bank words or lane (a pair's order,
+// a sparse quad's empty slot), or a unity or adjacent-mean input restored. No group is admitted at 1 GSa/s, so the
+// held plan binds through the simulation seam to the trigger input's 1 GSa/s view, and only frames are converted:
+// the board's session cannot play back a view it did not capture.
+#[test]
+fn a_held_split_readout_of_a_group_reaches_its_frames_as_its_reference_words() {
+    for mask in [PAIR_MASK, 0b1101] {
+        let mut b = Bench::new(mask, 10e-6, 10_000, AcqMode::Normal, |m| m.ch[2].bw = crate::model::BW_20M);
+        b.arm();
+        b.take(Board { mask: Some(mask), ready: 1, ..Default::default() });
+        let captured = b.o.view;
+        let shape = b.o.scope().shape;
+        b.o.view = view_1g(&b.o);
+        let plan = held_plan(&b.o, shape);
+        assert_eq!(held(&b.o, &plan, &captured).map(|_| ()), Err(ff::ConversionError::View), "{mask:#x}");
+        let planned = held(&b.o, &plan, &b.o.view).unwrap();
+        let (_, restored) = held_frame(&b, &plan, &planned, &format!("{mask:#x}"));
+        let want = std::array::from_fn(|c| mask & (1 << c) != 0 && c != 2);
+        assert_eq!(restored, want, "{mask:#x}: CH3 is the adjacent mean");
+        // A group has no Peak view: its capture's view and another rate's.
+        let other = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+        held_refusals(&mut b, &planned, [captured, other]);
+    }
+}
+
+// Break it catches: a held conversion kept across a trigger change (another source of the same inputs), so that a
+// frame or page of the new capture is read through the old capture's binding.
+#[test]
+fn a_held_readout_of_another_trigger_source_is_refused() {
+    let mut b = Bench::single(PAIR_MASK, 10e-6, 10_000, AcqMode::Normal);
+    let captured = lock(&b.out).mho_raw.record.unwrap();
+    let source = [ff::AnalogChannel::Ch1, ff::AnalogChannel::Ch4].into_iter().find(|&ch| ch != b.o.primary);
+    let other = captured.shape().with_trigger(source.unwrap()).unwrap();
+    b.o.view = view_1g(&b.o);
+    let stale = held(&b.o, &held_plan(&b.o, other), &b.o.view).unwrap();
+    assert_eq!(stale.shape(), other);
+    let wire = wire_frame(record_wire(&b.o, 0..8, None));
+    assert_eq!(b.o.frame_of(&wire, &stale).map(|_| ()), Err(ff::ConversionError::Stale));
+    let current = held(&b.o, &held_plan(&b.o, captured.shape()), &b.o.view).unwrap();
+    assert!(b.o.frame_of(&wire, &current).is_ok());
+    lock(&b.out).mho_raw.record = Some(retained::Record { conversion: stale, ..captured });
+    let out = b.out.clone();
+    let page = || retained::read(&out, captured.seq, FIXTURE_CHANNEL, 0..8);
+    let (refused, reads) = serving(&mut b.o, &b.out, Pages::default(), page);
+    assert_eq!((refused, reads), (Err("the stopped record has changed".into()), 0));
 }

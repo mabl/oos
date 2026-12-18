@@ -76,6 +76,17 @@ impl Scpi {
                 }
             }
         }
+        // what the top bar shows (`Ui::shown_rate_depth`): the live hardware record, in STOP the record held, not the
+        // model's stock-system choice for Auto
+        if query && nodes.len() == 2 && kw(nodes[0], "ACQuire") {
+            let (sr, depth) = ui.shown_rate_depth();
+            if kw(nodes[1], "SRATe") {
+                return t(&e(sr));
+            }
+            if kw(nodes[1], "MDEPth") {
+                return t(&e(depth as f64));
+            }
+        }
         // a value `model_cmd` refused queued its error and set nothing, so nothing is marked changed
         let errors = self.error_serial;
         #[cfg(oos_board = "mho")]
@@ -86,6 +97,9 @@ impl Scpi {
                 #[cfg(oos_board = "mho")]
                 if nodes.len() == 1 && kw(nodes[0], "STOP") {
                     ui.own_stop(was_running);
+                }
+                if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) {
+                    ui.live_run_accepted();
                 }
                 #[cfg(any(target_os = "linux", test))]
                 if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) && ui.m.run == RunState::Run {
@@ -218,6 +232,9 @@ impl Scpi {
                 None
             };
             if command.is_some_and(|command| ui.mixed_bus_command(command)) {
+                if command != Some(0) {
+                    ui.live_run_accepted();
+                }
                 #[cfg(any(target_os = "linux", test))]
                 if command != Some(0) && ui.m.run == RunState::Run {
                     ui.memory_run_requested();
@@ -1056,6 +1073,9 @@ impl Scpi {
         arg: &str,
     ) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
+        // only the MHO's High res profile reads the source here
+        #[cfg(not(oos_board = "mho"))]
+        let _ = src;
         // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the
         // own path (the demo, a replay) and outside High res
         #[cfg(oos_board = "mho")]
@@ -1158,20 +1178,6 @@ impl Scpi {
                 _ => return None,
             }
             return Some(None);
-        }
-        if kw(n0, "ACQuire") && nodes.len() == 2 {
-            let n1 = nodes[1];
-            if query {
-                // what the top bar shows: the live hardware record, not the model's stock-system choice for Auto
-                let (sr, depth) = src.rate_depth(m);
-                if kw(n1, "SRATe") {
-                    return Some(t(&e(sr)));
-                }
-                if kw(n1, "MDEPth") {
-                    return Some(t(&e(depth as f64)));
-                }
-            }
-            return None;
         }
         None
     }
