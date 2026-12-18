@@ -601,8 +601,9 @@ fn a_cancelled_counted_single_states_the_held_record_as_taken() {
         assert_eq!(screen.lit(), (0, 0), "panel={panel}: cleared");
         screen.edit(":TIM:SCAL 1e-4");
         let h = ff::Horizontal { timebase_fs: 100_000_000_000, depth: 10_000, delay_fs: 0 };
-        let v =
-            crate::board::mho::own_shape(FIXTURE_MASK, FIXTURE_CHANNEL).view(&h, ff::Processing::Average(64)).unwrap();
+        let v = crate::board::mho::own_shape(FIXTURE_MASK, FIXTURE_CHANNEL)
+            .view(&h, ff::Processing::Average(64), ff::RateCells::STANDARD)
+            .unwrap();
         let own = (v.rate as f64, u64::from(v.depth));
         assert_ne!(own, taken);
         assert_ne!(own, screen.ui.m.srate_depth(), "the model's preview differs from the owner's record");
@@ -711,7 +712,10 @@ fn stop_states_the_record_held_not_a_frame_the_screen_did_not_take() {
 fn owners_view(out: &HwShared, shape: ff::AcquisitionShape) -> ff::View {
     let g = lock(out);
     let w = requested(&g, shape).expect("a published request").vertical.unwrap();
-    shape.view(&requested_horizontal(shape, &w).unwrap(), w.processing).unwrap()
+    {
+        let cells = cells_of(crate::board::mho::stray_ready(), &w);
+        shape.view(&requested_horizontal(shape, &w, cells).unwrap(), w.processing, cells).unwrap()
+    }
 }
 
 /// What the screen states for `v` as a preview: its rate and depth, and the

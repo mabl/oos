@@ -46,7 +46,8 @@ FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
 RUN=$tmp/oos-mho-start.run
 USAGE="usage: oos-mho-live --own [--channel LIST --scale-mv MV --offset-mv MV --level-mv MV --timebase-ns NS --depth N] | --boot | off"
 # the own start's RESULT line at the setting it was asked for (own_result MV NS N CH: whole mV/div,
-# ns/div, points and channel number, checked); the time base and depth as the start names them (200 us/div, 10k)
+# ns/div, points and channel number, checked); the time base and depth as the start names them (200 us/div, 10k), and
+# the rate it took, whichever (500 MSa/s where the 1 GSa/s cell's Stray file is refused: the line says so)
 own_result() {
 	if [ $(($2 % 1000000000)) -eq 0 ]; then t="$(($2 / 1000000000)) s"
 	elif [ $(($2 % 1000000)) -eq 0 ]; then t="$(($2 / 1000000)) ms"
@@ -57,7 +58,7 @@ own_result() {
 	else d=$3; fi
 	inputs=$(printf '%s' "$4" | sed 's/,/\\+CH/g')
 	case "$4" in *,*) points=points/channel;; *) points=points;; esac
-	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s %s, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$inputs" "$1" "$t" "$d" "$points" "$5"
+	printf '^RESULT: acquiring CH%s at 1 MOhm, DC, %s mV/div, %s/div, %s %s, [0-9]+(\\.[0-9]+)? [kMG]?Sa/s, edge trigger on CH%s \\(own start [0-9a-f]{16}\\)$' "$inputs" "$1" "$t" "$d" "$points" "$5"
 }
 
 # oos-ui runs under rcS's supervisor (oos-ui-loop), which starts it again 2 s after it ended, with the arguments in

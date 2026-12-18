@@ -1560,6 +1560,12 @@ impl Scope {
         self.with(io, |s| s.read(range, points))
     }
 
+    /// The rate cells a start took (`RateCells`): the 1 GSa/s cell where it set the high-rate control, which it does
+    /// only with the input's Stray table.
+    pub fn start_cells(&self) -> RateCells {
+        RateCells::when(start::stray::high_control(self.fpga.adjust), true, Processing::Normal)
+    }
+
     /// Whether these shadows are those of a stopped first target with its rising edge, as the start hands them over
     /// (`handover::parse`), each field the start owns compared alone and every other bit of its word not looked at:
     /// the SCU's run request clear (`SCU_RUN`, as the stop leaves it), the capture mask the channel's alone, engine A's
@@ -1868,7 +1874,8 @@ fn configure_first_target<I: Io>(
     let adc = cal.single_adc(channel)?;
     seq.s.shape = AcquisitionShape::Single(channel);
     seq.r.channel = channel;
-    let v = view(h)?;
+    // the 1 GSa/s cell only with the Stray table to apply it
+    let v = view_at(h, LaneMode::Single, Processing::Normal, RateCells { high: table.is_some() })?;
     check_start(cal, settings)?;
     let stray = single_stray(&v, channel, settings.vertical, table)?;
     let w = wpu(cal.record.gain);

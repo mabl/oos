@@ -15,7 +15,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
 LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
 LOOP = os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-ui-loop")
-OWN_TB = "RESULT: acquiring CH1 at 1 MOhm, DC, %d mV/div, %s, %s points, edge trigger on CH1 (own start %016x)"
+OWN_TB = "RESULT: acquiring CH1 at 1 MOhm, DC, %d mV/div, %s, %s points, 5 MSa/s, edge trigger on CH1 (own start %016x)"
 OWN_AT = OWN_TB.replace("%s, %s", "200 us/div, 10k", 1)
 OWN = OWN_AT.replace("%d", "50", 1)
 NOT_AN_OPTION = "a word that is not --channel LIST, --scale-mv MV, --offset-mv MV, --level-mv MV, --timebase-ns NS or --depth N"
@@ -329,7 +329,7 @@ class MhoLive(Base):
 
     def test_pair_start_hands_over_only_a_pair_result(self):
         pair = (OWN % 1).replace("acquiring CH1", "acquiring CH1+CH4").replace(
-            "points, edge trigger on CH1", "points/channel, edge trigger on CH1"
+            "points, 5 MSa/s, edge trigger on CH1", "points/channel, 5 MSa/s, edge trigger on CH1"
         )
         command = "mho-start --own --channel 1,4"
         r, calls = self.live("--own", "--channel", "1,4", result=pair)
@@ -359,7 +359,7 @@ class MhoLive(Base):
             first = channels[0]
             group = "+".join("CH" + ch for ch in channels.split(","))
             expected = (OWN % 1).replace("acquiring CH1", f"acquiring {group}").replace(
-                "points, edge trigger on CH1", f"points/channel, edge trigger on CH{first}"
+                "points, 5 MSa/s, edge trigger on CH1", f"points/channel, 5 MSa/s, edge trigger on CH{first}"
             )
             cmd = f"mho-start --own --channel {channels}"
             with self.subTest(channels=channels):
@@ -758,7 +758,7 @@ class MhoLive(Base):
     def test_manual_default_and_boot_use_the_same_restored_mask_and_source(self):
         self.write(self.data, "mho-own-start", "")
         expected = (OWN % 1).replace("acquiring CH1", "acquiring CH1+CH3+CH4").replace(
-            "points, edge trigger on CH1", "points/channel, edge trigger on CH4"
+            "points, 5 MSa/s, edge trigger on CH1", "points/channel, 5 MSa/s, edge trigger on CH4"
         )
         for option in ("--own", "--boot"):
             r, calls = self.live(option, result=expected, selection="1,3,4 4")
@@ -838,6 +838,7 @@ class MhoLive(Base):
         for args, other in [
             (["--timebase-ns", "2000"], OWN % 1),
             (["--depth", "1000"], OWN_TB % (50, "200 us/div", "10k", 1)),
+            ([], OWN.replace(" 5 MSa/s,", "") % 1),
         ]:
             r, calls = self.live(*args, result=other)
             self.assertEqual((r.returncode, self.read(self.run_dir, "oos-ui.args")), (1, "\n"), args)

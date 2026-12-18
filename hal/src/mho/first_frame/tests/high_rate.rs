@@ -111,8 +111,11 @@ fn one_gigasample_start_and_reconfigure_upload_every_slot_in_wire_order() {
         }
         board.log.clear();
         let wave = (wpu(1.0), Band::Limit20);
-        assert!(scope.horizontal_for_mode(&mut board, (&high, Processing::Normal), wave, None, Sweep::Normal).is_err());
-        assert!(board.log.is_empty(), "refuse without the checked table");
+        // without the checked table the 1 GSa/s setting takes 500 MSa/s: no upload, the high-rate control off
+        let fallback = scope.horizontal_for_mode(&mut board, (&high, Processing::Normal), wave, None, Sweep::Normal);
+        assert_eq!(fallback.map(|v| (v.h, v.rate)), Ok((high, RATE_MAX)));
+        assert!(ports(&board.log).is_empty(), "no table uploaded without the checked table");
+        board.log.clear();
         scope.horizontal_for_mode(&mut board, (&low, Processing::Normal), wave, None, Sweep::Normal).unwrap();
         assert_eq!(writes_to(&board, 0x1574), [0x11]);
         assert!(ports(&board.log).is_empty());

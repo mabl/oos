@@ -59,7 +59,6 @@ mod overload;
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_UNCORRECTED: AtomicBool = AtomicBool::new(false);
-pub(super) static STRAY_FAULT: Mutex<Option<String>> = Mutex::new(None);
 pub(super) static START_SOURCE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static MASK: AtomicUsize = AtomicUsize::new(1);
 /// The start's setting (`Start`), for the screen to start from (`seed`), and whether it has: from then on
@@ -108,7 +107,8 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     m.trig_coup = crate::model::TrigCoup::Dc;
     m.trig_nrej = false;
     m.holdoff = 0.0;
-    super::set_horizontal(m, &s.horizontal, super::own_shape(s.mask, channel));
+    let cells = ff::RateCells::when(STRAY_READY.load(Ordering::Relaxed), true, ff::Processing::Normal);
+    super::set_horizontal(m, &s.horizontal, super::own_shape(s.mask, channel), cells);
     true
 }
 
@@ -296,7 +296,8 @@ fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, so
                 depth: w.depth.map(|d| d.1),
                 delay_fs: (w.delay * 1e15).round() as i64,
             };
-            let delay_fs = requested_horizontal(shape, &wanted).map_or(wanted.delay_fs, |h| h.delay_fs);
+            let cells = cells_of(super::stray_ready(), &wanted);
+            let delay_fs = requested_horizontal(shape, &wanted, cells).map_or(wanted.delay_fs, |h| h.delay_fs);
             Wanted { delay_fs, ..wanted }
         })
     };
@@ -320,29 +321,43 @@ fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, so
     Some(a)
 }
 
-/// The horizontal setting `w` asks for, with the position in whole sample periods of its view (the screen's binary32
-/// seconds are not exact), which `view` covers.
-fn requested_horizontal(shape: ff::AcquisitionShape, w: &Wanted) -> Result<ff::Horizontal, String> {
+/// The rate cells of the request `w` (`RateCells::when`): the 1 GSa/s cell where the input's Stray table is ready
+/// (`stray_ready`, the owner's `Own::stray`), the trigger is an edge and the mode Normal. The screen's holds judge a
+/// setting with the same (`own_target_within`), so that the owner, its preview and the screen take one view of it.
+fn cells_of(stray_ready: bool, w: &Wanted) -> ff::RateCells {
+    ff::RateCells::when(stray_ready, w.pulse.is_none(), w.processing)
+}
+
+/// The horizontal setting `w` asks for, with the position in whole sample periods of its view with `cells` (the
+/// screen's binary32 seconds are not exact), which `view` covers.
+fn requested_horizontal(
+    shape: ff::AcquisitionShape,
+    w: &Wanted,
+    cells: ff::RateCells,
+) -> Result<ff::Horizontal, String> {
     let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
     let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-    let dt = shape.view(&h, w.processing)?.dt;
+    let dt = shape.view(&h, w.processing, cells)?.dt;
     let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
-    shape.view(&h, w.processing)?;
+    shape.view(&h, w.processing, cells)?;
     Ok(h)
 }
 
-/// The view the owner takes for the request `w` (`effective`, `requested_horizontal`), refused above `ceiling` as
-/// `Own::requested_horizontal` refuses it; None where it arms nothing for `w` or refuses it.
+/// The view the owner takes for the request `w` (`effective`, `requested_horizontal`) with the Stray table ready or
+/// not (`stray_ready`, `cells_of`), refused above `ceiling` as `Own::requested_horizontal` refuses it; None where it
+/// arms nothing for `w` or refuses it.
 pub(super) fn preview(
     shape: ff::AcquisitionShape,
     w: &crate::board::Want,
     ceiling: ff::DepthCeiling,
+    stray_ready: bool,
 ) -> Option<ff::View> {
     let a = effective(shape, w, 0, false)?;
     let wanted = a.vertical?;
-    let h = requested_horizontal(a.shape, &wanted).ok()?;
-    a.shape.view_within(&h, wanted.processing, ceiling).ok()
+    let cells = cells_of(stray_ready, &wanted);
+    let h = requested_horizontal(a.shape, &wanted, cells).ok()?;
+    a.shape.view_within(&h, wanted.processing, cells, ceiling).ok()
 }
 
 /// Hands the frames of a capture armed in generation `revision` to the screen, numbered on from `seq`: each converted
@@ -563,7 +578,8 @@ impl Own {
                 return Err(format!("CH{}'s startup coarse gain does not match its calibration", ch.index() + 1));
             }
         }
-        let view = shape.view_within(&s.horizontal, ff::Processing::Normal, shape.depth_ceiling(unit_limits))?;
+        let ceiling = shape.depth_ceiling(unit_limits);
+        let view = shape.view_within(&s.horizontal, ff::Processing::Normal, s.scope.start_cells(), ceiling)?;
         if view.rate == ff::SINGLE_HIGH_RATE && s.settings.vertical.band != ff::Band::Limit20 {
             return Err("the 1 GSa/s start is not using 20 MHz".into());
         }
@@ -599,6 +615,13 @@ impl Own {
         let v = s.vertical;
         let h = self.view.h;
         let ch = self.scope().channel().index() + 1;
+        // where the setting is the 1 GSa/s cell's and the Stray table refused, the rate it is taken at instead
+        let high_rate_warning = |stray: &String| {
+            let high = self.scope().shape.view(&h, self.view.processing, ff::RateCells::HIGH);
+            (self.view.rate == ff::RATE_MAX && kind == "edge" && high.is_ok_and(|v| v.rate == ff::SINGLE_HIGH_RATE))
+                .then(|| format!("; 1 GSa/s not applied ({stray}): 500 MSa/s"))
+        };
+        let mode = mode + &self.stray.as_ref().err().and_then(high_rate_warning).unwrap_or_default();
         format!(
             "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, {kind} trigger on CH{ch} at {} mV{mode}",
             match v.coupling {
@@ -623,9 +646,9 @@ impl Own {
     /// exact), which `view` covers.
     fn target(&self, w: &Wanted) -> Result<(ff::Settings, ff::Cal, ff::Horizontal), String> {
         let h = self.requested_horizontal(w);
-        let high = h
-            .as_ref()
-            .is_ok_and(|h| self.scope().shape.view(h, w.processing).is_ok_and(|v| v.rate == ff::SINGLE_HIGH_RATE));
+        let high = h.as_ref().is_ok_and(|h| {
+            self.scope().shape.view(h, w.processing, self.cells(w)).is_ok_and(|v| v.rate == ff::SINGLE_HIGH_RATE)
+        });
         if high {
             if w.pulse.is_some() {
                 return Err("1 GSa/s requires an edge trigger".into());
@@ -642,11 +665,17 @@ impl Own {
             && self.stray.as_ref().is_ok_and(oos_hal::mho::calfiles::StrayTable::uncorrected)
     }
 
+    /// The rate cells of `w` with this owner's Stray table (`cells_of`).
+    fn cells(&self, w: &Wanted) -> ff::RateCells {
+        cells_of(self.stray.is_ok(), w)
+    }
+
     /// `requested_horizontal`, refused where its record (Auto's prepared one too) is above the unit's memory limit.
     fn requested_horizontal(&self, w: &Wanted) -> Result<ff::Horizontal, String> {
         let shape = self.scope().shape;
-        let h = requested_horizontal(shape, w)?;
-        shape.view_within(&h, w.processing, shape.depth_ceiling(&self.unit_limits))?;
+        let cells = self.cells(w);
+        let h = requested_horizontal(shape, w, cells)?;
+        shape.view_within(&h, w.processing, cells, shape.depth_ceiling(&self.unit_limits))?;
         Ok(h)
     }
 
@@ -787,8 +816,11 @@ impl Own {
             }
         };
         let trigger = w.trigger()?;
-        let high = self.scope().shape.view(&h, w.processing)?.rate == ff::SINGLE_HIGH_RATE;
-        let horizontal_changed = h != self.view.h || w.processing != self.view.processing;
+        let high = self.scope().shape.view(&h, w.processing, self.cells(&w))?.rate == ff::SINGLE_HIGH_RATE;
+        // the same setting at another rate (the 1 GSa/s cell or 500 MSa/s) is a change too
+        let horizontal_changed = h != self.view.h
+            || w.processing != self.view.processing
+            || high != (self.view.rate == ff::SINGLE_HIGH_RATE);
         let scale_changed = to.vertical.scale_nv != self.settings.vertical.scale_nv;
         if to == self.settings && !horizontal_changed && trigger == self.session.trigger() {
             if self.refused.take().is_some() {
@@ -1556,7 +1588,6 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     MASK.store(state.scope.mask() as usize, Ordering::Relaxed);
     // Publish the hand-over channel before hold_to pins the screen's settings to it.
     STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
-    *lock(&STRAY_FAULT) = own.stray.as_ref().err().cloned();
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     let observer = overload::Observer::start();
     if !ready(out) {
@@ -2040,7 +2071,7 @@ mod tests {
         scope.s201c = 0x00aa_4100;
         scope.s208c = 0x8000;
         o.session = fixture_session(scope);
-        o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+        o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
         o.settings.offset_nv = -10_000_000;
         for ch in [2, 3] {
             let channel = ff::AnalogChannel::from_index(ch).unwrap();
@@ -2420,7 +2451,7 @@ mod tests {
             let shape = ff::AcquisitionShape::from_mask(mask, primary).unwrap();
             let mut o = own();
             o.session = fixture_session(ff::Scope { shape, ..o.scope() });
-            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
             o.primary = primary;
             let mut io = Board { mask: Some(mask), ready: 1, ..Default::default() };
             let mut w = want_at(false, 0.02, 0.0);
@@ -2713,16 +2744,18 @@ mod tests {
         let out = shared(want_h(1e-6, Some(10_000), 0.0));
         let high = Wanted { timebase_fs: Some(1_000_000_000), depth: Some(10_000), ..wanted(0, 0) };
         let low = Wanted { timebase_fs: Some(2_000_000_000), band: Some(ff::Band::Limit20), ..high };
+        // a refused stream: the 1 GSa/s setting taken at 500 MSa/s, the fault in the status
         o.stray = Err("1 GSa/s refused: payload CRC bad".into());
         o.follow(&mut b, &out, high).unwrap();
-        assert!(b.log.is_empty());
-        assert!(lock(&out).status.contains("payload CRC bad"));
+        assert_eq!((o.view.h.timebase_fs, o.view.rate), (1_000_000_000, ff::RATE_MAX));
+        let status = lock(&out).status.clone();
+        assert!(status.contains("; 1 GSa/s not applied (1 GSa/s refused: payload CRC bad): 500 MSa/s"), "{status}");
         assert!(!o.interleave_uncorrected());
 
         let dir = std::env::temp_dir().join(format!("oos-mho-ui-stray-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         o.stray = StrayTable::read(o.primary, &dir);
-        assert!(!o.interleave_uncorrected(), "the previous low-rate view is still applied");
+        assert!(!o.interleave_uncorrected(), "the 500 MSa/s view is still applied");
         o.follow(&mut b, &out, high).unwrap();
         assert!(o.interleave_uncorrected());
         o.follow(&mut b, &out, low).unwrap();
@@ -2791,8 +2824,8 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         // Not covered: stop the previous playback once, then refuse without changing the board's setting.
         for (w, why) in [
-            (want_h(1e-6, Some(10_000), 0.0), "1 GSa/s requires this input's Stray calibration"),
-            (want_h(100e-6, None, 0.0), "1 GSa/s requires this input's Stray calibration"),
+            (want_h(50e-9, Some(1000), 0.0), "a capture's frames do not fit one read"),
+            (want_h(50e-3, Some(10_000), 0.0), "the record and AUTO's timeout take longer"),
             (want_h(200e-6, Some(5_000_000), 0.0), "the depth 5M points is not covered"),
             (want_h(3e-6, Some(10_000), 0.0), "the time base is not a step of the 1-2-5 grid"),
             (want_h(200e-6, Some(1_000_000), 1e-3), "the trigger point inside the record"),
@@ -2807,6 +2840,13 @@ mod tests {
             assert_eq!(b.log[n..], stop.log, "{}", why);
             assert!(lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
             assert_eq!(o.view.h, ff::Horizontal { timebase_fs: 200_000_000_000, depth: 1_000_000, delay_fs: 0 });
+        }
+        // the 1 GSa/s setting with the Stray file refused: taken at 500 MSa/s, and said
+        for (w, depth) in [(want_h(1e-6, Some(10_000), 0.0), 10_000), (want_h(100e-6, None, 0.0), 500_000)] {
+            lock(&out).want = Some(w);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            assert_eq!((o.view.rate, o.view.depth), (ff::RATE_MAX, depth));
+            assert!(lock(&out).status.contains("1 GSa/s not applied ("), "{}", lock(&out).status);
         }
     }
 

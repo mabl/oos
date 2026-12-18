@@ -120,7 +120,10 @@ impl Cell {
             && now.shape.active().all(|(_, ch)| wanted(ch).is_some_and(input))
             && wanted(self.source).is_some_and(edge)
             && now.holdoff == Ok(self.edge.holdoff_fs)
-            && now.shape.view(&self.horizontal, ff::Processing::Average(count)).is_ok_and(|v| v == view)
+            && now
+                .shape
+                .view(&self.horizontal, ff::Processing::Average(count), ff::RateCells::STANDARD)
+                .is_ok_and(|v| v == view)
     }
 
     /// The board's shadows hold this cell, NORMAL and the requested `slope`, after the request was applied.
@@ -223,7 +226,7 @@ impl Own {
         let ff::Trigger::Edge { slope: slope @ (Slope::Rising | Slope::Falling), .. } = comparator.trigger()? else {
             return Ok(None);
         };
-        let view = now.shape.view(&self.requested_horizontal(&w)?, w.processing)?;
+        let view = now.shape.view(&self.requested_horizontal(&w)?, w.processing, self.cells(&w))?;
         // No paged, compressed, interleaved high-rate or deep transfer is qualified by this path.
         if view.compression != 1 || view.depth != view.points || view.rate > 500_000_000 {
             return Ok(None);

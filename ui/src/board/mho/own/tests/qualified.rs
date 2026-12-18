@@ -31,7 +31,7 @@ fn owner_for(c: &Cell, mask: u32) -> Own {
     let mut scope = ff::Scope { shape, ..o.scope() };
     scope.fpga.s105c = ff::coarse_gain_word(1);
     o.session = fixture_session(scope);
-    o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+    o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
     o.average_unit = Unit { model: c.model.into(), hw_code: c.hw_code, fpga_version: c.fpga_version };
     o
 }
@@ -388,6 +388,7 @@ fn the_table_is_exactly_the_bench_fixture() {
             .view(
                 &ff::Horizontal { timebase_fs: 200_000_000_000, depth: 10_000, delay_fs: 0 },
                 ff::Processing::Average(2),
+                ff::RateCells::STANDARD,
             )
             .unwrap();
         assert_eq!((view.rate, view.depth, view.points, view.compression), (5_000_000, 10_000, 10_000, 1));

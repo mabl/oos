@@ -107,8 +107,35 @@ fn start_view(
     shape: ff::AcquisitionShape,
     h: &ff::Horizontal,
     limits: &oos_hal::model::Limits,
+    cells: ff::RateCells,
 ) -> Result<ff::View, String> {
-    shape.view_within(h, ff::Processing::Normal, shape.depth_ceiling(limits))
+    shape.view_within(h, ff::Processing::Normal, cells, shape.depth_ceiling(limits))
+}
+
+/// The start's rate cells (`RateCells::when`, as the screen and the owner take them) and the Stray table they need:
+/// where `h` with the 1 GSa/s cell is at that rate, the cell with the input's Stray table, read once for the check and
+/// the start; a table that does not read gives 500 MSa/s with the full bandwidth, as on the screen, and says why. An
+/// offline plan reads nothing and plans the cell.
+fn start_cells(
+    shape: ff::AcquisitionShape,
+    h: &ff::Horizontal,
+    mode: Mode,
+    read: impl FnOnce() -> Result<calfiles::StrayTable, String>,
+) -> (ff::RateCells, Option<calfiles::StrayTable>) {
+    let high = shape.view(h, ff::Processing::Normal, ff::RateCells::HIGH).is_ok_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
+    if !high {
+        return (ff::RateCells::STANDARD, None);
+    }
+    if mode == Mode::Plan {
+        return (ff::RateCells::HIGH, None);
+    }
+    match read() {
+        Ok(table) => (ff::RateCells::when(true, true, ff::Processing::Normal), Some(table)),
+        Err(e) => {
+            println!("mho-start: 1 GSa/s not applied ({}): 500 MSa/s with the full bandwidth", e);
+            (ff::RateCells::when(false, true, ff::Processing::Normal), None)
+        }
+    }
 }
 
 /// What the start needs, read and checked before anything is switched on.
@@ -197,20 +224,24 @@ fn run_start(args: &[String]) -> i32 {
          on CH{}, sweep AUTO", inputs_name, ch
     );
     println!("mho-start: the unit: {}", analog.line());
-    let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
-        Ok((s, h)) => match start_view(shape, &h, &oos_hal::model::platform().limits) {
-            Ok(v) => {
-                let mut s = s;
-                if v.rate == ff::SINGLE_HIGH_RATE {
-                    s.vertical.band = ff::Band::Limit20;
+    let (settings, h, v, stray) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
+        Ok((s, h)) => {
+            let read = || calfiles::StrayTable::read(channel, Path::new(calfiles::DATA_DIR));
+            let (cells, stray) = start_cells(shape, &h, mode, read);
+            match start_view(shape, &h, &oos_hal::model::platform().limits, cells) {
+                Ok(v) => {
+                    let mut s = s;
+                    if v.rate == ff::SINGLE_HIGH_RATE {
+                        s.vertical.band = ff::Band::Limit20;
+                    }
+                    (s, h, v, stray)
                 }
-                (s, h, v)
+                Err(e) => {
+                    println!("RESULT: refused: {}; nothing switched on", e);
+                    return 2;
+                }
             }
-            Err(e) => {
-                println!("RESULT: refused: {}; nothing switched on", e);
-                return 2;
-            }
-        },
+        }
         Err(e) => {
             println!("RESULT: refused: {}; nothing switched on", e);
             return 2;
@@ -230,7 +261,7 @@ fn run_start(args: &[String]) -> i32 {
         // the selection this check took, for `oos-mho-live` to start with (`start_inputs::text`); a plan's, offline
         print!("SELECTION: {}", start_inputs::text(shape));
         if v.rate == ff::SINGLE_HIGH_RATE {
-            println!("mho-start: 1 GSa/s uses the analogue 20 MHz limit and refuses an invalid Stray file");
+            println!("mho-start: 1 GSa/s uses the analogue 20 MHz limit and the input's Stray file");
         }
         if mode == Mode::Plan {
             println!(
@@ -247,7 +278,7 @@ fn run_start(args: &[String]) -> i32 {
     }
     // the board's lock before the first line is requested (the straps), held for the run
     let Some(lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
-    let inputs = match inputs(args, settings, h, shape, &analog) {
+    let inputs = match inputs(args, (settings, h, stray), shape, &analog) {
         Ok(i) => i,
         Err(e) => {
             println!("RESULT: refused: {}; nothing switched on", e);
@@ -270,7 +301,16 @@ fn run_start(args: &[String]) -> i32 {
     let mut configured = None;
     match start(&inputs, &mut session, &mut configured) {
         Ok(()) => {
-            println!("{}", handover::result_line_for(inputs.serial, inputs.settings.vertical.scale_nv, &inputs.horizontal, shape));
+            println!(
+                "{}",
+                handover::result_line_for(
+                    inputs.serial,
+                    inputs.settings.vertical.scale_nv,
+                    &inputs.horizontal,
+                    shape,
+                    v.rate
+                )
+            );
             0
         }
         Err((step, e)) => {
@@ -380,14 +420,13 @@ fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: 
     if ok { 0 } else { 1 }
 }
 
-/// The inputs from the options and the unit, each checked, with the checked offset and level `settings` and the
-/// horizontal setting `horizontal`: the hardware
+/// The inputs from the options and the unit, each checked, with the checked offset and level `settings`, the
+/// horizontal setting `horizontal` and the Stray table of its 1 GSa/s cell (`start_cells`): the hardware
 /// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
 /// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
 fn inputs(
     args: &[String],
-    settings: ff::Settings,
-    horizontal: ff::Horizontal,
+    (settings, horizontal, stray): (ff::Settings, ff::Horizontal, Option<calfiles::StrayTable>),
     shape: ff::AcquisitionShape,
     analog: &identity::Analog,
 ) -> Result<Inputs, String> {
@@ -403,9 +442,6 @@ fn inputs(
         return Err(format!("no FPGA image for hardware code {}", code));
     };
     let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
-    let stray = (shape.view(&horizontal, ff::Processing::Normal)?.rate == ff::SINGLE_HIGH_RATE)
-        .then(|| calfiles::StrayTable::read(shape.trigger(), Path::new(calfiles::DATA_DIR)))
-        .transpose()?;
     if stray.as_ref().is_some_and(calfiles::StrayTable::uncorrected) {
         println!("mho-start: {}", calfiles::STRAY_UNCORRECTED);
     }
@@ -854,8 +890,8 @@ mod tests {
     }
 
     // Break it catches: a time base in other units than whole ns/div or off the 1-2-5 grid taken, a depth other than
-    // the covered ones taken, a pair the view refuses taken (above 500 MSa/s, beyond 20 ms/div), one it covers refused
-    // (a fraction of a sample per pixel, 5 us/div at 10k),
+    // the covered ones taken, a pair the view refuses taken (beyond one read, beyond 20 ms/div), one it covers refused
+    // (a fraction of a sample per pixel, 5 us/div at 10k; a stock rate above 500 MSa/s, taken at 500 MSa/s),
     // the defaults not the first target's, an option given twice taken by its first value, a position other than 0.
     #[test]
     fn the_time_base_and_depth_are_whole_values_the_view_covers() {
@@ -867,6 +903,7 @@ mod tests {
         assert_eq!(horizontal(&a(&["--depth", "1000000"])).unwrap().depth, 1_000_000, "1M at 200 us/div");
         assert_eq!(horizontal(&a(&["--timebase-ns", "20000000"])).unwrap().timebase_fs, 20_000_000_000_000);
         assert_eq!(horizontal(&a(&["--timebase-ns", "5000"])).unwrap().timebase_fs, 5_000_000_000, "125 MSa/s");
+        assert_eq!(horizontal(&a(&["--timebase-ns", "500"])).unwrap().timebase_fs, 500_000_000, "2 GSa/s");
         for (bad, why) in [
             (a(&["--timebase-ns", "0.2"]), "--timebase-ns takes whole nanoseconds per division of the 1-2-5 grid"),
             (a(&["--timebase-ns", "300"]), "--timebase-ns takes whole nanoseconds"),
@@ -875,14 +912,38 @@ mod tests {
             (a(&["--depth", "10k"]), "--depth takes the points"),
             (a(&["--depth", "5000000"]), "--depth takes the points"),
             (a(&["--depth", "0"]), "--depth takes the points"),
-            (a(&["--timebase-ns", "500"]), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
+            (a(&["--timebase-ns", "50", "--depth", "1000"]), "50 ns/div at 1k points: a capture's frames do not fit"),
             (a(&["--timebase-ns", "50000000"]), "the record and AUTO's timeout take longer"),
-            (a(&["--timebase-ns", "2000", "--depth", "1000000"]), "4000 MSa/s is above"),
             (a(&["--timebase-ns", "2000", "--timebase-ns", "200000"]), "--timebase-ns given twice"),
             (a(&["--depth", "1000", "--depth", "10000"]), "--depth given twice"),
         ] {
             assert!(horizontal(&bad).unwrap_err().contains(why), "{:?}: {:?}", bad, horizontal(&bad));
         }
+    }
+
+    // Break it catches: the start reading the Stray file where its setting is not at 1 GSa/s, or not reading it where
+    // it is; a file that does not read refusing the start (the screen and the owner take 500 MSa/s with the full
+    // bandwidth there) or leaving the 1 GSa/s cell; an offline plan reading a file; grouped inputs given the cell.
+    #[test]
+    fn the_start_takes_the_one_gigasample_cell_only_with_the_stray_table() {
+        let one = ff::AcquisitionShape::from_mask(1, ff::AnalogChannel::Ch1).unwrap();
+        let pair = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
+        let high = ff::Horizontal { timebase_fs: 1_000_000_000, depth: 10_000, delay_fs: 0 };
+        let table = || {
+            let stream = oos_hal::dho::calfile::build(&[0; 3648], (2026, 12, 6, 12, 0, 0));
+            calfiles::StrayTable::from_stream(ff::AnalogChannel::Ch1, &stream).map_err(|e| e.to_string())
+        };
+        let unread = || -> Result<calfiles::StrayTable, String> { panic!("read where it is not needed") };
+        let missing = || -> Result<calfiles::StrayTable, String> { Err("no Stray file".into()) };
+        let limits = oos_hal::model::Limits::standard();
+        let rate = |shape, cells| start_view(shape, &high, &limits, cells).map(|v| v.rate);
+        let (cells, stray) = start_cells(one, &high, Mode::Start, table);
+        assert_eq!((cells, stray.is_some(), rate(one, cells)), (ff::RateCells::HIGH, true, Ok(ff::SINGLE_HIGH_RATE)));
+        let (cells, stray) = start_cells(one, &high, Mode::Check, missing);
+        assert_eq!((cells, stray.is_some(), rate(one, cells)), (ff::RateCells::STANDARD, false, Ok(ff::RATE_MAX)));
+        assert_eq!(start_cells(one, &high, Mode::Plan, unread).0, ff::RateCells::HIGH);
+        assert_eq!(start_cells(pair, &high, Mode::Start, unread).0, ff::RateCells::STANDARD);
+        assert_eq!(start_cells(one, &ff::FIRST_HORIZONTAL, Mode::Start, unread).0, ff::RateCells::STANDARD);
     }
 
     // Break it catches: `--check` or the start taking a record above a lowered memory limit (an explicit depth, the
@@ -905,11 +966,11 @@ mod tests {
                 for depth in ff::DEPTHS {
                     for timebase_fs in [ff::TIMEBASE_FS, 10 * ff::TIMEBASE_FS, 100 * ff::TIMEBASE_FS] {
                         let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-                        let covered = shape.view(&h, ff::Processing::Normal);
-                        assert_eq!(start_view(shape, &h, &standard), covered, "{mask} {depth}");
-                        assert_eq!(start_view(shape, &h, &raised), covered, "{mask} {depth}");
+                        let covered = shape.view(&h, ff::Processing::Normal, ff::RateCells::STANDARD);
+                        assert_eq!(start_view(shape, &h, &standard, ff::RateCells::STANDARD), covered, "{mask} {depth}");
+                        assert_eq!(start_view(shape, &h, &raised, ff::RateCells::STANDARD), covered, "{mask} {depth}");
                         for limits in [&lowered, &between] {
-                            let got = start_view(shape, &h, limits);
+                            let got = start_view(shape, &h, limits, ff::RateCells::STANDARD);
                             if u64::from(depth) > limits.max_mem[lane] && covered.is_ok() {
                                 assert!(got.unwrap_err().contains("above this unit's memory limit"), "{mask} {depth}");
                             } else {
@@ -919,7 +980,7 @@ mod tests {
                     }
                 }
                 let default = horizontal(&[]).unwrap();
-                assert!(start_view(shape, &default, &lowered).is_ok() == (shape.lanes() != 1), "{mask}");
+                assert!(start_view(shape, &default, &lowered, ff::RateCells::STANDARD).is_ok() == (shape.lanes() != 1), "{mask}");
             }
         }
     }

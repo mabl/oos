@@ -64,7 +64,7 @@ impl Scope {
         if self.fpga.s4004 & SCU_RUN != 0
             || slot >= view.cap.saturating_mul(2)
             || (self.s1004 & spu::PEAK != 0) != view.peak()
-            || self.shape.view(&view.h, view.processing).as_ref() != Ok(view)
+            || self.shape.view_again(view).as_ref() != Ok(view)
         {
             return Err("the retained frame is not in a stopped capture bank".into());
         }

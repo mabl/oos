@@ -302,11 +302,12 @@ OOS starts acquisition on the MHO900 through its own path (ADR 9001). The follow
 - the frequency counter: OOS does not drive the board's counter, and no counter of the records takes its place
   (`Board::counter`): the Counter items of the DVM menu and the strip's reading are not shown, a setup's counter is
   switched off, and `:COUNter` commands are refused with `-241,"Hardware missing"`, as on a model without the hardware;
-- Roll: the own path has no Roll mode; it holds the time base to what it covers;
+- Roll: the own path has no Roll mode; it holds the time base from 50 ms/div to 20 ms/div;
 - the self-calibration: the own path does not run it (`Board::selfcal`), so the Self-calibration page is not offered,
   and `:CALibrate:STARt`, `:CANCel` and `:STATus?` are refused with `-241,"Hardware missing"`;
 - 50 ohm: the own path holds the input at 1 MOhm and says so (a supervised 50 ohm mode is to come);
-- rates above 1 GSa/s, and several inputs above 500 MSa/s.
+- rates above 1 GSa/s, and several inputs above 500 MSa/s: where the stock rate is higher than the own path takes, it
+  runs at 500 MSa/s with the same depth and time base (a longer record than the stock system's).
 
 For the behavior of these blocks see
 [protocols/mho-acquisition.md](protocols/mho-acquisition.md), section 9, for own-path versions of them.
@@ -423,7 +424,16 @@ menu and `:CHANnel<n>:BWLimit?` show 20 MHz. The offset and the trigger level ar
 The limit each input asked for, inactive inputs included, stays its setting: a saved setup keeps it, and it applies
 again below 1 GSa/s. A limit picked at 1 GSa/s, 20 MHz too, is kept for afterwards. A wider request is named when
 1 GSa/s starts, not again after a recall during it; an auto set-up that ends at 1 GSa/s is held before its setting is
-published.
+published. Where the input's Stray file (`/rigol/data/AdcStray0.hex` to `AdcStray3.hex`) is present but cannot be
+read or fails its checks (size, header, CRC), such a setting runs at 500 MSa/s with the full bandwidth and keeps its
+time base; the status line names the fault, and the start does the same and states the rate in its `RESULT:` line. A
+missing file is no fault: unity gain and zero offsets apply, labelled "interleave uncorrected", and the
+setting runs at 1 GSa/s.
+Where the stock rate is above the rates the own path takes (2 or 4 GSa/s, and 1 GSa/s with two or more inputs or
+outside its cell), the own path keeps the time base and depth and runs at 500 MSa/s: `:ACQuire:SRATe?`, the top bar
+and the system page say 500 MSa/s, the record is longer than the screen and the position may go further than the
+stock system allows (to the record's ends). Auto takes the screen at 500 MSa/s there (at least 1k). Host-tested only;
+the time base is held only at 1k from 50 ns/div down and from 50 ms/div up.
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).

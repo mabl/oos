@@ -408,7 +408,7 @@ fn no_layout_arms_before_the_screen_holds_the_starts_settings() {
             let mut o = own();
             o.session = fixture_session(ff::Scope { shape, ..o.scope() });
             o.primary = primary;
-            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
             for (_, ch) in shape.active() {
                 let book = book_for(ch.index());
                 let cal = book.cal(&ff::FIRST).unwrap();

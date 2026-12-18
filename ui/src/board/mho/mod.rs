@@ -262,12 +262,6 @@ impl Board for Mho {
             } else {
                 shape.active().map(|(_, c)| format!("CH{}", c.index() + 1)).collect::<Vec<_>>().join("+")
             };
-            #[cfg(target_os = "linux")]
-            if back.contains(&STRAY_TIMEBASE_HOLD) {
-                if let Some(fault) = crate::board::lock(&own::STRAY_FAULT).as_ref() {
-                    return format!("CH{}: {fault}; not applied: {}", channel + 1, back.join(", "));
-                }
-            }
             format!("MHO900: own start on {} (1 MOhm); not applied: {}", inputs, back.join(", "))
         })
     }
@@ -508,14 +502,14 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     }
     #[cfg(target_os = "linux")]
     let mut back = if test.is_some() {
-        own_target_with_stray(m, [None; 4], last, shape, true)
+        own_target_with_stray(m, [None; 4], last, shape, stray_ready())
     } else {
         own_target_with_stray(
             m,
             crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
             last,
             shape,
-            own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
+            stray_ready(),
         )
     };
     #[cfg(not(target_os = "linux"))]
@@ -563,7 +557,7 @@ pub(crate) fn own_preview(m: &Model) -> Option<OwnPreview> {
     let (shape, _) = own_started()?;
     #[cfg(target_os = "linux")]
     {
-        let v = own::preview(shape, &own_held_want(m), own_ceiling(shape))?;
+        let v = own::preview(shape, &own_held_want(m), own_ceiling(shape), stray_ready())?;
         let decimated = !v.peak() && v.rate < shape.lane_mode().max_rate();
         Some(OwnPreview {
             rate: v.rate as f64,
@@ -687,6 +681,31 @@ pub(crate) fn test_own_memory(max_mem: Option<[u64; 3]>) {
 }
 
 /// The own start of this test thread (`test_own_hold`): its mask and first source; never outside the tests.
+/// Whether the own path's 1 GSa/s cell has its Stray table (`own::STRAY_READY`, the owner's): the screen's holds, the
+/// preview and the request judge a setting's rate with it (`own::cells_of`). A test thread's own hold has it unless the
+/// test says otherwise (`test_stray_ready`).
+pub(super) fn stray_ready() -> bool {
+    #[cfg(test)]
+    if TEST_OWN_HOLD.get().is_some() {
+        return TEST_STRAY_READY.get();
+    }
+    #[cfg(target_os = "linux")]
+    return own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    // Whether this test thread's own hold has the Stray table of the 1 GSa/s cell (`stray_ready`).
+    static TEST_STRAY_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_stray_ready(ready: bool) {
+    TEST_STRAY_READY.set(ready);
+}
+
 fn test_own_hold_get() -> Option<(u32, usize)> {
     #[cfg(test)]
     return TEST_OWN_HOLD.get();
@@ -725,6 +744,7 @@ pub(super) fn set_horizontal(
     m: &mut Model,
     h: &oos_hal::mho::first_frame::Horizontal,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
+    cells: oos_hal::mho::first_frame::RateCells,
 ) {
     use oos_hal::mho::first_frame as ff;
     if let Some(i) = crate::model::tscales().iter().position(|&t| ff::timebase_key(t as f64) == Some(h.timebase_fs)) {
@@ -733,7 +753,7 @@ pub(super) fn set_horizontal(
     if let Some(i) = crate::model::mdepths().iter().position(|d| d.1 == h.depth as u64) {
         m.mdepth = i;
     }
-    m.delay = match shape.view(h, ff::Processing::Normal) {
+    m.delay = match shape.view(h, ff::Processing::Normal, cells) {
         Ok(v) => screen_delay(h.delay_fs, v.dt, v.delay_limit()),
         Err(_) => (h.delay_fs as f64 / 1e15) as f32,
     };
@@ -857,7 +877,6 @@ fn own_target_shape(
     own_target_with_stray(m, limits, last, shape, false)
 }
 
-const STRAY_TIMEBASE_HOLD: &str = "the 1 GSa/s time base (Stray file refused)";
 const DEPTH_CEILING_HOLD: &str = "the memory depth above the unit's memory limit";
 const AUTO_CEILING_HOLD: &str = "Auto's memory depth above the unit's memory limit";
 
@@ -890,10 +909,11 @@ fn auto_within(
     depth: u32,
     timebase_fs: i64,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
+    cells: oos_hal::mho::first_frame::RateCells,
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
 ) -> u32 {
     use oos_hal::mho::first_frame as ff;
-    let over = depth == ff::AUTO_DEPTH && !ceiling.admits(ff::auto_depth(timebase_fs, shape.lane_mode()));
+    let over = depth == ff::AUTO_DEPTH && !ceiling.admits(ff::auto_depth(timebase_fs, shape.lane_mode(), cells));
     if over {
         ceiling.selector()
     } else {
@@ -963,27 +983,16 @@ fn own_target_within(
     }
     let depth = points(m.mdepth) as u32;
     let ts = tscales();
-    let high_allowed = stray_ready && m.acq == AcqMode::Normal && m.trig_type == TrigType::Edge;
+    // the owner's rate cells (`own::cells_of`): the 1 GSa/s cell only with the Stray table, an edge and Normal; a stock
+    // rate above those admitted is taken at 500 MSa/s, so that the time base stays
+    let cells = ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m));
     // Auto keeps its record where it fits; above the ceiling the selector within it stands in, judged on its own.
-    let prepared = |i: usize| {
-        let timebase_fs = ff::timebase_key(ts[i] as f64)?;
-        let depth = auto_within(depth, timebase_fs, shape, ceiling);
-        shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal).ok()
-    };
     let at = |i: usize| {
-        let v = prepared(i)?;
-        (v.rate <= ff::RATE_MAX || high_allowed).then_some(v)
+        let timebase_fs = ff::timebase_key(ts[i] as f64)?;
+        let depth = auto_within(depth, timebase_fs, shape, cells, ceiling);
+        shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal, cells).ok()
     };
-    let why = if !stray_ready
-        && m.acq == AcqMode::Normal
-        && m.trig_type == TrigType::Edge
-        && prepared(m.tscale).is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE)
-    {
-        STRAY_TIMEBASE_HOLD
-    } else {
-        "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)"
-    };
-    if pin(at(m.tscale).is_none(), why) {
+    if pin(at(m.tscale).is_none(), "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
         // An unsupported setting must not select the unqualified high-rate cell by fallback.
         let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
         let now = ts[m.tscale];
@@ -998,7 +1007,7 @@ fn own_target_within(
             m.tscale = i;
         }
     }
-    if pin(prepared(m.tscale).is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
+    if pin(at(m.tscale).is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
         m.mdepth = selector.unwrap_or(m.mdepth);
     }
     // The effective band follows the time base; the offset and level limits follow the band.
@@ -1012,8 +1021,8 @@ fn own_target_within(
         }
     }
     let processing = own_processing(m);
-    let covered =
-        processing != ff::Processing::Normal && at(m.tscale).is_some_and(|v| shape.view(&v.h, processing).is_ok());
+    let covered = processing != ff::Processing::Normal
+        && at(m.tscale).is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
     if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
@@ -1034,6 +1043,15 @@ fn own_target_within(
     }
     if m.acq == AcqMode::Average && pin(!m.avg_hw, "disabling FPGA Average") {
         m.avg_hw = true;
+    }
+    // the mode or the trigger type held above can change the rate cells the time base, the band and the position were
+    // judged with: judged once more with the final ones, so that the next look holds nothing
+    if ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m)) != cells {
+        for why in own_target_within(m, limits, last, shape, stray_ready, ceiling) {
+            if !back.contains(&why) {
+                back.push(why);
+            }
+        }
     }
     back
 }
@@ -1277,16 +1295,18 @@ mod tests {
                     k.bw = crate::model::BW_AUTO;
                 }
                 let held = own_target_with_stray(&mut m, [None; 4], None, shape, ready);
+                assert_eq!(m.tscale, fast, "the time base stays");
                 if ready && shape.lanes() == 1 {
-                    assert_eq!(m.tscale, fast);
                     assert!(held.contains(&"wider bandwidth at 1 GSa/s (20 MHz only)"));
                     assert!((0..4).all(|c| m.effective_bw(c) == crate::model::BW_20M));
                     assert!(m.ch.iter().all(|k| k.bw == crate::model::BW_AUTO), "the requests stay");
+                    // stock's 2 GSa/s at 500 ns/div: 500 MSa/s, never the 1 GSa/s cell by fallback
                     m.tscale = faster;
                     own_target_with_stray(&mut m, [None; 4], None, shape, ready);
-                    assert_eq!(m.tscale, timebase(2e-6), "unsupported settings do not fall back into 1 GSa/s");
+                    assert_eq!((m.tscale, m.bw_held), (faster, false), "500 MSa/s with the full bandwidth");
                 } else {
-                    assert_eq!(m.tscale, timebase(2e-6));
+                    let band_or_time = |h: &&str| h.contains("1 GSa/s") || h.starts_with("the time base");
+                    assert!(!m.bw_held && !held.iter().any(band_or_time), "500 MSa/s, full bandwidth: {held:?}");
                 }
             }
         }
@@ -1335,19 +1355,15 @@ mod tests {
         m.acq = AcqMode::Peak;
         m.la.on = true;
         let back = own_target(&mut m, None);
-        for what in [
-            "CH2",
-            "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)",
-            "the trigger type",
-            "the logic analyser",
-        ] {
+        for what in ["CH2", "the acquisition mode", "the trigger type", "the logic analyser"] {
             assert!(back.contains(&what), "{}: {:?}", what, back);
         }
         assert_eq!(m.slope, Slope::Fall);
         assert_eq!(m.trig_coupling(), TrigCoup::HfReject);
         assert!(m.trig_nrej);
-        assert_eq!(m.acq, AcqMode::Peak);
-        assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "1 GSa/s at 1 us/div: the nearest covered, 2 us/div");
+        // 1 us/div at 10k: Normal at 500 MSa/s keeps the time base; Peak keeps stock's 1 GSa/s, which it does not take
+        assert_eq!(m.acq, AcqMode::Normal);
+        assert_eq!(crate::model::tscales()[m.tscale], 1e-6, "the time base stays");
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }
 
@@ -1444,29 +1460,28 @@ mod tests {
             (20e-6, 100_000),
             (500e-6, 1_000_000),
             (20e-3, 10_000),
+            // stock's 1, 2 or 4 GSa/s, taken at 500 MSa/s
+            (100e-9, 1000),
+            (1e-6, 10_000),
+            (200e-6, 10_000_000),
+            (2e-6, 1_000_000),
+            (1e-9, 100_000_000),
         ] {
             (m.tscale, m.mdepth, m.delay) = (step(t), depth(d), 0.0);
             assert!(own_target(&mut m, None).is_empty(), "{} s/div at {}", t, d);
         }
         (m.tscale, m.mdepth) = (step(200e-6), depth(10_000_000));
-        assert_eq!(own_target(&mut m, None).len(), 1);
-        assert_eq!((ts[m.tscale], crate::model::mdepths()[m.mdepth].1), (2e-3, 10_000_000));
         m.mdepth = 0;
         assert!(own_target(&mut m, None).is_empty(), "Auto");
-        (m.tscale, m.mdepth) = (step(2e-6), depth(1_000_000));
-        assert_eq!(own_target(&mut m, None).len(), 1);
-        assert_eq!(ts[m.tscale], 200e-6, "1M: from 200 us/div");
         (m.tscale, m.mdepth) = (step(50e-9), depth(1000));
-        own_target(&mut m, None);
-        assert_eq!(ts[m.tscale], 200e-9, "1k: 2 GSa/s at 50 ns/div, 1 GSa/s at 100 ns/div not prepared");
+        assert_eq!(own_target(&mut m, None).len(), 1);
+        assert_eq!(ts[m.tscale], 100e-9, "1k: a capture's frames beyond one read at 50 ns/div");
         (m.tscale, m.mdepth) = (step(50e-3), depth(10_000));
         own_target(&mut m, None);
         assert_eq!(ts[m.tscale], 20e-3, "beyond 20 ms/div");
         // the knob turned past the covered steps: no covered step beyond in its direction, the nearest one (the only
-        // steps not covered are at the fast and the slow end, and the 1 GSa/s cell without its Stray table)
-        for (from, to, d, now) in
-            [(200e-9, 100e-9, 1000, 200e-9), (2e-6, 1e-6, 10_000, 2e-6), (20e-3, 50e-3, 10_000, 20e-3)]
-        {
+        // steps not covered are at the fast and the slow end)
+        for (from, to, d, now) in [(200e-9, 50e-9, 1000, 100e-9), (20e-3, 50e-3, 10_000, 20e-3)] {
             (m.tscale, m.mdepth) = (step(to), depth(d));
             assert_eq!(own_target_from(&mut m, [None; 2], Some(step(from)), 3, false).len(), 1);
             assert_eq!(ts[m.tscale], now, "{} to {} s/div at {}", from, to, d);
@@ -1541,7 +1556,7 @@ mod tests {
                             depth: depths[m.mdepth].1 as u32,
                             delay_fs: 0,
                         };
-                        let v = shape.view_within(&h, ff::Processing::Normal, limit);
+                        let v = shape.view_within(&h, ff::Processing::Normal, ff::RateCells::STANDARD, limit);
                         assert!(v.is_ok(), "{mask} {source} {choice} {points}: {v:?}");
                         assert!(ff::DEPTHS.contains(&h.depth) || h.depth == ff::AUTO_DEPTH);
                         let selector = u64::from(limit.selector());
@@ -1592,12 +1607,11 @@ mod tests {
         let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
         assert!(held.contains(&DEPTH_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
         assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (1e-6, 1000, false));
-        // Auto at 2 us/div is 80k at 4 GSa/s, never admitted: at the standard limits the time base moves as before;
+        // Auto at 2 us/div is 10k at 500 MSa/s (the initial rate of 4 GSa/s is not admitted): the time base stays;
         // above a 1k limit 1k at 50 MSa/s is judged there and the time base stays
         let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
-        own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 100_000_000));
-        assert_ne!(ts[m.tscale], 2e-6);
-        assert_eq!(m.mdepth, 0);
+        let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 100_000_000));
+        assert_eq!((ts[m.tscale], m.mdepth), (2e-6, 0), "{held:?}");
         let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
         let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 1000));
         assert_eq!((ts[m.tscale], depths[m.mdepth].1), (2e-6, 1000));
@@ -1800,23 +1814,24 @@ mod tests {
         }
     }
 
-    // Break it catches: an edit the 1 GSa/s cell refuses (a pulse trigger, Average, a faster time base) leaving every
-    // input at 20 MHz instead of its request.
+    // Break it catches: an edit that leaves the 1 GSa/s cell (a pulse trigger, a faster time base) leaving every input
+    // at 20 MHz instead of its request; Average, which the cell's rate does not take, held back to Normal but the band
+    // released in that look (the next look held it again).
     #[test]
     fn a_refused_1_gsas_edit_returns_every_input_to_its_request() {
         use crate::model::{TrigType, BW_20M, BW_AUTO, BW_FULL};
         let edits: [fn(&mut Model); 3] =
             [|m| m.trig_type = TrigType::Pulse, |m| m.acq = AcqMode::Average, |m| m.tscale = timebase(5e-7)];
         for i in 0..4 {
-            for edit in edits {
+            for (edit, stays) in edits.into_iter().zip([false, true, false]) {
                 let asked = [BW_FULL, BW_AUTO, BW_20M, BW_FULL];
                 let (mut m, shape) = gigasample(i, asked);
                 hold(&mut m, shape);
                 assert!(m.bw_held);
                 edit(&mut m);
                 hold(&mut m, shape);
-                assert_eq!((requests(&m), m.bw_held), (asked, false), "CH{}", i + 1);
-                assert!((0..4).all(|c| m.effective_bw(c) == asked[c]));
+                assert_eq!((requests(&m), m.bw_held, m.acq), (asked, stays, AcqMode::Normal), "CH{}", i + 1);
+                assert!((0..4).all(|c| m.effective_bw(c) == if stays { BW_20M } else { asked[c] }));
             }
         }
     }

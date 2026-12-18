@@ -21,11 +21,17 @@ impl AcquisitionShape {
         processing == Processing::Normal || self.lane_mode() != LaneMode::Quad
     }
 
-    pub fn view(self, h: &Horizontal, processing: Processing) -> Result<View, String> {
+    /// The view of `h` in this layout with `processing` and the rate `cells` (`horizontal::view_at`).
+    pub fn view(self, h: &Horizontal, processing: Processing, cells: RateCells) -> Result<View, String> {
         if !self.supports_processing(processing) {
             return Err("this capture mask covers Normal acquisition only".into());
         }
-        view_for_lanes(h, self.lane_mode(), processing)
+        view_at(h, self.lane_mode(), processing, cells)
+    }
+
+    /// `view` again for a prepared view `v`, with the cells it was taken with (`RateCells::of`).
+    pub fn view_again(self, v: &View) -> Result<View, String> {
+        self.view(&v.h, v.processing, RateCells::of(v))
     }
 
     /// This layout's record ceiling on a unit with `limits` (`DepthCeiling::of`).
@@ -34,8 +40,14 @@ impl AcquisitionShape {
     }
 
     /// `view`, refused where the prepared record (Auto's included) is above `ceiling`.
-    pub fn view_within(self, h: &Horizontal, processing: Processing, ceiling: DepthCeiling) -> Result<View, String> {
-        let v = self.view(h, processing)?;
+    pub fn view_within(
+        self,
+        h: &Horizontal,
+        processing: Processing,
+        cells: RateCells,
+        ceiling: DepthCeiling,
+    ) -> Result<View, String> {
+        let v = self.view(h, processing, cells)?;
         ceiling.check(v.depth)?;
         Ok(v)
     }
@@ -62,7 +74,7 @@ pub(super) fn start_group(
     }
     shape.check_waves(&channels)?;
     shape.check_waves(afe)?;
-    let v = shape.view(h, Processing::Normal)?;
+    let v = shape.view(h, Processing::Normal, RateCells::STANDARD)?;
     let master_lane = shape.wire_lane(shape.trigger()).expect("active trigger");
     let (master, settings) = channels[master_lane].expect("checked capture mask");
     let mut next = *afe;
@@ -130,7 +142,7 @@ impl Scope {
             return Err("a grouped route needs two or more inputs".into());
         }
         shape.check_waves(&waves)?;
-        let v = shape.view(h, processing)?;
+        let v = shape.view(h, processing, RateCells::STANDARD)?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
@@ -155,7 +167,7 @@ impl Scope {
         }
         let shape = self.shape.with_trigger(source)?;
         shape.check_waves(&waves)?;
-        let v = shape.view(h, processing)?;
+        let v = shape.view(h, processing, RateCells::STANDARD)?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {

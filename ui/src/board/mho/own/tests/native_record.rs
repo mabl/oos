@@ -113,7 +113,7 @@ pub(super) fn owner(mask: u32) -> Own {
     }
     o.session = fixture_session(scope);
     o.primary = primary;
-    o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+    o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
     let words = *o.afe.words();
     for (_, ch) in shape.active() {
         let book = book_for(ch.index());
@@ -280,7 +280,7 @@ fn the_owner_and_the_screen_agree_which_frames_are_the_whole_record() {
             for timebase_fs in timebases.filter(|&s| ff::timebase_on_grid(s)) {
                 for depth in std::iter::once(ff::AUTO_DEPTH).chain(ff::DEPTHS) {
                     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-                    let Ok(v) = shape.view(&h, processing) else { continue };
+                    let Ok(v) = shape.view(&h, processing, ff::RateCells::HIGH) else { continue };
                     let mut f = empty_frame(&v);
                     for (_, ch) in shape.active() {
                         f.ch[ch.index()] = vec![0.0; v.points as usize];
@@ -612,7 +612,7 @@ fn a_stopped_record_keeps_its_settings_and_a_stale_one_is_unavailable() {
 /// The uncompressed 1 GSa/s Normal view of one input at 10 us/div: its whole 100k record.
 fn view_1g(o: &Own) -> ff::View {
     let h = ff::Horizontal { timebase_fs: 10_000_000_000, depth: 100_000, delay_fs: 0 };
-    let v = ff::AcquisitionShape::Single(o.primary).view(&h, ff::Processing::Normal).unwrap();
+    let v = ff::AcquisitionShape::Single(o.primary).view(&h, ff::Processing::Normal, ff::RateCells::HIGH).unwrap();
     assert_eq!((v.rate, v.compression), (ff::SINGLE_HIGH_RATE, 1));
     v
 }
@@ -781,8 +781,8 @@ fn a_held_split_readout_reaches_frames_and_pages_as_its_reference_words() {
     let (out, seq) = (b.out.clone(), record.seq);
     let (other, reads) = serving(&mut b.o, &b.out, Pages::default(), || retained::read(&out, seq, 0, 0..8));
     assert_eq!((other, reads), (Err("the stopped record has changed".into()), 0), "CH1 was not captured");
-    let low = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
-    let peak = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Peak).unwrap();
+    let low = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
+    let peak = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Peak, ff::RateCells::STANDARD).unwrap();
     held_refusals(&mut b, &planned, [low, peak]);
 }
 
@@ -806,7 +806,7 @@ fn a_held_split_readout_of_a_group_reaches_its_frames_as_its_reference_words() {
         let want = std::array::from_fn(|c| mask & (1 << c) != 0 && c != 2);
         assert_eq!(restored, want, "{mask:#x}: CH3 is the adjacent mean");
         // A group has no Peak view: its capture's view and another rate's.
-        let other = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+        let other = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD).unwrap();
         held_refusals(&mut b, &planned, [captured, other]);
     }
 }

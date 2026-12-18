@@ -10,8 +10,10 @@
 //!
 //! **What is covered** (`view` refuses the rest, with the reason): Normal acquisition, explicit depths through
 //! 100M points with one lane or 50M points per lane with two, rates up to 500 MSa/s (`RATE_MAX`)
-//! and the 1 GSa/s Normal cell for one lane. Applying the high-rate view requires checked single-input
-//! interleave calibration and the analogue 20 MHz limit.
+//! and the 1 GSa/s Normal cell for one lane (`RateCells`). Applying the high-rate view requires checked single-input
+//! interleave calibration and the analogue 20 MHz limit. In Normal, where the stock rate is above the rates admitted,
+//! the view takes 500 MSa/s instead, never the 1 GSa/s cell: the record is then longer than the screen, which keeps its
+//! time base; Peak, High res and Average keep the stock rate and refuse one above 500 MSa/s.
 //! A window of 1000 pixels of the smallest whole number of samples per pixel that covers the screen, centred in the
 //! record and never longer than it (Sinc 1, linear 1:1: where the screen holds a fraction of a sample per pixel, or
 //! less than one, the window is wider than the screen and the host draws it, without using FPGA
@@ -120,6 +122,50 @@ pub fn supported_depth(depth: u32, pair: bool) -> bool {
 pub const RATE_MAX: u64 = 500_000_000;
 /// The only high-rate Normal cell covered by the own acquisition path.
 pub const SINGLE_HIGH_RATE: u64 = 1_000_000_000;
+/// The fewest points of Auto's record: where the screen at the admitted rate holds fewer, Auto takes this depth as an
+/// explicit depth does. OOS's choice; the stock system's least Auto record is not known.
+pub const AUTO_POINTS_MIN: u32 = 1_000;
+
+/// The rates a view may take above `RATE_MAX`: the 1 GSa/s Normal cell of one lane where its Stray table is ready
+/// and the trigger is an edge (`RateCells::when`), none otherwise. One decision for the screen, the owner, its preview,
+/// the start and the hand-over, so that each takes the same view of a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateCells {
+    pub high: bool,
+}
+
+impl RateCells {
+    /// No rate above `RATE_MAX`.
+    pub const STANDARD: Self = Self { high: false };
+    /// The 1 GSa/s cell where the setting gives it.
+    pub const HIGH: Self = Self { high: true };
+
+    /// The cells of a request: the 1 GSa/s cell with its Stray table ready (`stray_ready`), an edge trigger and Normal.
+    pub fn when(stray_ready: bool, edge: bool, processing: Processing) -> Self {
+        Self { high: stray_ready && edge && processing == Processing::Normal }
+    }
+
+    /// The cells a prepared view was taken with, to prepare it again: the 1 GSa/s cell for a view at its rate; every
+    /// other view is the same with either.
+    pub fn of(v: &View) -> Self {
+        Self { high: v.rate == SINGLE_HIGH_RATE }
+    }
+
+    /// Whether `rate`, the stock rate of a setting, is taken as it is in `layout` with `processing`.
+    fn admit(self, rate: u64, layout: LaneMode, processing: Processing) -> bool {
+        rate <= RATE_MAX
+            || (self.high && rate == SINGLE_HIGH_RATE && layout == LaneMode::Single && processing == Processing::Normal)
+    }
+
+    /// The highest rate these cells admit in `layout` with `processing`: Auto's rate at the fast time bases.
+    fn rate_max(self, layout: LaneMode, processing: Processing) -> u64 {
+        if self.admit(SINGLE_HIGH_RATE, layout, processing) {
+            SINGLE_HIGH_RATE
+        } else {
+            RATE_MAX
+        }
+    }
+}
 /// The stock rate substitutions: the rate the formula gives, the rate programmed instead (Sa/s).
 pub const RATE_SUBSTITUTIONS: [(u64, u64); 8] = [
     (20_000_000, 10_000_000),
@@ -234,6 +280,30 @@ pub fn depth_text(points: u32) -> String {
     }
 }
 
+/// A rate as the start's `RESULT:` line writes it: in Sa/s, kSa/s, MSa/s or GSa/s, the largest that holds at least
+/// one, with the decimals it needs (`500 MSa/s`, `12.5 MSa/s`, `1 GSa/s`).
+pub fn rate_text(rate: u64) -> String {
+    let (unit, name) = [(1_000_000_000u64, "GSa/s"), (1_000_000, "MSa/s"), (1000, "kSa/s"), (1, "Sa/s")]
+        .into_iter()
+        .find(|&(unit, _)| rate >= unit)
+        .unwrap_or((1, "Sa/s"));
+    format!("{} {}", rate as f64 / unit as f64, name)
+}
+
+/// The rate a `rate_text` names, None for any other text.
+pub fn rate_of_text(t: &str) -> Option<u64> {
+    let (n, name) = t.split_once(' ')?;
+    let unit = match name {
+        "GSa/s" => 1e9,
+        "MSa/s" => 1e6,
+        "kSa/s" => 1e3,
+        "Sa/s" => 1.0,
+        _ => return None,
+    };
+    let rate = (n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)? * unit).round() as u64;
+    (rate_text(rate) == t).then_some(rate)
+}
+
 /// The depth a `depth_text` names, None for any other text.
 pub fn depth_of_text(t: &str) -> Option<u32> {
     let (n, k) = match t.strip_suffix('M').or_else(|| t.strip_suffix('k')) {
@@ -275,13 +345,41 @@ fn auto_depth_rate(s: i64, lane_max: u64) -> (u32, u64) {
     (if actual_rate != rate { points(actual_rate) as u32 } else { depth }, actual_rate)
 }
 
-/// Auto's record per lane at the time base, after the stock rate substitution and before any admission (the rate,
-/// the screen and the read are judged by `view_for_lanes`); 0 for a time base that is not positive.
-pub fn auto_depth(timebase_fs: i64, layout: LaneMode) -> u32 {
+/// Auto's record per lane at the time base in Normal with `cells`, after the stock rate substitution and before any
+/// admission (the screen and the read are judged by `view_at`); 0 for a time base that is not positive.
+pub fn auto_depth(timebase_fs: i64, layout: LaneMode, cells: RateCells) -> u32 {
     if timebase_fs <= 0 {
         return 0;
     }
-    auto_depth_rate(timebase_fs, layout.max_rate()).0
+    auto_record(timebase_fs, layout, Processing::Normal, cells).0
+}
+
+/// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal, from the
+/// layout's maximum in another mode, which keeps the stock rate. Where the screen at that rate holds fewer than
+/// `AUTO_POINTS_MIN` points, that depth at the rate an explicit depth gets. A record that is not a whole thousand
+/// points (2500 at 500 ns/div and 500 MSa/s: a fraction of a sample per pixel) is taken up to the next thousand, the
+/// whole samples per pixel of its window (3000): the window is then the whole record and its transfer a multiple of
+/// eight. OOS's choice, as the floor is: the stock system's Auto there is not known.
+fn auto_record(s: i64, layout: LaneMode, processing: Processing, cells: RateCells) -> (u32, u64) {
+    if processing != Processing::Normal {
+        return auto_depth_rate(s, layout.max_rate());
+    }
+    let (depth, rate) = auto_depth_rate(s, cells.rate_max(layout, processing));
+    if depth >= AUTO_POINTS_MIN {
+        return (depth.div_ceil(1000) * 1000, rate);
+    }
+    (AUTO_POINTS_MIN, explicit_rate(AUTO_POINTS_MIN, s, layout, processing, cells))
+}
+
+/// The rate of an explicit depth: the stock rate where `cells` admit it; in Normal 500 MSa/s where they do not (the
+/// record is then longer than the screen); in another mode the stock rate, which `view_at` refuses.
+fn explicit_rate(depth: u32, s: i64, layout: LaneMode, processing: Processing, cells: RateCells) -> u64 {
+    let stock = prepared_rate(depth, s, layout.max_rate());
+    if cells.admit(stock, layout, processing) || processing != Processing::Normal {
+        stock
+    } else {
+        RATE_MAX
+    }
 }
 
 /// The sample period, fs (0 for a rate of 0).
@@ -509,25 +607,33 @@ fn window_compression(pixel_points: i64, memory_length: i64, max_per_pixel: i64)
         .find(|&factor| pixel_points % factor == 0 && memory_length % factor == 0)
 }
 
-/// The view of `h`, Err where it leaves what this module covers (the module's header), naming the setting and the
-/// limit (no unit data).
+/// The view of `h` on one lane without the 1 GSa/s cell (`RateCells::STANDARD`; `view_at` takes the cell only where
+/// its caller has the Stray table), Err where it leaves what this module covers (the module's header), naming the
+/// setting and the limit (no unit data).
 pub fn view(h: &Horizontal) -> Result<View, String> {
     view_for(h, false)
 }
 
-/// Ordinary one- or two-lane view using the unextended Normal depth policy.
+/// Ordinary one- or two-lane view using the unextended Normal depth policy, without the 1 GSa/s cell.
 pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
     view_for_mode(h, pair, Processing::Normal)
 }
 
-/// Prepare the ordinary framed path. Peak window/transport admission is limited to complete
+/// Prepare the ordinary framed path, without the 1 GSa/s cell. Peak window/transport admission is limited to complete
 /// pairs of uncompressed words; the behavior of Peak combined with compression is open.
 pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Result<View, String> {
     view_for_lanes(h, if pair { LaneMode::Pair } else { LaneMode::Single }, processing)
 }
 
+/// `view_at` without the 1 GSa/s cell.
 pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) -> Result<View, String> {
-    let (lane_max, lanes) = (layout.max_rate(), layout.lanes());
+    view_at(h, layout, processing, RateCells::STANDARD)
+}
+
+/// The view of `h` in `layout` with `processing`, at the stock rate where `cells` admit it, else in Normal at
+/// 500 MSa/s (`explicit_rate`, `auto_record`).
+pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: RateCells) -> Result<View, String> {
+    let lanes = layout.lanes();
     if layout == LaneMode::Quad && processing != Processing::Normal {
         return Err("the four-lane configuration covers Normal acquisition only".into());
     }
@@ -539,9 +645,9 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
         return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
     }
     let (d, rate) = if requested == AUTO_DEPTH {
-        auto_depth_rate(s, lane_max)
+        auto_record(s, layout, processing, cells)
     } else {
-        (requested, prepared_rate(requested, s, lane_max))
+        (requested, explicit_rate(requested, s, layout, processing, cells))
     };
     if let Some(count) = processing.average_count() {
         if !(2..=65_536).contains(&count) || !count.is_power_of_two() {
@@ -552,8 +658,7 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
         }
     }
     let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
-    let single_high = (layout, processing, rate) == (LaneMode::Single, Processing::Normal, SINGLE_HIGH_RATE);
-    if rate > RATE_MAX && !single_high {
+    if !cells.admit(rate, layout, processing) {
         return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
     }
     let dt = dt_fs(rate);
@@ -737,20 +842,52 @@ mod tests {
     }
 
     // Break it catches: Auto's record taken from an admitted view only (none where its rate is above the covered
-    // ones), or before the rate substitution recomputes it.
+    // ones), or before the rate substitution recomputes it; Auto started from the layout's maximum where that is not
+    // admitted (its record held to slow time bases), from 1 GSa/s without the cell, other than the stock record from
+    // 200 us/div (100 us/div with the 1 GSa/s cell); fewer than 1000 points.
     #[test]
     fn autos_record_is_known_before_its_view_is_admitted() {
         for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
-            for s in timebase_grid() {
-                if let Ok(v) = view_for_lanes(&h(s, AUTO_DEPTH, 0), layout, Processing::Normal) {
-                    assert_eq!(auto_depth(s, layout), v.depth, "{s} {layout:?}");
+            for cells in [RateCells::STANDARD, RateCells::HIGH] {
+                for s in timebase_grid() {
+                    if let Ok(v) = view_at(&h(s, AUTO_DEPTH, 0), layout, Processing::Normal, cells) {
+                        assert_eq!(auto_depth(s, layout, cells), v.depth, "{s} {layout:?} {cells:?}");
+                        assert!(v.depth >= AUTO_POINTS_MIN && v.rate <= cells.rate_max(layout, Processing::Normal));
+                    }
                 }
             }
         }
-        assert_eq!(auto_depth(2 * US, LaneMode::Single), 80_000, "4 GSa/s, not admitted");
-        assert!(view(&h(2 * US, AUTO_DEPTH, 0)).is_err());
-        assert_eq!(auto_depth(500 * US, LaneMode::Single), 625_000, "200 MSa/s substituted by 125 MSa/s");
-        assert_eq!((auto_depth(0, LaneMode::Single), auto_depth(-US, LaneMode::Pair)), (0, 0));
+        let auto = |s: i64, layout: LaneMode, cells: RateCells| {
+            let v = view_at(&h(s, AUTO_DEPTH, 0), layout, Processing::Normal, cells).unwrap();
+            (v.depth, v.rate)
+        };
+        // the screen at the admitted rate below 200 us/div, where the initial rate of 4 GSa/s is not admitted
+        assert_eq!(auto(2 * US, LaneMode::Single, RateCells::STANDARD), (10_000, 500_000_000));
+        assert_eq!(auto(2 * US, LaneMode::Single, RateCells::HIGH), (20_000, SINGLE_HIGH_RATE));
+        assert_eq!(auto(2 * US, LaneMode::Pair, RateCells::HIGH), (10_000, 500_000_000), "one lane only");
+        assert_eq!(auto(100 * US, LaneMode::Quad, RateCells::STANDARD), (500_000, 500_000_000));
+        // the stock record from 200 us/div on: 1M, then the rate of 1M, substituted and the record taken again
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            for cells in [RateCells::STANDARD, RateCells::HIGH] {
+                assert_eq!(auto(200 * US, layout, cells), (1_000_000, 500_000_000));
+                assert_eq!(auto(500 * US, layout, cells), (625_000, 125_000_000), "200 MSa/s substituted");
+            }
+        }
+        assert_eq!(auto(100 * US, LaneMode::Single, RateCells::HIGH), (1_000_000, SINGLE_HIGH_RATE));
+        // the screen's 2500 points at 500 ns/div leave half a sample a pixel: 3000, the whole record the window
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            let v = view_at(&h(US / 2, AUTO_DEPTH, 0), layout, Processing::Normal, RateCells::STANDARD).unwrap();
+            assert_eq!((v.depth, v.rate, v.memory_start, v.memory_length, v.points), (3000, RATE_MAX, 0, 3000, 3000));
+        }
+        // never fewer than 1000 points: 1k at the rate an explicit 1k gets (2 GSa/s is not admitted: 500 MSa/s)
+        assert_eq!(auto(100 * US / 1000, LaneMode::Single, RateCells::STANDARD), (1000, 500_000_000));
+        assert!(view(&h(50 * US / 1000, AUTO_DEPTH, 0)).is_err(), "held as 1k is, its frames beyond one read");
+        assert_eq!(auto_depth(200 * US / 1000, LaneMode::Pair, RateCells::STANDARD), 1000);
+        assert_eq!(auto_depth(500 * US, LaneMode::Single, RateCells::HIGH), 625_000);
+        assert_eq!(
+            (auto_depth(0, LaneMode::Single, RateCells::HIGH), auto_depth(-US, LaneMode::Pair, RateCells::HIGH)),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -764,7 +901,9 @@ mod tests {
             assert_eq!(pair.q, 2 * single.q);
             assert!(pair.run_frames as usize * frame_bytes(d, 2) <= READ_MAX);
         }
-        assert!(view_for(&h(US, DEPTH, 0), true).unwrap_err().contains("above the 500 MSa/s"));
+        // stock's 1 GSa/s for the pair at 10k and 1 us/div: 500 MSa/s, the window the screen's 5000 points
+        let v = view_for(&h(US, DEPTH, 0), true).unwrap();
+        assert_eq!((v.rate, v.memory_start, v.memory_length, v.compression), (500_000_000, 2500, 5000, 1));
         assert!(view_for(&h(20_000 * US, 100_000_000, 0), true).is_err(), "the unextended pair cap is 50M");
     }
 
@@ -870,12 +1009,11 @@ mod tests {
     #[test]
     fn what_is_not_covered_is_refused() {
         for (bad, why) in [
-            (h(200 * US, 10_000_000, 0), "above the 500 MSa/s"),
+            (h(50 * US / 1000, 1000, 0), "50 ns/div at 1k points: a capture's frames do not fit one read"),
             (h(200 * US, 5_000_000, 0), "the depth 5M points"),
             (h(300 * US, 10_000, 0), "300 us/div is not a time base of the 1-2-5 grid"),
             (h(0, 10_000, 0), "not a time base"),
             (h(-200 * US, 10_000, 0), "not a time base"),
-            (h(US / 2, 10_000, 0), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
             (
                 h(50_000 * US, 10_000, 0),
                 "50 ms/div at 10k points: the record and AUTO's timeout take longer than 1000 ms",
@@ -885,6 +1023,9 @@ mod tests {
             assert!(view(&bad).unwrap_err().contains(why), "{:?}: {}", bad, view(&bad).unwrap_err());
         }
         for processing in [Processing::Peak, Processing::HighRes(HighRes::Six), Processing::Average(16)] {
+            // the modes keep the stock rate: above 500 MSa/s refused, not taken at 500 MSa/s
+            let e = view_for_mode(&h(US / 2, 10_000, 0), false, processing).unwrap_err();
+            assert!(e.contains("500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"), "{e}");
             let e = view_for_mode(&h(5 * US, 10_000, 0), false, processing).unwrap_err();
             assert!(
                 e.contains("125 MSa/s gives no whole number of samples per pixel, which this mode requires"),
@@ -936,20 +1077,110 @@ mod tests {
         }
     }
 
+    // Break it catches: the 1 GSa/s cell taken on two or more lanes, in another mode or without the cell, or taken as
+    // the fallback of a higher stock rate; a stock 1 GSa/s refused where 500 MSa/s covers it.
     #[test]
     fn only_a_single_normal_lane_gets_the_one_gigasample_rate_cell() {
         assert_eq!(LaneMode::Single.max_rate(), 4_000_000_000);
         for (fs, depth) in [(US / 10, 1000), (US, 10_000), (10 * US, 100_000), (100 * US, 1_000_000), (100 * US, 0)] {
             let h = h(fs, depth, 0);
-            let v = view(&h).unwrap();
+            let v = view_at(&h, LaneMode::Single, Processing::Normal, RateCells::HIGH).unwrap();
             assert_eq!((v.rate, v.dt), (SINGLE_HIGH_RATE, 1_000_000));
+            assert_eq!(view(&h).map(|v| v.rate), Ok(RATE_MAX), "the plain view never takes the cell");
             for lanes in [LaneMode::Pair, LaneMode::Quad] {
-                assert!(view_for_lanes(&h, lanes, Processing::Normal).is_err());
+                assert_eq!(view_for_lanes(&h, lanes, Processing::Normal).map(|v| v.rate), Ok(RATE_MAX));
             }
+            let standard = view_at(&h, LaneMode::Single, Processing::Normal, RateCells::STANDARD).unwrap();
+            assert_eq!(
+                (standard.rate, RateCells::of(&standard), RateCells::of(&v)),
+                (RATE_MAX, RateCells::STANDARD, RateCells::HIGH)
+            );
             assert!(view_for_mode(&h, false, Processing::Peak).is_err());
             assert!(view_for_mode(&h, false, Processing::Average(16)).is_err());
         }
+        // the 2 or 4 GSa/s with the cell: 500 MSa/s, never 1 GSa/s
+        let high = |h: &Horizontal| view_at(h, LaneMode::Single, Processing::Normal, RateCells::HIGH).map(|v| v.rate);
+        assert_eq!(high(&h(US / 2, 10_000, 0)), Ok(RATE_MAX));
+        assert_eq!(high(&h(2 * US, 1_000_000, 0)), Ok(RATE_MAX));
         assert_eq!(substitute_rate(1_250_000_000), SINGLE_HIGH_RATE);
+        assert_eq!(
+            [
+                (true, true, Processing::Normal),
+                (false, true, Processing::Normal),
+                (true, false, Processing::Normal),
+                (true, true, Processing::Peak)
+            ]
+            .map(|(ready, edge, p)| RateCells::when(ready, edge, p).high),
+            [true, false, false, false]
+        );
+    }
+
+    // Break it catches: a rate other than the stock rate where the cells admit it (every view covered before would
+    // change), other than 500 MSa/s where they do not, 1 GSa/s by fallback; a record shorter than the screen, a window
+    // that does not cover it or is not centred; a setting held that an admitted rate covers (the time bases held are
+    // 1k from 50 ns/div down, the frames of a capture beyond one read, and 50 ms/div up, the record and AUTO's timeout
+    // beyond the capture's limit); a layout, a depth or the cells left out.
+    #[test]
+    fn a_rate_above_those_admitted_takes_500_msas_and_the_record_covers_the_screen() {
+        let ms = 1000 * US;
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            for cells in [RateCells::STANDARD, RateCells::HIGH] {
+                for d in
+                    std::iter::once(AUTO_DEPTH).chain(DEPTHS).filter(|&d| d == AUTO_DEPTH || layout.supported_depth(d))
+                {
+                    for s in timebase_grid() {
+                        let v = view_at(&h(s, d, 0), layout, Processing::Normal, cells);
+                        let held = (d <= 1000 && s <= 50 * US / 1000) || s >= 50 * ms;
+                        assert_eq!(v.is_err(), held, "{} {} {layout:?} {cells:?}: {v:?}", timebase_text(s), d);
+                        let Ok(v) = v else { continue };
+                        // every transfer is what the read takes: its transmit count is its points
+                        assert_eq!(tx8(v.points), v.points, "{s} {d} {layout:?} {cells:?}");
+                        let d = v.depth;
+                        let stock = prepared_rate(d, s, layout.max_rate());
+                        let admitted = cells.admit(stock, layout, Processing::Normal);
+                        assert!(
+                            v.h.depth == AUTO_DEPTH || v.rate == if admitted { stock } else { RATE_MAX },
+                            "{s} {d}"
+                        );
+                        assert!(v.rate != SINGLE_HIGH_RATE || (stock == SINGLE_HIGH_RATE && cells.high));
+                        assert!(
+                            i128::from(v.depth) * i128::from(v.dt) >= i128::from(10 * s),
+                            "the record covers the screen"
+                        );
+                        assert!(i128::from(v.memory_length) * i128::from(v.dt) >= i128::from(10 * s));
+                        assert_eq!(2 * v.memory_start + v.memory_length, d, "centred");
+                        assert!(v.memory_length == d || (v.points as i64) % PIXELS == 0, "{s} {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Break it catches: a window of the 500 MSa/s fallback not at its place in the record (a far start not centred, a
+    // compression that leaves more than 1000 points per pixel or does not divide it), the pair's 10M at 200 us/div,
+    // where a unit of 2026-12-18 moved the time base, not the screen's 1M points in the record's middle.
+    #[test]
+    fn the_fallbacks_windows_are_the_screen_in_the_records_middle() {
+        let ms = 1000 * US;
+        for (layout, s, d, start, length, c) in [
+            (LaneMode::Pair, 200 * US, 10_000_000, 4_500_000, 1_000_000, 1),
+            (LaneMode::Pair, US, 10_000_000, 4_997_500, 5000, 1),
+            (LaneMode::Pair, US, 10_000, 2500, 5000, 1),
+            (LaneMode::Pair, 200 * US / 1000, 10_000, 4500, 1000, 1),
+            (LaneMode::Pair, ms, 25_000_000, 10_000_000, 5_000_000, 5),
+            (LaneMode::Single, US, 100_000_000, 49_997_500, 5000, 1),
+            (LaneMode::Single, 2 * ms, 100_000_000, 45_000_000, 10_000_000, 10),
+            (LaneMode::Single, US / 1000, 10_000_000, 4_999_500, 1000, 1),
+            (LaneMode::Quad, 200 * US, 10_000_000, 4_500_000, 1_000_000, 2),
+        ] {
+            let v = view_at(&h(s, d, 0), layout, Processing::Normal, RateCells::STANDARD).unwrap();
+            assert_eq!(v.rate, RATE_MAX, "{s} {d} {layout:?}");
+            assert_eq!((v.memory_start, v.memory_length, v.compression), (start, length, c), "{s} {d} {layout:?}");
+            assert_eq!((v.pre, v.post, v.points), (d / 2, d / 2, length / c));
+            assert_eq!((v.transfer_trigger(), v.trigger_index()), (f64::from(length / c / 2), length / c / 2));
+            // the position's limit is the record's: wider than the stock rate's (2 GSa/s gives 2.5 ms at 10M)
+            assert_eq!(v.delay_limit(), i64::from(d / 2) * 2_000_000 - 2_000_000);
+        }
     }
 
     // Break it catches: a covered setting whose frames do not fit one read, a capture beyond its bank, a memory range
@@ -959,17 +1190,12 @@ mod tests {
     fn every_covered_setting_fits_the_read_the_bank_and_the_capture_limit() {
         let ms = 1000 * US;
         let covered = |d: u32| -> Vec<i64> { timebase_grid().filter(|&s| view(&h(s, d, 0)).is_ok()).collect() };
-        let from = |first: i64| -> Vec<i64> {
-            let all =
-                [1, 2, 5].iter().flat_map(|m| [m * US / 10, m * US, m * 10 * US, m * 100 * US, m * ms, m * 10 * ms]);
-            let mut v: Vec<i64> = all.filter(|&s| s >= first && s <= 20 * ms).collect();
-            v.sort();
-            v
-        };
-        assert_eq!(covered(1000), from(100_000_000));
-        assert_eq!(covered(10_000), from(US));
-        assert_eq!(covered(100_000), from(10 * US));
-        assert_eq!(covered(1_000_000), from(100 * US));
+        // the whole grid to 20 ms/div, 1k from 100 ns/div (the frames of a capture fit one read)
+        let to = |first: i64| -> Vec<i64> { timebase_grid().filter(|&s| s >= first && s <= 20 * ms).collect() };
+        assert_eq!(covered(1000), to(100_000_000));
+        for d in [10_000, 100_000, 1_000_000] {
+            assert_eq!(covered(d), to(1_000_000), "{d}");
+        }
         for d in [1000, 10_000, 100_000, 1_000_000] {
             for s in covered(d) {
                 let v = view(&h(s, d, 0)).unwrap();
@@ -1013,6 +1239,19 @@ mod tests {
             assert_eq!(timebase_of_text(bad), None, "{}", bad);
         }
         assert_eq!(DEPTHS.map(depth_text), ["1k", "10k", "100k", "1M", "10M", "25M", "50M", "100M"]);
+        // the rates of the start's RESULT line
+        for (rate, text) in [
+            (500_000_000, "500 MSa/s"),
+            (12_500_000, "12.5 MSa/s"),
+            (SINGLE_HIGH_RATE, "1 GSa/s"),
+            (50_000, "50 kSa/s"),
+            (5, "5 Sa/s"),
+        ] {
+            assert_eq!((rate_text(rate), rate_of_text(text)), (text.to_string(), Some(rate)));
+        }
+        for bad in ["500MSa/s", "0.5 GSa/s", "500 MS/s", "-5 MSa/s", "inf GSa/s", "500.0 MSa/s"] {
+            assert_eq!(rate_of_text(bad), None, "{bad}");
+        }
         for d in DEPTHS {
             assert_eq!(depth_of_text(&depth_text(d)), Some(d));
         }

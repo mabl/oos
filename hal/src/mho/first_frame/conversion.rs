@@ -151,7 +151,7 @@ impl Conversion {
             }
         }
         let normal = view.processing == Processing::Normal && view.rate == settings.rate;
-        if !normal || prepared.view(&view.h, Processing::Normal).ok() != Some(*view) {
+        if !normal || prepared.view(&view.h, Processing::Normal, super::RateCells::of(view)).ok() != Some(*view) {
             return Err(Error::View);
         }
         let mut bound = [None; 4];

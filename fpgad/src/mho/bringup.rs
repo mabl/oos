@@ -145,7 +145,9 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
 /// (`AcquisitionShape::depth_ceiling` of `limits`), checked with the options, before the lock.
 fn first_frame_within(channel: ff::AnalogChannel, limits: &oos_hal::model::Limits) -> Result<(), String> {
     let shape = ff::AcquisitionShape::Single(channel);
-    shape.view_within(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, shape.depth_ceiling(limits)).map(drop)
+    shape
+        .view_within(&ff::FIRST_HORIZONTAL, ff::Processing::Normal, ff::RateCells::STANDARD, shape.depth_ceiling(limits))
+        .map(drop)
 }
 
 fn first_frame_channel(args: &[String]) -> Result<ff::AnalogChannel, String> {

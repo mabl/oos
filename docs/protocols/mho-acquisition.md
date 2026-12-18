@@ -497,10 +497,19 @@ trigger), composed for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisit
 - the rate `min(4 GSa/s, trunc(trunc(D x 10^15 / S) / 10))` with S in fs/div, then the substitutions (20 to 10,
   40 to 25, 100 to 50, 200 to 125, 400 to 250 and 625 to 500 MSa/s, 1.25 to 1 and 2.5 to 2 GSa/s); `0x10d0` bit 15
   and the high-rate divider above 250 MSa/s, else `0x10d8` = 250 MSa/s over the rate; `0x1004` bit 2 below 500 MSa/s;
-  the acquisition-delay code of the rate (6 at 500 MSa/s, 8 at 250 MSa/s, 13 at the others covered);
+  the acquisition-delay code of the rate (6 at 500 MSa/s, 8 at 250 MSa/s, 13 at the others covered). The own path
+  takes this rate where it is admitted (up to 500 MSa/s; 1 GSa/s for one input in Normal with an edge trigger and the
+  input's Stray table); in Normal a higher one is taken at 500 MSa/s instead, never at 1 GSa/s, with the same depth: the
+  record is then longer than the screen and the time base stays. Peak, High res and Average keep this rate and refuse
+  one above 500 MSa/s;
 - with Auto depth, compute visible points at the lane maximum and cap at 1,000,000. If the cap binds, derive the rate
   from the capped depth. After a rate substitution, recompute Auto depth from the new rate and the screen span. An
-  explicit depth does not change;
+  explicit depth does not change. The own path's Auto in Normal starts from the highest rate admitted (500 MSa/s, or
+  1 GSa/s with the cell) instead of the lane maximum, which gives the stock record from 200 us/div (100 us/div with the
+  cell) and the screen at that rate below (10k at 2 us/div); where that is fewer than 1000 points it takes 1k as an
+  explicit depth, and a record that is not a whole thousand points (2500 at 500 ns/div, half a sample a pixel) is taken
+  up to the next one (3000, the window its whole record and its transfer a multiple of eight): OOS's choices, the stock
+  system's Auto there is not known;
 - the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with q the smallest whole
   number of samples per pixel whose 1000 pixels cover the screen (`ceil(S / 100 / dt)`), the selected memory range is
   `L = min(1000 q, D)` points from `(D - L) / 2` whatever the position, with no fraction. Where `S / 100 / dt` is
@@ -617,11 +626,13 @@ limiting setting first. On one input alone, with the step's view of the whole li
 holds the offset to 1.0 V at 50 mV/div (2.0 V before), as does `:CHAN1:OFFS 5;:CHAN1:PROB 10`, where
 `:CHAN1:SCAL 1;:CHAN1:OFFS 5` keeps 5 V; `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V before); from
 2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
-record (`9.9999994E-02` before, and with the position last); `:TIM:MAIN:SCAL 1e-7;:ACQ:MDEP 1K` takes 100 ns/div at 10k
-first, which is not covered (4 GSa/s), so the time base goes to the nearest one covered at 10k below 1 GSa/s, 2 us/div,
-then 1k there, where the step's view took 100 ns/div at 1k (1 GSa/s); a time base and a depth whose record stock's rate
-gives no longer depend on their order: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both
-take 1 us/div at 1k and 50 MSa/s, (on an MHO984 on 2026-12-18 the first gave 2 us/div);
+record (`9.9999994E-02` before, and with the position last); from 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
+takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read), so the time base goes to the
+nearest one covered at 1k below 1 GSa/s, 200 ns/div, then 10k there, where the step's view took 20 ns/div at 10k
+(500 MSa/s). A time base and a depth no longer depend on their order elsewhere: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and
+`:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both take 1 us/div at 1k and 50 MSa/s, as the stock system does, and from CH1+CH4
+at 10M and 5 ms/div `:TIM:MAIN:SCAL 0.0002` keeps 200 us/div at 500 MSa/s, where the stock system runs 2 GSa/s (on an
+MHO984 on 2026-12-18 the first gave 2 us/div and the second 2 ms/div);
 `:ACQ:TYPE HRES;:ACQ:MDEP AUTO` keeps Auto, High res's Auto record (1M at 200 us/div), where the mode's entry took 1k
 before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). Several holds in one line each show their message in turn, the
 last one staying. A Single, its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
@@ -733,17 +744,21 @@ hand-over taken, not released, and ends with the failure cleanup as before.
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the configuration replaces the offset bypass with the interleave correction from the unit's
-stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); in Normal a window of whole samples per pixel
+stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither but for one input's 1 GSa/s Normal cell), a
+higher stock rate taken at 500 MSa/s in Normal (the own path then states 500 MSa/s, a longer record and a wider range of
+positions than the stock system at that setting); in Normal a window of whole samples per pixel
 that covers the screen, wider than it where the stock rate leaves a fraction of a sample per pixel or less than one
 (the FPGA can interpolate there, Sinc or linear; OOS transfers the samples and the host draws them);
 in Peak, High res and Average a whole number of samples per pixel over the screen; the record's span and AUTO's timeout
 within half the 2 s a capture may wait (so 20 ms/div at most; the Roll and Scan modes start at 50 and 200 ms/div);
 one read of the stream (4 MiB) for a capture's frames; the position within `trunc(D/2) * dt - dt` of the record centre.
-With 10k points that is 2 us/div to 20 ms/div, with 1k 200 ns/div to 20 ms/div, with 100k 20 us/div to 20 ms/div, with
-1M 200 us/div to 20 ms/div (one input also takes the 1 GSa/s cell below these). The windows wider than the screen
-(1k at 500 ns/div, 1 us/div and 5 us/div, 10k at 5 us/div, 100k at 50 us/div) are host-tested only: 1k at 1 us/div and
-5 us/div have the plan of 2 us/div and 10 us/div (no new FPGA words); the three at 125 MSa/s are new on the hardware
-until the unit check. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
+In Normal that is every depth from 1 ns/div to 20 ms/div, with 1k from 100 ns/div (1k from 50 ns/div down holds a
+capture's frames beyond one read); Auto likewise. Host-tested only, and new on the hardware until the unit check: the
+windows wider than the screen at the stock rate (1k at 500 ns/div, 10k at 5 us/div, 100k at 50 us/div, all at
+125 MSa/s; 1k at 1 us/div and 5 us/div have the plan of 2 us/div and 10 us/div, no new FPGA words) and the 500 MSa/s
+windows where the stock rate is higher (every depth from 1 ns/div to the time base where the stock rate falls to
+500 MSa/s: 10k to 1 us/div, 10M to 1 ms/div on one input; 1k at 100 ns/div has the plan of 200 ns/div). Before them the
+own path held the time base there (10M at 200 us/div on CH1+CH4 went to 2 ms/div). At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, for that setting.
 
 The screen holds its position in binary32 seconds, and the owner takes it in whole samples of the view, so the hold of

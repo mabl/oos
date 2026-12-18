@@ -72,17 +72,16 @@ fn held_answers(tdiv: f32, depth: u64, cases: impl Fn(u32, usize) -> Vec<(String
     held
 }
 
-// Break it catches (G-ACQ-73): a time base the record does not cover (200 us/div at 10M) answered by `:TIMebase:SCALe?`
-// as written until the screen's next step instead of the 2 ms/div it holds; a time base answered otherwise than the
-// step then holds it; one layout or source only.
+// Break it catches (G-ACQ-73): a time base the own path does not cover (50 ms/div: the record and AUTO's timeout
+// beyond the capture's limit) answered by `:TIMebase:SCALe?` as written until the screen's next step instead of the
+// 20 ms/div it holds; a time base answered otherwise than the step then holds it; one layout or source only.
 #[test]
 fn a_held_time_base_is_answered_as_held() {
-    let held = held_answers(2e-3, 10_000_000, |_, _| {
-        vec![(":TIM:SCAL 2e-4".into(), ":TIM:SCAL?".into(), "2.000000E-04".into())]
-    });
+    let held =
+        held_answers(20e-3, 10_000, |_, _| vec![(":TIM:SCAL 5e-2".into(), ":TIM:SCAL?".into(), "5.000000E-02".into())]);
     assert!(held > 0);
-    let mut s = running(&Default::default(), 1, 0, 2e-3, 10_000_000);
-    assert_eq!(answered(&mut s, ":TIM:SCAL 2e-4", ":TIM:SCAL?", true).0, "2.000000E-03", "one input alone");
+    let mut s = running(&Default::default(), 1, 0, 20e-3, 10_000);
+    assert_eq!(answered(&mut s, ":TIM:SCAL 5e-2", ":TIM:SCAL?", true).0, "2.000000E-02", "one input alone");
 }
 
 // Break it catches (G-ACQ-73): Peak where the layout covers Normal only (three or four inputs) answered by
@@ -156,18 +155,18 @@ fn the_1_gsas_band_hold_is_answered_at_once() {
 }
 
 // Break it catches: a line of two settings held as one (the step's view of both at once) instead of one command after
-// the other as separate lines are: from 2 us/div and 10k on one input, `:TIMebase:SCALe 1e-7;:ACQuire:MDEPth 1K`
-// takes 100 ns/div at 10k first, which it does not cover (4 GSa/s): held to the nearest time base covered at 10k
-// that is not the 1 GSa/s cell, 2 us/div, then 1k there. The step's view of both at once took 100 ns/div at 1k
-// (1 GSa/s).
+// the other as separate lines are: from 2 us/div and 1k on one input, `:TIMebase:SCALe 2e-8;:ACQuire:MDEPth 10K`
+// takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read): held to the nearest time
+// base covered at 1k that is not the 1 GSa/s cell, 200 ns/div, then 10k there. The step's view of both at once took
+// 20 ns/div at 10k (500 MSa/s).
 // Likewise `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps
 // Auto, which the mode's entry replaced when the step saw both at once. Also the outcome depending on the line's split.
 #[test]
 fn a_line_of_settings_is_held_one_command_at_a_time() {
     for source in 0..4 {
         let mut outcomes = Vec::new();
-        for lines in [&[":TIM:MAIN:SCAL 1e-7;:ACQ:MDEP 1K"][..], &[":TIM:MAIN:SCAL 1e-7", ":ACQ:MDEP 1K"][..]] {
-            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
+        for lines in [&[":TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K"][..], &[":TIM:MAIN:SCAL 2e-8", ":ACQ:MDEP 10K"][..]] {
+            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 1000);
             for line in lines {
                 s.scpi_line(line);
             }
@@ -175,7 +174,7 @@ fn a_line_of_settings_is_held_one_command_at_a_time() {
             outcomes.push(q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?"));
         }
         assert_eq!(outcomes[0], outcomes[1], "CH{}: one line as two", source + 1);
-        assert_eq!(outcomes[0], "2.000000E-06;1.000000E+03", "CH{}", source + 1);
+        assert_eq!(outcomes[0], "2.000000E-07;1.000000E+04", "CH{}", source + 1);
         // High res, then Auto: the mode's entry takes its depth at the first command, Auto is the second's
         let mut depths = Vec::new();
         for lines in [&[":ACQ:TYPE HRES;:ACQ:MDEP AUTO"][..], &[":ACQ:TYPE HRES", ":ACQ:MDEP AUTO"][..]] {
@@ -447,20 +446,69 @@ fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
 }
 
 // Break it catches: a time base and a depth in one line ending at another time base, depth or rate in one order than
-// in the other, or at another time base than stock's. On an MHO984 on 2026-12-18 with CH1 alone, from 2 us/div at
-// 10k, `:TIMebase:MAIN:SCALe 1e-6;:ACQuire:MDEPth 1K` gave 2 us/div (1 us/div at 1k was held: 50 MSa/s is half a
-// sample per pixel) where the stock system keeps 1 us/div at 50 MSa/s, a 20 us record for a 10 us screen. Every input
-// alone, as the remote holds take the line one command at a time and the step after it.
+// in the other, or at another time base than stock's; the line's answer other than the settled one; a layout or an
+// input left out. On an MHO984 on 2026-12-18 with CH1 alone, from 2 us/div at 10k,
+// `:TIMebase:MAIN:SCALe 1e-6;:ACQuire:MDEPth 1K` gave 2 us/div (half a sample per pixel at 50 MSa/s was held) where
+// the stock system keeps 1 us/div at 50 MSa/s; with CH1+CH4 at 10M, `:TIMebase:MAIN:SCALe 0.0002` gave 2 ms/div where
+// the stock system keeps 200 us/div at 2 GSa/s, which the own path takes at 500 MSa/s. As the remote holds take the
+// line one command at a time, and the step after it.
 #[test]
 fn a_time_base_and_a_depth_give_stocks_time_base_in_either_order() {
-    for source in 0..4 {
+    let at = |mask: u32, source: usize, (tdiv, depth): (f32, u64), line: &str| {
+        let mut s = running(&Default::default(), mask, source, tdiv, depth);
+        let answer = q(&mut s, &format!("{line};:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?"));
+        s.ui.step(0.02);
+        let settled = q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?");
+        assert_eq!(answer, settled, "{mask:#06b} CH{} {line}: the line's answer", source + 1);
+        settled
+    };
+    for (mask, source) in layouts() {
+        let case = format!("{mask:#06b} CH{}", source + 1);
+        // stock's rates where they are covered: 50 MSa/s at 1k and 1 us/div, 5 MSa/s at 10k and 200 us/div
         for line in [":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K", ":ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6"] {
-            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
-            let answer = q(&mut s, &format!("{line};:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?"));
-            s.ui.step(0.02);
-            let settled = q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?");
-            assert_eq!(settled, "1.000000E-06;1.000000E+03;5.000000E+07", "CH{} {line}", source + 1);
-            assert_eq!(answer, settled, "CH{} {line}: the line's answer", source + 1);
+            assert_eq!(
+                at(mask, source, (2e-6, 10_000), line),
+                "1.000000E-06;1.000000E+03;5.000000E+07",
+                "{case} {line}"
+            );
         }
+        for line in [":ACQ:MDEP 10K;:TIM:OFFS 0;:TIM:MAIN:SCAL 2e-4", ":TIM:MAIN:SCAL 2e-4;:TIM:OFFS 0;:ACQ:MDEP 10K"] {
+            assert_eq!(
+                at(mask, source, (2e-3, 10_000_000), line),
+                "2.000000E-04;1.000000E+04;5.000000E+06",
+                "{case} {line}"
+            );
+        }
+        // stock's 2 GSa/s (and 4 or 1 GSa/s): 500 MSa/s and the time base kept
+        assert_eq!(
+            at(mask, source, (5e-3, 10_000_000), ":TIM:MAIN:SCAL 2e-4"),
+            "2.000000E-04;1.000000E+07;5.000000E+08",
+            "{case}"
+        );
+        for line in [":TIM:MAIN:SCAL 2e-4;:ACQ:MDEP 10M", ":ACQ:MDEP 10M;:TIM:MAIN:SCAL 2e-4"] {
+            assert_eq!(
+                at(mask, source, (5e-3, 10_000), line),
+                "2.000000E-04;1.000000E+07;5.000000E+08",
+                "{case} {line}"
+            );
+        }
+    }
+}
+
+// Break it catches: the 1 GSa/s setting of one input with its Stray file refused moving the time base or holding the
+// band (it is taken at 500 MSa/s with the full bandwidth); with the table, other than 1 GSa/s and 20 MHz; a layout
+// of two or more inputs taking 1 GSa/s.
+#[test]
+fn the_one_gigasample_setting_without_its_stray_table_keeps_the_time_base_at_500_msas() {
+    for (mask, source) in layouts() {
+        for ready in [false, true] {
+            crate::board::mho::test_stray_ready(ready);
+            let mut s = running(&Default::default(), mask, source, 2e-6, 10_000);
+            let answer = q(&mut s, &format!(":TIM:MAIN:SCAL 1e-6;:TIM:SCAL?;:ACQ:SRAT?;:CHAN{}:BWL?", source + 1));
+            let one = mask.count_ones() == 1;
+            let want = if ready && one { "1.000000E-06;1.000000E+09;20M" } else { "1.000000E-06;5.000000E+08;AUTO" };
+            assert_eq!(answer, want, "{mask:#06b} CH{} Stray ready {ready}", source + 1);
+        }
+        crate::board::mho::test_stray_ready(true);
     }
 }

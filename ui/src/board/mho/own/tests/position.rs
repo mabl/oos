@@ -31,7 +31,8 @@ fn hold(m: &mut Model, shape: ff::AcquisitionShape) -> Vec<&'static str> {
 fn covered_view(m: &Model, shape: ff::AcquisitionShape) -> Option<ff::View> {
     let timebase_fs = ff::timebase_key(tscales()[m.tscale] as f64)?;
     let depth = if m.mdepth == 0 { ff::AUTO_DEPTH } else { mdepths()[m.mdepth].1 as u32 };
-    let v = shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal).ok()?;
+    let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
+    let v = shape.view(&h, ff::Processing::Normal, ff::RateCells::STANDARD).ok()?;
     (v.rate <= ff::RATE_MAX).then_some(v)
 }
 
@@ -44,7 +45,7 @@ fn requested_position(m: &Model, shape: ff::AcquisitionShape, dt: i64) -> i64 {
     wanted.push(a.vertical.expect("the source's request"));
     let p = screen_position(m.delay, dt);
     for w in wanted {
-        let h = requested_horizontal(a.shape, &w);
+        let h = requested_horizontal(a.shape, &w, cells_of(crate::board::mho::stray_ready(), &w));
         assert_eq!(h.map(|h| h.delay_fs), Ok(p), "{:#06b} {} s", shape.mask(), m.delay);
     }
     p

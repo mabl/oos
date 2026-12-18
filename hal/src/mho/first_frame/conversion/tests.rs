@@ -9,6 +9,7 @@ use crate::mho::fir::{
     selection::{InputSetting, Model},
     AdcSample, WaveformGain, TAPS,
 };
+use crate::mho::first_frame::RateCells;
 use crate::mho::first_frame::{
     channel_book, tests::payloads, Coupling, Horizontal, Sweep, Vertical, Wpu, RATE_MAX, SCALE_NV, SINGLE_HIGH_RATE,
 };
@@ -103,7 +104,7 @@ fn inputs(mask: u32, cals: &[Cal; 4]) -> [Option<PlannedInput<'_>>; 4] {
 /// The uncompressed 1 GSa/s Normal view of one input at 10 us/div, its whole 100k record.
 fn view_1g() -> View {
     let h = Horizontal { timebase_fs: 10 * US, depth: 100_000, delay_fs: 0 };
-    let v = AcquisitionShape::Single(Ch4).view(&h, Processing::Normal).unwrap();
+    let v = AcquisitionShape::Single(Ch4).view(&h, Processing::Normal, RateCells::HIGH).unwrap();
     assert_eq!((v.rate, v.compression), (SINGLE_HIGH_RATE, 1));
     v
 }
@@ -290,12 +291,12 @@ fn a_plan_binds_only_its_own_view() {
     let single = plan(Model::Mho934, 0b1000, Ch4);
     let ok = Conversion::planned(&single, &view_1g(), inputs(0b1000, &cals)).unwrap();
     let shape = AcquisitionShape::Single(Ch4);
-    let peak = shape.view(&crate::mho::first_frame::FIRST_HORIZONTAL, Processing::Peak).unwrap();
-    let slow = shape.view(&crate::mho::first_frame::FIRST_HORIZONTAL, Processing::Normal).unwrap();
+    let peak = shape.view(&crate::mho::first_frame::FIRST_HORIZONTAL, Processing::Peak, RateCells::HIGH).unwrap();
+    let slow = shape.view(&crate::mho::first_frame::FIRST_HORIZONTAL, Processing::Normal, RateCells::HIGH).unwrap();
     let deep = Horizontal { timebase_fs: 1000 * US, depth: 10_000_000, delay_fs: 0 };
-    let compressed = shape.view(&deep, Processing::Normal).unwrap();
+    let compressed = shape.view(&deep, Processing::Normal, RateCells::HIGH).unwrap();
     assert_eq!((compressed.rate, compressed.compression > 1), (SINGLE_HIGH_RATE, true));
-    let other = AcquisitionShape::Single(Ch1).view(&view_1g().h, Processing::Normal).unwrap();
+    let other = AcquisitionShape::Single(Ch1).view(&view_1g().h, Processing::Normal, RateCells::HIGH).unwrap();
     for (v, why) in [(peak, "Peak"), (slow, "another rate"), (compressed, "compressed")] {
         assert_eq!(Conversion::planned(&single, &v, inputs(0b1000, &cals)), Err(Error::View), "{why}");
         assert_eq!(ok.check(shape, &v), Err(Error::Stale), "{why}");
@@ -315,7 +316,7 @@ fn a_plan_binds_only_its_own_view() {
     // A plan without uploads (500 MSa/s) still needs its own rate and Normal view, but takes a compressed one.
     let mut bypass = plan_settings(Model::Mho934, 0b1000, Ch4, RATE_MAX);
     let h = Horizontal { timebase_fs: 2000 * US, depth: 10_000_000, delay_fs: 0 };
-    let low = shape.view(&h, Processing::Normal).unwrap();
+    let low = shape.view(&h, Processing::Normal, RateCells::HIGH).unwrap();
     assert_eq!((low.rate, low.compression > 1), (RATE_MAX, true));
     let bypass_plan = NormalPlan::new(bypass, PairPhase::First).unwrap();
     let c = Conversion::planned(&bypass_plan, &low, inputs(0b1000, &cals)).unwrap();

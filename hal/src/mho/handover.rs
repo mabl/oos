@@ -20,8 +20,9 @@
 
 use super::adc_start::{Fpga, Shadows, UNITS};
 use super::first_frame::{
-    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, AcquisitionShape, Band, Coupling, Gear,
-    Horizontal, OffsetDac, Scope, Settings, SingleChannel, Sweep, Vertical, OFFSET_DAC,
+    check_settings, depth_of_text, depth_text, rate_of_text, rate_text, timebase_of_text, timebase_text,
+    AcquisitionShape, Band, Coupling, Gear, Horizontal, OffsetDac, Processing, RateCells, Scope, Settings,
+    SingleChannel, Sweep, Vertical, OFFSET_DAC,
 };
 use std::path::Path;
 
@@ -76,29 +77,36 @@ pub(super) fn result_line(serial: u64, scale_nv: i64, h: &Horizontal) -> String 
     channel_result_line(serial, scale_nv, h, SingleChannel::Ch4)
 }
 
+/// The RESULT line of a start at `h` on `channel` alone, at the rate of its view without the 1 GSa/s cell.
 #[cfg(test)]
 fn channel_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel) -> String {
-    result_line_for(serial, scale_nv, h, AcquisitionShape::Single(channel))
+    let shape = AcquisitionShape::Single(channel);
+    let rate = shape.view(h, Processing::Normal, RateCells::STANDARD).map_or(0, |v| v.rate);
+    result_line_for(serial, scale_nv, h, shape, rate)
 }
 
 /// The canonical RESULT line for the acquisition shape and settings handed to the screen.
-pub fn result_line_for(serial: u64, scale_nv: i64, h: &Horizontal, shape: AcquisitionShape) -> String {
+/// The rate is the start's view's (`rate`): 500 MSa/s where the 1 GSa/s cell was not taken (its Stray file refused), so
+/// that a run meant for the cell cannot pass as it.
+pub fn result_line_for(serial: u64, scale_nv: i64, h: &Horizontal, shape: AcquisitionShape, rate: u64) -> String {
     let channels = shape.active().map(|(_, ch)| format!("CH{}", ch.index() + 1)).collect::<Vec<_>>().join("+");
     let points = if shape.lanes() != 1 { "points/channel" } else { "points" };
     format!(
-        "RESULT: acquiring {} at 1 MOhm, DC, {} mV/div, {}, {} {}, edge trigger on CH{} (own start {:016x})",
+        "RESULT: acquiring {} at 1 MOhm, DC, {} mV/div, {}, {} {}, {}, edge trigger on CH{} (own start {:016x})",
         channels,
         scale_nv as f64 / 1e6,
         timebase_text(h.timebase_fs),
         depth_text(h.depth),
         points,
+        rate_text(rate),
         shape.trigger().index() + 1,
         serial
     )
 }
 
 /// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line_for` of
-/// it at a scale of the grid and a time base and depth `view` covers; None for any other line.
+/// it at a scale of the grid, a time base and depth `view` covers and the rate of a view of them with or without the
+/// 1 GSa/s cell; None for any other line.
 pub fn serial_of(line: &str) -> Option<u64> {
     let line = line.trim();
     let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
@@ -113,13 +121,21 @@ pub fn serial_of(line: &str) -> Option<u64> {
     let shape = AcquisitionShape::from_mask(mask, channel).ok()?;
     let (mv, rest) = rest.split_once(" mV/div, ")?;
     let (tb, rest) = rest.split_once(", ")?;
-    let depth = rest.split_once(" points")?.0;
+    let (depth, rest) = rest.split_once(" points")?;
+    let rest = rest.strip_prefix("/channel").unwrap_or(rest);
+    let rate = rate_of_text(rest.strip_prefix(", ")?.split_once(", edge trigger")?.0)?;
     let nv = (mv.parse::<f64>().ok()? * 1e6).round() as i64;
     let h = Horizontal { timebase_fs: timebase_of_text(tb)?, depth: depth_of_text(depth)?, delay_fs: 0 };
-    (super::first_frame::on_grid(nv)
-        && shape.view(&h, super::first_frame::Processing::Normal).is_ok()
-        && line == result_line_for(n, nv, &h, shape))
-    .then_some(n)
+    let rated = [RateCells::STANDARD, RateCells::HIGH]
+        .into_iter()
+        .any(|cells| shape.view(&h, Processing::Normal, cells).is_ok_and(|v| v.rate == rate));
+    (super::first_frame::on_grid(nv) && rated && line == result_line_for(n, nv, &h, shape, rate)).then_some(n)
+}
+
+/// Whether a start covers `h` in `shape`, with or without the 1 GSa/s cell (which the start took is the snapshot's,
+/// `Session::accept_handover`).
+fn covered(shape: AcquisitionShape, h: &Horizontal) -> bool {
+    [RateCells::STANDARD, RateCells::HIGH].into_iter().any(|cells| shape.view(h, Processing::Normal, cells).is_ok())
 }
 
 /// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
@@ -456,10 +472,9 @@ fn consistent(st: &State) -> Result<(), String> {
         return Err("the selector is not the model's full-bandwidth selector".into());
     }
     super::start_inputs::fitted(st.scope.shape, profile.channels)?;
-    st.scope
-        .shape
-        .view(&st.horizontal, super::first_frame::Processing::Normal)
-        .map_err(|_| "the horizontal setting is not one covered".to_string())?;
+    if !covered(st.scope.shape, &st.horizontal) {
+        return Err("the horizontal setting is not one covered".into());
+    }
     if st.horizontal.delay_fs != 0 {
         return Err("the horizontal position is not the start's 0".into());
     }
@@ -633,20 +648,23 @@ pub fn remove(path: &Path) -> Result<(), String> {
 }
 
 /// Whether the state `s` may be taken in the boot `boot` after the start whose RESULT text (`acq::START_RESULT`) is
-/// `result`: the same boot, the serial, the scale, the time base and the depth of the last RESULT line, not taken
-/// before.
+/// `result`: the same boot, the serial, the scale, the time base, the depth and the rate (of the state's view with the
+/// cells its start took, `Scope::start_cells`) of the last RESULT line, not taken before.
 pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
     if s.boot != boot {
         return Err("the hand-over is of another boot".into());
     }
     let last = result.lines().rev().find(|l| l.trim().starts_with("RESULT:"));
+    let rate = s.scope.shape.view(&s.horizontal, Processing::Normal, s.scope.start_cells()).map_or(0, |v| v.rate);
     match last.and_then(serial_of) {
         Some(n)
             if n == s.serial
                 && last.map(str::trim)
-                    == Some(&result_line_for(n, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape)) => {}
+                    == Some(&result_line_for(n, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape, rate)) => {}
         Some(n) if n == s.serial => {
-            return Err("the last start's RESULT line names another scale, time base or depth than the hand-over".into())
+            return Err(
+                "the last start's RESULT line names another scale, time base, depth or rate than the hand-over".into()
+            )
         }
         Some(_) => return Err("the hand-over is not of the last start".into()),
         None => return Err("the last start handed nothing over (its RESULT line)".into()),
@@ -830,7 +848,7 @@ mod tests {
             }
             s.afe[c][10] = dac.code(s.settings.offset_nv);
         }
-        let result = result_line_for(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape);
+        let result = state_line(&s);
         assert_eq!(parse(&text(&s)).unwrap(), s);
         assert_eq!(serial_of(&result), Some(s.serial));
         check(&s, BOOT, &result).unwrap();
@@ -838,6 +856,12 @@ mod tests {
         assert!(check(&s, BOOT, &result.replace("on CH4", "on CH2")).is_err());
         s.afe[2][10] ^= 1;
         assert!(parse(&text(&s)).unwrap_err().contains("CH3's offset DAC word"));
+    }
+
+    /// The RESULT line of the start that handed `s` over: its view's rate with the cells the start took.
+    fn state_line(s: &State) -> String {
+        let rate = s.scope.shape.view(&s.horizontal, Processing::Normal, s.scope.start_cells()).unwrap().rate;
+        result_line_for(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape, rate)
     }
 
     #[test]
@@ -852,9 +876,13 @@ mod tests {
         s.extra_cal[3] = Some((1.2, dac4));
         s.afe[0][10] = s.dac.code(s.settings.offset_nv);
         s.gear[0] = Some(Gear::Released);
-        let line = result_line_for(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.shape);
+        let line = state_line(&s);
         assert_eq!(parse(&text(&s)).unwrap(), s);
         check(&s, BOOT, &line).unwrap();
+        // the rate its start took: a line of another rate is not of this hand-over, one no view has is no line
+        let fast = line.replace(", 5 MSa/s,", ", 500 MSa/s,");
+        assert!(check(&s, BOOT, &fast).is_err() && serial_of(&fast).is_none());
+        assert!(serial_of(&line.replace(", 5 MSa/s,", ",")).is_none(), "a line without its rate");
         assert!(check(&s, BOOT, &line.replace("CH1+CH4", "CH1").replace("points/channel", "points")).is_err());
         let mut bad = s.clone();
         bad.afe[3][10] ^= 1;
@@ -903,15 +931,22 @@ mod tests {
         assert!(result_line(1, 50_000_000, &FIRST_HORIZONTAL).contains("own start 0000000000000001"));
         // other time bases and depths of the grid, by their screen's names
         let fast = Horizontal { timebase_fs: 200_000_000, depth: 1_000, delay_fs: 0 };
-        assert!(result_line(1, 50_000_000, &fast).contains("50 mV/div, 200 ns/div, 1k points, edge"));
+        assert!(result_line(1, 50_000_000, &fast).contains("50 mV/div, 200 ns/div, 1k points, 500 MSa/s, edge"));
         assert_eq!(serial_of(&result_line(7, 50_000_000, &fast)), Some(7));
         let deep = Horizontal { timebase_fs: 20_000_000_000_000, depth: 1_000_000, delay_fs: 0 };
         assert!(result_line(1, 50_000_000, &deep).contains("20 ms/div, 1M points"));
         assert_eq!(serial_of(&result_line(7, 50_000_000, &deep)), Some(7));
         let high = Horizontal { timebase_fs: 1_000_000_000, depth: 10_000, delay_fs: 0 };
         assert_eq!(serial_of(&result_line(7, 50_000_000, &high)), Some(7));
-        let refused = Horizontal { timebase_fs: 500_000_000, ..high };
-        assert_eq!(serial_of(&result_line(7, 50_000_000, &refused)), None, "2 GSa/s: not covered");
+        // the 1 GSa/s setting names the rate its start took: the cell's, or 500 MSa/s with the Stray file refused
+        let one = AcquisitionShape::Single(SingleChannel::Ch4);
+        let cell = result_line_for(7, 50_000_000, &high, one, super::super::first_frame::SINGLE_HIGH_RATE);
+        assert!(cell.contains("10k points, 1 GSa/s, edge") && serial_of(&cell) == Some(7), "{cell}");
+        assert!(result_line(7, 50_000_000, &high).contains("10k points, 500 MSa/s, edge"));
+        let kept = Horizontal { timebase_fs: 500_000_000, ..high };
+        assert_eq!(serial_of(&result_line(7, 50_000_000, &kept)), Some(7), "2 GSa/s: covered at 500 MSa/s");
+        let refused = Horizontal { timebase_fs: 50_000_000, depth: 1000, delay_fs: 0 };
+        assert_eq!(serial_of(&result_line(7, 50_000_000, &refused)), None, "a capture's frames beyond one read");
         assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("1k points", "1000 points")), None);
         assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("200 ns/div", "0.2 us/div")), None);
     }
@@ -952,7 +987,7 @@ mod tests {
             (replace("horizontal", "horizontal 2e11 10000 0"), "whole time base"),
             (replace("horizontal", "horizontal 200000000000 10k 0"), "whole depth"),
             (replace("horizontal", "horizontal 200000000000 10000 x"), "whole position"),
-            (replace("horizontal", "horizontal 500000000 10000 0"), "horizontal setting is not one covered"),
+            (replace("horizontal", "horizontal 50000000 1000 0"), "horizontal setting is not one covered"),
             (replace("horizontal", "horizontal 200000000000 5000000 0"), "horizontal setting is not one covered"),
             (replace("horizontal", "horizontal 200000000000 10000 1000000000000000"), "not one covered"),
             (replace("horizontal", "horizontal 200000000000 10000 -400000000000"), "position is not the start's 0"),
@@ -1020,7 +1055,7 @@ mod tests {
         assert!(take(&path, BOOT, &other_scale, 9).unwrap_err().contains("names another scale"));
         let deep = Horizontal { depth: 100_000, ..FIRST_HORIZONTAL };
         let other_depth = format!("{}\n", result_line(s.serial, 50_000_000, &deep));
-        assert!(take(&path, BOOT, &other_depth, 9).unwrap_err().contains("time base or depth"));
+        assert!(take(&path, BOOT, &other_depth, 9).unwrap_err().contains("time base, depth or rate"));
         let failed =
             format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL));
         assert!(take(&path, BOOT, &failed, 9).unwrap_err().contains("handed nothing over"));

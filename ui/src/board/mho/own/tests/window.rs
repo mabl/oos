@@ -54,11 +54,113 @@ fn a_window_wider_than_the_screen_draws_the_trigger_at_zero() {
     const US: i64 = 1_000_000_000;
     for (mask, source, shape) in layouts() {
         for (s, d) in [(US, 1000), (US / 2, 1000), (5 * US, 1000), (5 * US, 10_000), (50 * US, 100_000)] {
-            let v = shape.view(&ff::Horizontal { timebase_fs: s, depth: d, delay_fs: 0 }, ff::Processing::Normal);
+            let h = ff::Horizontal { timebase_fs: s, depth: d, delay_fs: 0 };
+            let v = shape.view(&h, ff::Processing::Normal, ff::RateCells::STANDARD);
             let v = v.unwrap_or_else(|e| panic!("{mask:#06b} {s} {d}: {e}"));
             assert!(i128::from(v.memory_length) * i128::from(v.dt) > i128::from(10 * s), "{mask:#06b} {s} {d}");
             let (t, within) = drawn_crossing(&v, shape, source);
             assert!(t.abs() <= within * (1.0 + 1e-6), "{mask:#06b} CH{} {s} fs {d}: the edge at {t} s", source + 1);
         }
     }
+}
+
+// Break it catches: a window of the 500 MSa/s fallback (stock's rate above those admitted: the record longer than the
+// screen, the screen's part in its middle) drawn off the screen's centre, also a far start in a deep record and a
+// compressed window; a layout or an input left out. 10M at 200 us/div (the pair's case of 2026-12-18), 10k at 1 us/div
+// and at 200 ns/div, 1M at 10 us/div, 25M at 1 ms/div (compressed), 100M at 1 us/div on one input.
+#[test]
+fn a_window_of_the_500_msas_fallback_draws_the_trigger_at_zero() {
+    const US: i64 = 1_000_000_000;
+    for (mask, source, shape) in layouts() {
+        let cells = [
+            (200 * US, 10_000_000),
+            (US, 10_000),
+            (US / 5, 10_000),
+            (10 * US, 1_000_000),
+            (1000 * US, 25_000_000),
+            (US, 100_000_000),
+        ];
+        for (s, d) in cells.into_iter().filter(|&(_, d)| shape.lane_mode().supported_depth(d)) {
+            let h = ff::Horizontal { timebase_fs: s, depth: d, delay_fs: 0 };
+            let v = shape.view(&h, ff::Processing::Normal, ff::RateCells::STANDARD);
+            let v = v.unwrap_or_else(|e| panic!("{mask:#06b} {s} {d}: {e}"));
+            assert_eq!(v.rate, ff::RATE_MAX, "{mask:#06b} {s} {d}");
+            let (t, within) = drawn_crossing(&v, shape, source);
+            assert!(t.abs() <= within * (1.0 + 1e-6), "{mask:#06b} CH{} {s} fs {d}: the edge at {t} s", source + 1);
+        }
+    }
+}
+
+// Break it catches: the screen moving a time base that an admitted rate covers (stock's, or 500 MSa/s where stock's is
+// above those admitted), with or without the 1 GSa/s cell's Stray table, at any depth of the layout; a time base
+// kept that no view covers. Held: 1k from 50 ns/div down (a capture's frames beyond one read) and from 50 ms/div up
+// (the record and AUTO's timeout beyond the capture's limit). Every layout and input, Normal and an edge trigger.
+#[test]
+fn the_screen_keeps_every_time_base_but_the_held_ends() {
+    use crate::board::mho::own_target_within;
+    let ts = tscales();
+    let depths = crate::model::mdepths();
+    let mut kept = 0;
+    for (_, _, shape) in layouts() {
+        let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
+        for stray_ready in [false, true] {
+            for (k, &(_, d)) in depths.iter().enumerate() {
+                if d != 0 && !shape.lane_mode().supported_depth(d as u32) {
+                    continue;
+                }
+                for (i, &t) in ts.iter().enumerate() {
+                    let Some(s) = ff::timebase_key(t as f64) else { continue };
+                    let mut m = Model { tscale: i, mdepth: k, ..Model::default() };
+                    let held = own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
+                    let ends = (d == 1000 && s <= 50_000_000) || (d == 0 && s <= 50_000_000) || s >= 50_000_000_000_000;
+                    let case = format!("{:#06b} {} fs {d} ready {stray_ready}: {held:?}", shape.mask(), s);
+                    assert_eq!(m.tscale != i, ends, "{case}");
+                    kept += usize::from(m.tscale == i);
+                }
+            }
+        }
+    }
+    assert!(kept > 0);
+}
+
+// Break it catches: the screen's holds leaving a setting that a second look changes again: the rate cells judged
+// before the mode or the trigger type was held (Peak, High res or Average, or a Slope trigger, at the 1 GSa/s cell of
+// one input with the Stray table: the time base and band of 500 MSa/s, then the mode held to Normal, and the next
+// look holds the band to 20 MHz). Every layout and input, both Stray states, the modes and trigger types, every depth
+// and time base.
+#[test]
+fn a_second_look_of_the_holds_changes_nothing() {
+    use crate::board::mho::own_target_within;
+    use crate::model::TrigType;
+    let ts = tscales();
+    let depths = crate::model::mdepths();
+    let mut looked = 0;
+    for (_, source, shape) in layouts() {
+        let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
+        for stray_ready in [false, true] {
+            for acq in [AcqMode::Normal, AcqMode::Peak, AcqMode::HiRes, AcqMode::Average] {
+                for trig_type in [TrigType::Edge, TrigType::Pulse, TrigType::Slope] {
+                    for k in 0..depths.len() {
+                        for i in (0..ts.len()).filter(|&i| ff::timebase_key(ts[i] as f64).is_some()) {
+                            let mut m = Model { tscale: i, mdepth: k, acq, trig_type, ..Model::default() };
+                            m.set_trigger_wave(WaveId::Ch(source), false);
+                            own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
+                            let once = m.clone();
+                            let again = own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
+                            let case = format!(
+                                "{:#06b} CH{} ready {stray_ready} {acq:?} {trig_type:?} {} at {} s/div",
+                                shape.mask(),
+                                source + 1,
+                                depths[k].1,
+                                ts[i]
+                            );
+                            assert!(m == once && again.is_empty(), "{case}: {again:?}");
+                            looked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(looked > 0);
 }
