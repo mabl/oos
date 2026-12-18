@@ -262,7 +262,8 @@ fn main() {
                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
                     // what the package is, not whether this scope would install it (`install` says that)
                     provenance(&p, m, false);
-                    match card::check_image_for(img, backend) {
+                    // either kind of kernel: a host has no running image to compare it with (`install` checks that)
+                    match card::check_image_startable(img, backend) {
                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
                     }

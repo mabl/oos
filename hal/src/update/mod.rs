@@ -37,7 +37,7 @@ pub mod reconcile;
 pub mod release;
 
 pub use card::Card;
-use card::{check_image, check_image_for, Region};
+use card::{check_image_for, Region};
 use hash::{hex, unhex};
 use std::path::{Path, PathBuf};
 

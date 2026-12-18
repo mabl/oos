@@ -21,6 +21,10 @@
 //! partitions `oos-image` and `oos-rollback` lie where `recovery` and the rollback slot lie on the stock card, so the
 //! regions above stay; there is no boot magic: U-Boot always starts `oos-image` and falls back to `oos-rollback` by
 //! itself.
+//!
+//! An image's kernel is an arm64 `Image`, or an x86_64 `bzImage` for a virtual machine laid out like such a card
+//! (`KernelArch`). Only one of the kind the running image names (`OOS_KERNEL_ARCH` in its board file, arm64 when it
+//! names none) is written to the card or kept there.
 
 mod identity;
 
@@ -96,6 +100,62 @@ pub fn card_controller_of(board_file: &str) -> String {
         .filter(|v| !v.is_empty())
         .unwrap_or(ACTIVE.card_controller)
         .to_string()
+}
+
+/// The CPU an image's kernel is for, from the kernel's own header.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KernelArch {
+    /// an arm64 `Image`: magic `ARM\x64` at 0x38 (the scope)
+    Arm64,
+    /// an x86_64 `bzImage`: the boot protocol's `HdrS` at 0x202 and a 64-bit entry (`XLF_KERNEL_64`, bit 0 of
+    /// `xloadflags` at 0x236): a virtual machine
+    X86_64,
+}
+
+impl KernelArch {
+    pub fn of(kernel: &[u8]) -> Option<KernelArch> {
+        if kernel.get(0x38..0x3c) == Some(b"ARM\x64") {
+            Some(KernelArch::Arm64)
+        } else if kernel.get(0x202..0x206) == Some(b"HdrS") && kernel.get(0x236).is_some_and(|f| f & 1 != 0) {
+            Some(KernelArch::X86_64)
+        } else {
+            None
+        }
+    }
+
+    /// As the board file names it (`OOS_KERNEL_ARCH`).
+    pub fn name(self) -> &'static str {
+        match self {
+            KernelArch::Arm64 => "arm64",
+            KernelArch::X86_64 => "x86_64",
+        }
+    }
+
+    /// The kernels the running image starts: its board file's `OOS_KERNEL_ARCH`; arm64 when the file or the key is
+    /// missing (every image for the scope).
+    pub fn of_board_file() -> KernelArch {
+        KernelArch::parse(&board_file())
+    }
+
+    pub fn parse(board_file: &str) -> KernelArch {
+        if board_value(board_file, "OOS_KERNEL_ARCH") == Some("x86_64") {
+            KernelArch::X86_64
+        } else {
+            KernelArch::Arm64
+        }
+    }
+
+    /// The image's kernel is of this kind.
+    pub fn check(self, info: &ImageInfo) -> Result<(), String> {
+        if info.arch != self {
+            return Err(format!(
+                "the image's kernel is for {}, this system starts {} kernels",
+                info.arch.name(),
+                self.name()
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Backend {
@@ -221,6 +281,8 @@ pub struct ImageInfo {
     pub name: String,
     /// The loader's id (SHA-1, first 20 bytes of the id field).
     pub id: [u8; 20],
+    /// What the kernel is for (`check_image`; arm64 from the header alone).
+    pub arch: KernelArch,
 }
 
 /// Header fields only (first 2 KiB): length and name, no id check.
@@ -240,7 +302,7 @@ pub fn image_header(b: &[u8]) -> Result<ImageInfo, String> {
     let name = String::from_utf8_lossy(&b[48..64]).trim_end_matches('\0').to_string();
     let mut id = [0u8; 20];
     id.copy_from_slice(&b[576..596]);
-    Ok(ImageInfo { len, name, id })
+    Ok(ImageInfo { len, name, id, arch: KernelArch::Arm64 })
 }
 
 /// The whole image: header, section lengths and the loader's SHA-1 id (an image the loader would refuse is
@@ -276,9 +338,9 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
             hex(&id)
         ));
     }
-    if ks == 0 || &b[k0 + 0x38..k0 + 0x3c] != b"ARM\x64" {
-        return Err("kernel is not an arm64 Image".into());
-    }
+    let Some(arch) = KernelArch::of(&b[k0..k0 + ks]) else {
+        return Err("kernel is neither an arm64 Image nor an x86_64 bzImage".into());
+    };
     // where the loader puts the parts (docs/boot.md): the kernel at 0x280000 below 0x3a00000, ramdisk and second at
     // 0x4bf0000 together below 0x3000000 bytes
     let [kaddr, raddr] = [12, 20].map(|o| u32::from_le_bytes(crate::bytes_at(b, o)));
@@ -294,14 +356,24 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
     if rs + ss >= 0x0300_0000 {
         return Err(format!("ramdisk and second of {} bytes reach past 0x3000000", rs + ss));
     }
+    Ok(ImageInfo { arch, ..info })
+}
+
+/// `check_image` and the image is one `backend` starts (`Backend::check_startable`), for a kernel of either kind:
+/// what a package is, as the host tools (`oos-update pack`, `verify`) say it, which run on no scope and have no
+/// running image to compare its kernel with.
+pub fn check_image_startable(b: &[u8], backend: Backend) -> Result<ImageInfo, String> {
+    let info = check_image(b)?;
+    backend.check_startable(b)?;
     Ok(info)
 }
 
-/// `check_image`, and the image is one `backend` starts (`Backend::check_startable`): what an image on the card must
-/// pass before it is kept as the rollback image, written back or selected.
+/// `check_image_startable` and the image's kernel is of the kind the running image starts
+/// (`KernelArch::of_board_file`): what an image must pass before it is written to the card, kept as the rollback
+/// image, written back or selected.
 pub fn check_image_for(b: &[u8], backend: Backend) -> Result<ImageInfo, String> {
-    let info = check_image(b)?;
-    backend.check_startable(b)?;
+    let info = check_image_startable(b, backend)?;
+    KernelArch::of_board_file().check(&info)?;
     Ok(info)
 }
 

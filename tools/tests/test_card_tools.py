@@ -157,5 +157,28 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.peek(RECOVERY_LBA, 8), b"ANDROID!")
 
 
+class BootImageKernels(unittest.TestCase):
+    """oos-bootimg.py packs an arm64 Image or, for a virtual machine, an x86_64 bzImage; nothing else."""
+
+    def setUp(self):
+        self.bi = load_script("oosbootimg", os.path.join(ROOT, "boot", "oos-bootimg.py"))
+
+    def bzimage(self, xloadflags):
+        k = bytearray(8192)
+        k[0x202:0x206] = b"HdrS"
+        k[0x236] = xloadflags
+        return bytes(k)
+
+    def test_an_x86_64_bzimage_is_packed(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            blob = self.bi.build(self.bzimage(1), tiny_dtb(), self.bi.mini_ramdisk(), raw_dtb=True)
+        self.assertEqual(self.bi.parts(blob)[1], self.bzimage(1))
+
+    def test_a_32_bit_bzimage_or_other_kernel_is_refused(self):
+        for k in (self.bzimage(0), bytes(8192)):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.bi.build(k, tiny_dtb(), self.bi.mini_ramdisk(), raw_dtb=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@
 //! the stock loader does not start (one for a card of our own, `card::Backend::check_startable`) counts as damaged, in
 //! `recovery` and in the slot alike.
 
-use super::card::{check_image, check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
+use super::card::{check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
 use super::hash::{hex, Sha256};
 use super::pkg;
 use std::borrow::Cow;
@@ -207,7 +207,7 @@ const BAD_RECOVERY_STICK: &str =
 
 /// The package and its image for the stock card, before anything is written: the stock system starts from the stock
 /// card, so a card opened for U-Boot and a package for a card of our own are refused, and the image must be one the
-/// stock loader starts.
+/// stock loader starts (its kind and its kernel's: an x86_64 one never goes to a scope).
 fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Result<(pkg::Header, &'a [u8]), String> {
     if card.backend != Backend::StockRecovery {
         return Err(format!(
@@ -225,8 +225,7 @@ fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Re
             _ => e,
         }
     })?;
-    check_image(img)?;
-    Backend::StockRecovery.check_startable(img)?;
+    check_image_for(img, Backend::StockRecovery)?;
     Ok((h, img))
 }
 
