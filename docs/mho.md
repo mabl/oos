@@ -407,7 +407,10 @@ the list must name inputs the model has. Any selected input
 can trigger after startup. All inputs in the frame share the time base but have their own
 scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The unextended
 Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
-three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply.
+three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply. A lower memory limit
+in the unit's profile (`mem.1ch`, `mem.2ch`, `mem.4ch`, taken for the wire lanes: four for three inputs) lowers
+them further: the start refuses a deeper record, the screen takes the deepest depth within it and names it, and
+Auto stays where its record fits.
 Change the mask by starting again: the screen restores live mask changes with a toast.
 The screen first takes the hand-over's inputs and settings. The owner waits for that step before arming
 any input or group, including for Single.
@@ -485,3 +488,28 @@ to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with
 System info. A start that fails switches the ADCs' and front ends' supplies off again and leaves the screen on the
 demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a
 screenshot of the probe compensation signal on the selected input, and `oos-mho-report` as usual ("Reporting back").
+
+### Observing the overload inputs (developers, opt-in)
+
+With `OOS_MHO_OBSERVE_OVERLOAD=1` in the environment of an oos-ui started with `--mho-own`, the own path reads the
+front ends' four overload inputs (`afe_overload_ch1` to `afe_overload_ch4`,
+[protocols/mho-acquisition.md](protocols/mho-acquisition.md#71-the-front-ends-overload-inputs)) while it holds the
+board: from when the board is prepared, through RUN and STOP, until it ends, before the release or the failure's
+clean-up (a failure first takes from the screen what the owner published, so a stalled read cannot leave it shown). Without the variable, or with another value, no line is requested. A thread of its own, at normal priority,
+attempts to read the four lines every 100 us (a late round follows at once) and writes to oos-ui's
+log (`/tmp/oos-ui.log`, lines `oos-ui mho: overload inputs: ...`):
+
+- when it starts, which lines it observes, or why it observes nothing (a line not found or not requested); that reason
+  is written again when the owner ends;
+- after the first round, each line's level at entry: a line low at entry shows a fall only after it was seen high;
+- the first fall from high to low and the first failed read of each line, when seen; later ones are only counted. A
+  failed read is not a level and does not count as seeing the line;
+- at the end, per line: the level at entry and the last, the reads, falls and read errors, and the longest time it was
+  unseen, from the start of one good read to the end of the next (or to the end), so a read that stalls, the line's
+  own or another's, is in it; and how many of these times were over 0.2, 1 and 10 ms.
+
+It is read only and changes nothing else: it drives no line, switches no input, takes no part in the owner's
+readiness, release or failure, and its findings are no error of the acquisition. It is no protection: which input a
+line belongs to is assumed, a line's level at 1 MOhm and the delay of a fall are not known, the 100 us are asked of the
+scheduler, not guaranteed (the longest unseen time is what was measured), and no level is taken to show an input safe.
+It is meant to measure how fresh such a reading can be kept. Not yet run on hardware.

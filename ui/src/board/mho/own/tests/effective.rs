@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
-enum When {
+pub(super) enum When {
     /// while the capture waits for its trigger
     Waiting,
     /// during the read of its frame
@@ -25,7 +25,7 @@ enum When {
 
 /// The own path on CH4 alone with 1 GSa/s prepared (`test_own_hold`), at `tdiv` and `depth` points with the position
 /// `delay`, then Single from the remote session.
-fn single_at(out: &HwShared, tdiv: f32, depth: u64, delay: f32) -> Rc<RefCell<Screen>> {
+pub(super) fn single_at(out: &HwShared, tdiv: f32, depth: u64, delay: f32) -> Rc<RefCell<Screen>> {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let mut s = unstepped(out, Kind::Edge);
     let m = &mut s.ui.m;
@@ -38,14 +38,14 @@ fn single_at(out: &HwShared, tdiv: f32, depth: u64, delay: f32) -> Rc<RefCell<Sc
 }
 
 /// `line`, ending in `*OPC?`, from the remote session, waiting.
-fn opc(s: &mut Screen, line: &str) -> Program {
+pub(super) fn opc(s: &mut Screen, line: &str) -> Program {
     let mut p = Program::new(line);
     assert!(s.scpi.poll_program(&mut s.ui, &s.cv, &mut p).is_none(), "the fence waits");
     p
 }
 
 /// The `*OPC?`'s answer now: none while it waits, `1`, or an empty answer with -410.
-fn answer(s: &mut Screen, p: &mut Program) -> Option<Vec<u8>> {
+pub(super) fn answer(s: &mut Screen, p: &mut Program) -> Option<Vec<u8>> {
     let a = s.scpi.poll_program(&mut s.ui, &s.cv, p);
     if a.as_deref() == Some(b"") {
         assert!(s.scpi.exec_line(&mut s.ui, &s.cv, ":SYST:ERR?").starts_with(b"-410,"));
@@ -54,7 +54,13 @@ fn answer(s: &mut Screen, p: &mut Program) -> Option<Vec<u8>> {
 }
 
 /// One pass of the owner with `line` given and stepped `when`.
-fn pass_with_edit(s: &Rc<RefCell<Screen>>, o: &mut Own, out: &HwShared, line: &'static str, when: When) -> Pass {
+pub(super) fn pass_with_edit(
+    s: &Rc<RefCell<Screen>>,
+    o: &mut Own,
+    out: &HwShared,
+    line: &'static str,
+    when: When,
+) -> Pass {
     let edit = {
         let s = s.clone();
         move || s.borrow_mut().edit(line)
@@ -324,4 +330,21 @@ fn an_explicit_single_before_its_first_step_takes_no_capture_of_the_run() {
     assert_eq!((screen.ui.counts.records, screen.ui.m.run), (1, RunState::Stop));
     assert_eq!(receipt.state(&screen.ui), Complete);
     assert_eq!(answer(&mut screen, &mut fence).as_deref(), Some(&b"1"[..]));
+}
+
+// Break it catches (G-ACQ-67): an edit of a waiting Single that the screen's holds put back (CH4 off, 50 Ohm, a band
+// limit other than 20 MHz) taken as a new Single: its stamp and generation advanced, its `*OPC?` cancelled, its
+// capture left out; or a real change (AC, the 20 MHz limit) keeping the old capture and receipt.
+#[test]
+fn an_edit_the_screens_holds_put_back_keeps_the_single() {
+    for (line, same) in [
+        (":CHAN4:DISP OFF", true),
+        (":CHAN4:COUP DC50", true),
+        (":CHAN4:BWL 250M", true),
+        (":CHAN4:BWL 200M", true),
+        (":CHAN4:COUP AC", false),
+        (":CHAN4:BWL 20M", false),
+    ] {
+        super::depth_ceiling::single_edit(None, 10_000, line, same, 10_000);
+    }
 }

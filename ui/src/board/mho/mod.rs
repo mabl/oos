@@ -212,60 +212,16 @@ impl Board for Mho {
     /// While the own start's thread acquires (`own::ACTIVE`): first the start's scale, offset and trigger level into
     /// the screen, once (`own::seed`); then every setting the own start does not cover back at the first target's
     /// value, CH4's scale onto the grid, its offset and the level into their limits (`own::LIMITS`), and which were
-    /// put back, for the screen to say (`own_target`).
+    /// put back, for the screen to say (`own_hold`); the held time base, mode and holdoff kept for the next look.
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
-        let active = own::ACTIVE.load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(target_os = "linux"))]
-        let active = false;
-        let test = test_own_hold_get();
-        if !active && test.is_none() {
-            m.bw_held = false;
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        if test.is_none() && own::seed(&own::START, m) {
+        if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
             HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
             HELD_ACQ.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
-        #[cfg(target_os = "linux")]
-        let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(target_os = "linux"))]
-        let channel = 0;
-        #[cfg(target_os = "linux")]
-        let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
-        #[cfg(not(target_os = "linux"))]
-        let mask = 1;
-        let (mask, channel) = test.unwrap_or((mask, channel));
-        let shape = own_shape(mask, channel);
-        if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
-            && shape.supports_processing(own_processing(m))
-        {
-            own_mode_entry(m, shape.is_pair());
-        }
-        #[cfg(target_os = "linux")]
-        let mut back = if test.is_some() {
-            own_target_with_stray(m, [None; 4], last, shape, true)
-        } else {
-            own_target_with_stray(
-                m,
-                crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
-                last,
-                shape,
-                own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
-            )
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
-        match own_holdoff(m.holdoff as f64) {
-            Ok(_) => HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed),
-            Err(why) => {
-                m.holdoff = f32::from_bits(HELD_HOLDOFF.load(std::sync::atomic::Ordering::Relaxed));
-                back.push(why);
-            }
-        }
+        let (back, shape, channel) = own_hold(m)?;
+        HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
         HELD_TSCALE.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
         HELD_ACQ.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
@@ -495,6 +451,68 @@ impl Board for Mho {
     }
 }
 
+/// Whether the own start's thread acquires (`own::ACTIVE`).
+fn own_active() -> bool {
+    #[cfg(target_os = "linux")]
+    return own::ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// The screen's holds of `Mho::hold_to` on `m` without the seed and without keeping anything for the next look: the
+/// mode entry, `own_target_with_stray` and the holdoff, from the time base, mode and holdoff held last. What was put
+/// back, the started layout and its first source; None (the band hold released) where no own path acquires.
+fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
+    let test = test_own_hold_get();
+    if !own_active() && test.is_none() {
+        m.bw_held = false;
+        return None;
+    }
+    let last = Some(HELD_TSCALE.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
+    #[cfg(target_os = "linux")]
+    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let channel = 0;
+    #[cfg(target_os = "linux")]
+    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    #[cfg(not(target_os = "linux"))]
+    let mask = 1;
+    let (mask, channel) = test.unwrap_or((mask, channel));
+    let shape = own_shape(mask, channel);
+    if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
+        && shape.supports_processing(own_processing(m))
+    {
+        own_mode_entry(m, shape.is_pair());
+    }
+    #[cfg(target_os = "linux")]
+    let mut back = if test.is_some() {
+        own_target_with_stray(m, [None; 4], last, shape, true)
+    } else {
+        own_target_with_stray(
+            m,
+            crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
+            last,
+            shape,
+            own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
+    if let Err(why) = own_holdoff(m.holdoff as f64) {
+        m.holdoff = f32::from_bits(HELD_HOLDOFF.load(std::sync::atomic::Ordering::Relaxed));
+        back.push(why);
+    }
+    Some((back, shape, channel))
+}
+
+/// The request `m` gives once the screen's holds have run (`own_hold` on a copy): what an edit of a running Single
+/// asks the owner for (`Source::mho_single_edit`). Nothing shared, nor `m`, changes.
+pub(crate) fn own_held_want(m: &Model) -> Want {
+    let mut held = m.clone();
+    own_hold(&mut held);
+    Mho.want(&held)
+}
+
 /// The own path's generation after the screen wrote its request under the shared lock (`own::sync`); nothing where
 /// no own path runs.
 pub(crate) fn sync_own(g: &mut super::Shared) {
@@ -560,6 +578,17 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn test_own_hold(mask: u32, channel: usize) {
     TEST_OWN_HOLD.set(Some((mask, channel)));
+}
+
+#[cfg(test)]
+thread_local! {
+    // The memory limits (`Limits::max_mem`) of the unit this test thread's screen runs on (`own_ceiling`).
+    static TEST_OWN_MEMORY: std::cell::Cell<Option<[u64; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_own_memory(max_mem: Option<[u64; 3]>) {
+    TEST_OWN_MEMORY.set(max_mem);
 }
 
 /// The own start of this test thread (`test_own_hold`): its mask and first source; never outside the tests.
@@ -634,8 +663,9 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// (`first_frame::level_limits`); the logic analyser off. Sets every unsupported setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; an unsupported depth
-/// to 10k; a time base not covered to the nearest covered one at the depth (`own_target_from`: onward in the
-/// knob's direction); a position beyond its limit to the
+/// to 10k, a depth above the unit's memory limit to the deepest within it (`own_target_within`); a time base not
+/// covered to the nearest covered one at the depth (`own_target_from`: onward in the knob's direction); a position
+/// beyond its limit to the
 /// limit) and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and STOP and what only the screen does (display,
 /// measurements, cursors) stay the screen's.
 #[cfg(test)]
@@ -680,13 +710,60 @@ fn own_target_shape(
 }
 
 const STRAY_TIMEBASE_HOLD: &str = "the 1 GSa/s time base (Stray file refused)";
+const DEPTH_CEILING_HOLD: &str = "the memory depth above the unit's memory limit";
+const AUTO_CEILING_HOLD: &str = "Auto's memory depth above the unit's memory limit";
 
+/// `own_target_within` at the unit's memory limit for the layout's wire lanes (`own_ceiling`).
 fn own_target_with_stray(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
     last: Option<usize>,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
     stray_ready: bool,
+) -> Vec<&'static str> {
+    own_target_within(m, limits, last, shape, stray_ready, own_ceiling(shape))
+}
+
+/// The screen's record ceiling of `shape` (`AcquisitionShape::depth_ceiling`): the unit's limits as the process
+/// resolved them once (`platform`), or a test thread's (`test_own_memory`).
+fn own_ceiling(shape: oos_hal::mho::first_frame::AcquisitionShape) -> oos_hal::mho::first_frame::DepthCeiling {
+    #[cfg(test)]
+    if let Some(mem) = TEST_OWN_MEMORY.get() {
+        let mut limits = oos_hal::model::Limits::standard();
+        limits.max_mem = mem;
+        return shape.depth_ceiling(&limits);
+    }
+    shape.depth_ceiling(&oos_hal::model::platform().limits)
+}
+
+/// The depth requested at `timebase_fs`: Auto (`AUTO_DEPTH`) whose record there (`first_frame::auto_depth`, before
+/// the view's admission) is above `ceiling` gives the selector within it; any other depth is itself.
+fn auto_within(
+    depth: u32,
+    timebase_fs: i64,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+    ceiling: oos_hal::mho::first_frame::DepthCeiling,
+) -> u32 {
+    use oos_hal::mho::first_frame as ff;
+    let over = depth == ff::AUTO_DEPTH && !ceiling.admits(ff::auto_depth(timebase_fs, shape.lane_mode()));
+    if over {
+        ceiling.selector()
+    } else {
+        depth
+    }
+}
+
+/// The screen held to what the own path covers (`own_target`), the depth also within `ceiling`: an explicit depth
+/// above it, and Auto where its prepared record at the time base is above it, take the deepest selector within it
+/// (`DepthCeiling::selector`), named; the time base, the 1 GSa/s band hold, the offsets, the level and the position
+/// are then judged at that depth.
+fn own_target_within(
+    m: &mut Model,
+    limits: [Option<&OffsetLimits>; 4],
+    last: Option<usize>,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+    stray_ready: bool,
+    ceiling: oos_hal::mho::first_frame::DepthCeiling,
 ) -> Vec<&'static str> {
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
@@ -732,11 +809,17 @@ fn own_target_with_stray(
     ) {
         m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
     }
+    let selector = depths.iter().position(|d| d.1 == u64::from(ceiling.selector()));
+    if pin(points(m.mdepth) > u64::from(ceiling.points()), DEPTH_CEILING_HOLD) {
+        m.mdepth = selector.unwrap_or(m.mdepth);
+    }
     let depth = points(m.mdepth) as u32;
     let ts = tscales();
     let high_allowed = stray_ready && m.acq == AcqMode::Normal && m.trig_type == TrigType::Edge;
+    // Auto keeps its record where it fits; above the ceiling the selector within it stands in, judged on its own.
     let prepared = |i: usize| {
         let timebase_fs = ff::timebase_key(ts[i] as f64)?;
+        let depth = auto_within(depth, timebase_fs, shape, ceiling);
         shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal).ok()
     };
     let at = |i: usize| {
@@ -766,6 +849,9 @@ fn own_target_with_stray(
         if let Some(i) = onward.or_else(nearest) {
             m.tscale = i;
         }
+    }
+    if pin(prepared(m.tscale).is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
+        m.mdepth = selector.unwrap_or(m.mdepth);
     }
     // The effective band follows the time base; the offset and level limits follow the band.
     let high = at(m.tscale).is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
@@ -1249,6 +1335,133 @@ mod tests {
             (2_000_000, -2_000_000)
         );
         assert_eq!((whole_samples(i64::MAX, 2), whole_samples(0, 0)), (i64::MAX, 0));
+    }
+
+    fn ceiling(lanes: u32, points: u64) -> oos_hal::mho::first_frame::DepthCeiling {
+        use oos_hal::mho::first_frame::{DepthCeiling, LaneMode};
+        let layout = [LaneMode::Single, LaneMode::Pair, LaneMode::Quad][[0, 0, 1, 1, 2][lanes as usize]];
+        DepthCeiling::new(layout, points)
+    }
+
+    // Break it catches: a depth above a lowered memory limit kept (explicit, Auto's prepared record, the 10k
+    // fallback of a depth the lanes do not cover), not named, or put on a depth off the ladder or other than the
+    // deepest within the limit; Auto given up where its record fits; anything changed at the standard limits.
+    #[test]
+    fn the_depth_is_held_within_the_units_memory_limit_for_every_layout() {
+        use oos_hal::mho::first_frame as ff;
+        let ts = crate::model::tscales();
+        let depths = crate::model::mdepths();
+        let step = |t: f32| ts.iter().position(|&x| x == t).unwrap();
+        let at = |d: u64| depths.iter().position(|x| x.1 == d).unwrap();
+        let standard = oos_hal::model::Limits::standard();
+        for mask in 1u32..=15 {
+            for source in (0..4).filter(|c| mask & (1 << c) != 0) {
+                let shape = own_shape(mask, source);
+                let lanes = shape.lanes();
+                for choice in [0, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] {
+                    let fresh = || {
+                        let mut m = Model { trig_src: source, ..Model::default() };
+                        own_target_within(&mut m, [None; 4], None, shape, false, shape.depth_ceiling(&standard));
+                        (m.tscale, m.mdepth) = (step(200e-6), at(choice));
+                        m
+                    };
+                    let covered = if choice != 0 && !shape.lane_mode().supported_depth(choice as u32) {
+                        ff::DEPTH as u64
+                    } else {
+                        choice
+                    };
+                    // the standard limits: what the lanes cover, as before
+                    let mut m = fresh();
+                    let before = own_target_with_stray(&mut m.clone(), [None; 4], None, shape, false);
+                    let held = own_target_within(&mut m, [None; 4], None, shape, false, shape.depth_ceiling(&standard));
+                    assert_eq!(held, before);
+                    assert!(!held.contains(&DEPTH_CEILING_HOLD) && !held.contains(&AUTO_CEILING_HOLD));
+                    for points in [1000, 2500, 10_000, 99_999, 100_000, 1_000_000] {
+                        let limit = ceiling(lanes, points);
+                        let mut m = fresh();
+                        let held = own_target_within(&mut m, [None; 4], None, shape, false, limit);
+                        let h = ff::Horizontal {
+                            timebase_fs: ff::timebase_key(ts[m.tscale] as f64).unwrap(),
+                            depth: depths[m.mdepth].1 as u32,
+                            delay_fs: 0,
+                        };
+                        let v = shape.view_within(&h, ff::Processing::Normal, limit);
+                        assert!(v.is_ok(), "{mask} {source} {choice} {points}: {v:?}");
+                        assert!(ff::DEPTHS.contains(&h.depth) || h.depth == ff::AUTO_DEPTH);
+                        let selector = u64::from(limit.selector());
+                        let named = |what| held.contains(&what);
+                        if covered > points {
+                            assert!(named(DEPTH_CEILING_HOLD), "{mask} {choice} {points}: {held:?}");
+                            assert_eq!(depths[m.mdepth].1, selector);
+                        } else if covered == 0 && points < 1_000_000 {
+                            assert!(named(AUTO_CEILING_HOLD), "{mask} {points}: {held:?}");
+                            assert_eq!(depths[m.mdepth].1, selector);
+                        } else {
+                            assert!(
+                                !named(DEPTH_CEILING_HOLD) && !named(AUTO_CEILING_HOLD),
+                                "{mask} {choice} {points}"
+                            );
+                            assert_eq!(depths[m.mdepth].1, covered, "Auto and a depth within the limit stay");
+                        }
+                        assert!(own_target_within(&mut m, [None; 4], None, shape, false, limit).is_empty(), "settled");
+                    }
+                }
+            }
+        }
+    }
+
+    // Break it catches: the selector judged at the time base, the 1 GSa/s band hold and the position of the depth it
+    // replaced; the fallback of a depth the lanes do not cover or of Average's entry left above the limit.
+    #[test]
+    fn a_held_depth_re_evaluates_the_time_base_band_and_position() {
+        let ts = crate::model::tscales();
+        let depths = crate::model::mdepths();
+        let step = |t: f32| ts.iter().position(|&x| x == t).unwrap();
+        let at = |d: u64| depths.iter().position(|x| x.1 == d).unwrap();
+        let single = own_shape(1, 0);
+        // Auto at 100 us/div is 1M at 1 GSa/s, held at 20 MHz; 1k there is 1 MSa/s, its band released
+        let mut m = Model { tscale: step(100e-6), mdepth: 0, ..Model::default() };
+        own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 100_000_000));
+        assert!(m.bw_held);
+        m.delay = 499.5e-6;
+        let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
+        assert!(held.contains(&AUTO_CEILING_HOLD), "{held:?}");
+        assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (100e-6, 1000, false));
+        assert!(held.contains(&"the horizontal position (the trigger point inside the record)"), "{held:?}");
+        // 10k at 1 us/div is 1 GSa/s; 1k is not covered there: the nearest covered time base at 1k
+        let mut m = Model { tscale: step(1e-6), mdepth: at(10_000), ..Model::default() };
+        own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 100_000_000));
+        assert!(m.bw_held);
+        let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
+        assert!(held.contains(&DEPTH_CEILING_HOLD), "{held:?}");
+        assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (2e-6, 1000, false));
+        // Auto at 2 us/div is 80k at 4 GSa/s, never admitted: at the standard limits the time base moves as before;
+        // above a 1k limit 1k at 50 MSa/s is judged there and the time base stays
+        let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
+        own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 100_000_000));
+        assert_ne!(ts[m.tscale], 2e-6);
+        assert_eq!(m.mdepth, 0);
+        let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
+        let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 1000));
+        assert_eq!((ts[m.tscale], depths[m.mdepth].1), (2e-6, 1000));
+        assert!(held.contains(&AUTO_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
+        // a depth the pair does not cover falls back to 10k, then to the limit
+        let pair = own_shape(9, 0);
+        for (points, depth) in [(50_000_000, 10_000), (1000, 1000)] {
+            let mut m = Model { tscale: step(20e-3), mdepth: at(100_000_000), ..Model::default() };
+            own_target_within(&mut m, [None; 4], None, pair, false, ceiling(2, points));
+            assert_eq!(depths[m.mdepth].1, depth);
+        }
+        // Average's entry from Auto takes 10k, then the limit
+        for (points, depth) in [(100_000_000, 10_000), (1000, 1000)] {
+            let mut m = Model { tscale: step(200e-6), mdepth: 0, acq: AcqMode::Average, ..Model::default() };
+            own_mode_entry(&mut m, false);
+            let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, points));
+            assert_eq!(
+                (depths[m.mdepth].1, m.acq, held.contains(&DEPTH_CEILING_HOLD)),
+                (depth, AcqMode::Average, points == 1000)
+            );
+        }
     }
 
     // Break it catches: an offset or level within the scale's limits put back, one beyond them left or set elsewhere

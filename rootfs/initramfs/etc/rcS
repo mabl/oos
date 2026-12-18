@@ -96,8 +96,10 @@ fi
 # 0c) the stock partition, read only: oos-ui reads the model and the serial number from it when it starts
 /bin/oos-mount-rigol >> /tmp/oos-data.log 2>&1
 # 0d) experimental ADC clock (limits.conf adc.clock_hz): a start that did not reach the end leaves its mark, and the next
-#     one goes back to the stock clock by itself, so a clock that hangs the scope cannot keep it hanging
-if grep -q '^ *adc\.clock_hz' /oos/limits.conf 2>/dev/null; then
+#     one goes back to the stock clock by itself, so a clock that hangs the scope cannot keep it hanging. Only on a
+#     board with the clock trial (OOS_CLOCK_TRIAL of /etc/oos-board): elsewhere the file's other lines stay in force
+if [ "$(sed -n 's/^OOS_CLOCK_TRIAL=//p' "${OOS_BOARD_FILE:-/etc/oos-board}" 2>/dev/null)" = yes ] &&
+	grep -q '^ *adc\.clock_hz' /oos/limits.conf 2>/dev/null; then
 	if [ -e /oos/clock-try ]; then
 		mv /oos/limits.conf /oos/limits.conf.failed
 		rm -f /oos/clock-try

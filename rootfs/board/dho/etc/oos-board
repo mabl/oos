@@ -11,6 +11,8 @@ OOS_MODULES="kernel/drivers/pci/controller/pcierockchiphost.ko updates/xdma.ko k
 OOS_MODULE_NAMES="edt-ft5x06 pwm-gpio dwmac-rockchip"
 # the update file of the stock system: its name has to hold this
 OOS_GEL_STEM=DHO800_DHO900_OOS
+# rcS sets /oos/limits.conf aside after a start with adc.clock_hz that did not finish (hal: Target::clock_steps)
+OOS_CLOCK_TRIAL=yes
 # the boot card, and what its stock partition table has to say before anything on it is written
 # (oos-oneshot, boot/boardconf.py check_parm; the first 1 KiB of the PARM block, case ignored)
 OOS_CARD_CONTROLLER=fe320000

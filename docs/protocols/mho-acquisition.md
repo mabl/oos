@@ -556,8 +556,10 @@ the effective request from it with one function: the settings the owner would ap
 trigger), the sweep, the Single stamp, the Average clear and the position in whole samples of the requested view. At
 2 us/div and 1k points (20 ns a sample), -4.009 us is the same request as -4 us, so a waiting capture keeps waiting,
 and -4.02 us is a new one. A settings edit (from the menu or the remote session) during a Single is compared the same
-way, against the request published for that Single: one that leaves the effective request as it is (such a position,
-or 20 MHz or Full picked while the 1 GSa/s hold acquires every input at 20 MHz) keeps the Single, its stamp, its
+way, against the request published for that Single, after the screen's holds have run on a copy of its settings
+(nothing shared changes): one that leaves the effective request as it is (such a position, 20 MHz or Full picked
+while the 1 GSa/s hold acquires every input at 20 MHz, or a setting the holds put back: the input switched off,
+50 Ohm, a band limit other than 20 MHz, a depth above the memory limit; G-ACQ-67) keeps the Single, its stamp, its
 generation and its `*OPC?`, and a capture waiting, in its read or queued completes it; a claimed counted Average
 Single keeps its shot. A real change starts the Single again with a new receipt, as does a new trigger source (also
 one the step puts back to the own path's input) or a change of the segments or of a zone (below), whatever the owner
@@ -680,6 +682,22 @@ With 10k points that is 2 us/div
 to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
 20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, for that setting.
+
+**The unit's memory limit.** Below those caps a unit's profile can lower the deepest record per input: `mem.1ch`,
+`mem.2ch` and `mem.4ch` of [models.md](../models.md) section 4 (the logic analyser's keys play no part: the own path
+runs with it off), taken for the layout's wire lanes, so that three inputs take the four-lane limit
+(`DepthCeiling`). A higher value adds no depth. The record compared is the prepared one: an explicit depth, or Auto's
+record at the time base, after its rate substitution, before its rate and screen are judged (Auto's 80k at 4 GSa/s
+at 2 us/div is above a 1k limit, so 1k at 50 MSa/s is judged there). The start (`--check` too) and `bringup --until
+first-frame` (one input, 10k) refuse a record above the limit before they take the board, the start's default 10k
+included; the owner refuses such a hand-over and every such request, a
+Single's too, as not applied. A depth edit during a Single that the limit resolves to the depth the Single has keeps
+it (above). The screen holds it before it is published: an explicit depth above the limit, Auto
+whose record is above it, the 10k fallback of a depth the lanes do not cover and Average's entry depth take the
+deepest selector within the limit (`2.5k` gives 1k, `5M` gives 1M), named in the line of settings not applied; the
+time base, the 1 GSa/s band hold, the offsets, the level and the position are then judged at that depth. Auto stays
+where its record fits. Average keeps its own depth rules. The standard limits are the caps above, so nothing changes
+without a lowered profile (the build's gap G-ACQ-65). Host tests only.
 
 **Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.
 A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the
@@ -1110,6 +1128,19 @@ tests cover the constant lattice; a stopped-record A/B and verified
 restoration on each waveform path are required before these choices can be
 offered on the scope.
 
+The host `SplitReadout` models one held candidate readout. The bank gain
+and offset would be `G = 512`, `O = 16384`, which maps each even code to
+`32768 + q / 2` if no clamp acts before waveform gain. The model
+restores the code with the input's written gain and signed offset words
+and one floor. The words are not replaced by an ideal origin. Codes are
+accepted only within the extremes of the design's taps on the input lattice:
+`[-59008, 58994]` for ordinary 350 MHz and `[-58576, 58564]` for special
+500 MHz. Both lie inside the output word. `NormalPlan::split_readout`
+returns this candidate only for a sampled input that uploads a split
+design. Nothing writes these words. Clipping before gain, compression,
+Average and the record ends are not modelled. A word altered by any of
+them cannot be inverted.
+
 #### Normal FIR selection
 
 The host map returns the effective analogue triplet and vertical
@@ -1136,7 +1167,8 @@ rate and effective analogue path. The second pass selects the adjacent mean
 for a 20 MHz input if another input requested a filter and either belongs
 to the sample mask or the layout uses four lanes. The analogue triplet, vertical
 bank and nominal fine fraction do not change in the second pass. The
-fraction is a reference CPU operand, not a timing correction in OOS.
+fraction is a reference CPU operand, not a timing correction on the own
+acquisition path.
 
 The loader model visits all four inputs in physical order. Bypass
 changes the shared enable even for an inactive input. Single- and two-lane
@@ -1167,6 +1199,27 @@ The acquisition path calls neither the plan nor the envelope check. Its
 HighRes and bypass writer runs the plan's loader and request order, one
 profile for every input from the first pair phase. Host tests write the
 plan's candidate traces through that writer onto a mock bus.
+
+For a prepared post-fine offset in `(−dt, 0]` the plan also gives the
+logical main fine-delay code of each wire lane on the native sample grid
+(`NormalPlan::fine_codes`). The numerator is `7 dt + post_fine + residual`,
+with the lane's board residual against the trigger source as the own
+writer computes it. With the plan's final control enabled it adds
+`fraction × dt − dt / 2`, using the first-pass fraction of the lane's
+physical input: a 20 MHz input on the adjacent mean keeps fraction zero,
+and on four lanes the inactive slot uses its own input's. In bypass,
+including calibration bypass, neither term applies, whatever the inputs'
+profiles or lane filter flags. The fraction keeps its binary32 value; the
+numerator is evaluated exactly and rounded once to the nearest code, ties
+away from zero, with no FIR sample shift and no export adjustment. A rate
+without a whole period in fs, an offset outside the range and a code
+outside the delay field are refused. In bypass the codes equal the own
+writer's for two and four lanes and for one input at 1 GSa/s. For one
+input at or below 500 MSa/s the writer still truncates, one code lower
+from `−dt / 2` to just below zero; the plan reports that legacy code
+separately. These are CPU codes only: the acquisition path does not use
+them, and the delay they produce and the filtered lanes' alignment are
+not verified on hardware (G-ACQ-68).
 
 ## 6. Measurements
 
@@ -1269,6 +1322,19 @@ These observations cover MHO954, MHO98 and MHO934 units, including MHO934 and MH
   more) is open: the MHO954's licences are not known.
 - 0x4008 changes between two values while nothing is changed (0x08805181 and 0xc880b1a1 at 1 us/div): it holds state
   bits besides the channel mask, so it can change independently of that mask.
+
+### 7.1 The front ends' overload inputs
+
+Four GPIO inputs, GPIO4_D2 to GPIO4_D5 (gpio 154 to 157, offsets 26 to 29 of GPIO4), one per channel: OOS's device
+tree names them `afe_overload_ch4`, `afe_overload_ch3`, `afe_overload_ch2` and `afe_overload_ch1` in that order
+(`acq::afe::OVERLOAD`). The channel mapping is **assumed** and has not been verified electrically
+under overload. The opt-in observer attempts to sample the lines at a nominal interval of 100 us.
+It logs the first falling edge on each line and counts later falls. It takes no protective action.
+
+Not known: a line's level while its input is at 1 MOhm and not overloaded, the delay from an overload at the input to
+the line's fall, whether the 100 us are met, and whether any level shows that an input is safe. So no level of these
+lines is taken as protection or as a proof of safety, and no deadline is derived from the 100 us. OOS only reads them,
+and only in a developer's observation ([docs/mho.md](../mho.md#observing-the-overload-inputs-developers-opt-in)).
 
 ## 8. Open at the bench
 

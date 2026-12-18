@@ -55,6 +55,9 @@ class KexecInstallStart(unittest.TestCase):
         for (result, restart), setting in itertools.product(outcomes, ("", "off", "on", "true")):
             for word, install in INSTALL_CASES:
                 self.check_start(source, result, restart, word, setting, install)
+        # A stale trial marker must not set the MHO's channel and depth limits aside.
+        for result, stale in itertools.product((0, 1), (False, True)):
+            self.check_start(source, result, (0, 0), "", "", False, board="mho", stale=stale)
 
     # Break it catches: another way to the status 10 that makes rcS restart, outside the install the kexec start made
     # (a start whose receiver had nothing to install, or an ordinary start, would restart again and again)
@@ -74,8 +77,10 @@ class KexecInstallStart(unittest.TestCase):
                                                         (0, (0, 0), "oos.kexec=install", "", True)):
             self.check_start(source, result, restart, word, setting, install, close=1)
 
-    def check_start(self, source, result, restart, word, setting, install, close=0):
-        with self.subTest(result=result, restart=restart, word=word, setting=setting, close=close), \
+    def check_start(self, source, result, restart, word, setting, install, board="dho", stale=False,
+                    close=0):
+        with self.subTest(result=result, restart=restart, word=word, setting=setting, board=board, stale=stale,
+                          close=close), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "bin").mkdir()
@@ -84,7 +89,11 @@ class KexecInstallStart(unittest.TestCase):
             (d / "oos").mkdir()
             (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
             limits = d / "oos/limits.conf"
-            limits.write_text("adc.clock_hz = 1300000000\n")
+            contents = "adc.clock_hz = 1300000000\nchannels = 2\n"
+            limits.write_text(contents)
+            marker = d / "oos/clock-try"
+            if stale:
+                marker.touch()
             calls = d / "calls"
             for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
                                ("oos-data-close", close), ("oos-board", 0), ("oos-mount-rigol", 0), ("sync", 0),
@@ -111,14 +120,17 @@ class KexecInstallStart(unittest.TestCase):
             script = script.replace("__LATER__", f'"{d}/bin/oos-board" early')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
-                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
+                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings),
+                                        OOS_BOARD_FILE=str(ROOT / "rootfs/board" / board / "etc/oos-board")))
             self.assertEqual(r.returncode, 0, r.stderr)
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
             tried = ["reboot", "reboot -f"] if restart[0] else ["reboot"]
             restarted = restart != (1, 1)
             # an install start never reaches the oos-ui loop
-            expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early", "oos-ui-loop"]
+            trial = board == "dho"
+            start = ["oos-mount-rigol", *(["sync"] if trial else []), "oos-board early", "oos-ui-loop"]
+            expected = [] if result == 10 or install else start
             # Break it catches: the default back to off (no restart without the key), `off` not honoured, a restart
             # after an install that did not finish or in an ordinary start (the start after the restart has no install
             # word: a restart there would loop)
@@ -131,8 +143,8 @@ class KexecInstallStart(unittest.TestCase):
                 self.assertEqual(got[3:], ["oos-data-close close", *tried, *closed])
             else:
                 self.assertEqual(got[3:], closed or expected)
-            self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
-            self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
+            self.assertEqual(marker.exists(), stale or (trial and result != 10 and not install))
+            self.assertEqual(limits.read_text(), contents)
             log = d / "tmp/oos-update.log"
             self.assertEqual("warm restart failed" in (log.read_text() if log.exists() else ""), warm and not restarted)
             # Break it catches: no line in the kernel log before the restart (a restart that hangs after rcS would leave

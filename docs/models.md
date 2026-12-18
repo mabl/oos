@@ -98,7 +98,7 @@ and bad values only produce warnings.
 |---|---|
 | `model = DHO804` | act as this model (also `--model` for oos-ui / oos-fpgad; the argument wins) |
 | `channels = 2\|4`, `la = yes\|no`, `afg = yes\|no` (generator present), `ext_trig = yes\|no` | capability override |
-| `mem.1ch`, `mem.2ch`, `mem.4ch` | max. memory depth per channel (points), LA off |
+| `mem.1ch`, `mem.2ch`, `mem.4ch` | max. memory depth per channel (points), LA off; on the MHO900's own path per wire lane layout (three inputs: `mem.4ch`), lowering only ([mho-acquisition.md](protocols/mho-acquisition.md) 1.4) |
 | `mem.la_1ch`, `mem.la_2ch`, `mem.la_4ch` | the same with LA on |
 | `adc.clock_hz = 2e9` | **experimental ADC clock** 1.25..2.0 GHz, only what `lmx2582::table_for` can make: the cold boot (and `oos-fpgad pll`) writes the generated LMX2582 table, sample rates, roll rate, trigger ticks and the generator DDS clock follow (`hal::dho::clock`); see `protocols/pll.md` and section 4.1 |
 | `afg.sine_max_hz`, `afg.square_max_hz`, `afg.ramp_max_hz`, `afg.pulse_max_hz`, `afg.noise_max_hz`, `afg.dc_max_hz`, `afg.arb_max_hz` | generator frequency cap (clamped to DDS clock / 2 = 78.125 MHz) |
@@ -173,7 +173,9 @@ screen records at a slow time base.
 So overclocking is not usable at the full rate, and 1.25 GHz stays the default. System > Overclock is only in the menu
 with `adc.overclock = on` in /oos/system.conf (ADR 0010), or while limits.conf already sets another clock, so the way
 back to 1.25 GHz stays; every step above 1.25 GHz is marked "(test)".
-A start with `adc.clock_hz` that does not reach its end sets the file aside at the next start (`limits.conf.failed`, rcS).
+A start with `adc.clock_hz` that does not reach its end sets the file aside at the next start (`limits.conf.failed`, rcS),
+on a board with the clock trial only (`OOS_CLOCK_TRIAL=yes` in `/etc/oos-board`, the DHO800/DHO900): the MHO900 has
+one clock, and there the file's other lines, its channel restrictions among them, always stay in force.
 
 Memory depths above 125 M need more entries in the depth list (`DEPTHS` in hal/src/dho/target.rs) and a check of the
 segment cap (`hal::dho::hz::MEM_BURSTS`).

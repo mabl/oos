@@ -1,19 +1,21 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Host-only Normal FIR request and coefficient store model, and the loader
-//! the own path's HighRes and bypass writer shares with it.
+//! Host-only Normal FIR request and coefficient store model, its logical
+//! fine-delay codes, and the loader the own path's HighRes and bypass
+//! writer shares with it.
 //! See `docs/protocols/mho-acquisition.md`. No operation here performs I/O.
 
 use super::{
     construction,
+    readout::SplitReadout,
     selection::{Effective, Hold, Impedance, InputSetting, Model, Profile, ReferenceBand, Request, Selection},
     Tap23, TAPS,
 };
 use crate::mho::{
     first_frame::{AcquisitionShape, AnalogChannel},
     horizontal::{LaneMode, Processing, RATE_MAX, SINGLE_HIGH_RATE},
-    range,
+    range::{self, Wpu},
 };
 use std::ops::Range;
 
@@ -89,6 +91,12 @@ pub enum Error {
     InconsistentEnable,
     StaleBank(AnalogChannel),
     MissingTaps(Profile, TapBasis),
+    /// The settled rate has no whole sample period in fs.
+    SamplePeriod,
+    /// A post-fine offset outside the prepared range `(-dt, 0]`.
+    PostFine(i64),
+    /// A lane's fine code is outside the delay word's code field or not representable.
+    FineCode(AnalogChannel),
 }
 
 /// Logical plan with checked topology. A selected profile may not have an
@@ -205,6 +213,17 @@ impl NormalPlan {
             TapBasis::OosCandidate => profile.candidate().and_then(|c| c.design.taps()),
         };
         taps.map(Some).ok_or(Error::MissingTaps(profile, basis))
+    }
+
+    /// The held split-gain readout of a sampled input whose OOS candidate is
+    /// a split design, with that input's own bank words; `None` otherwise.
+    /// The caller passes `ch`'s own `Wpu`; the plan does not hold or check it.
+    pub fn split_readout(&self, ch: AnalogChannel, wpu: &Wpu) -> Option<SplitReadout> {
+        self.settings.shape.wire_lane(ch)?;
+        let Action::Upload { profile, .. } = self.actions[ch.index()] else {
+            return None;
+        };
+        SplitReadout::new(profile.candidate()?.design, wpu)
     }
 
     /// Materialize a complete typed trace, or fail without returning a prefix.
@@ -356,3 +375,5 @@ impl Loader {
 
 #[cfg(test)]
 mod tests;
+mod timing;
+pub use timing::FineCodes;

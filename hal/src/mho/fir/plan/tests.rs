@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use super::*;
-use crate::mho::fir::{design::Design, support::Support};
+use crate::mho::fir::{design::Design, readout::SplitReadout, support::Support};
 use AnalogChannel::{Ch1, Ch2, Ch3, Ch4};
 use Request::{Full, Limit20, Limit200, Limit250};
 
-const CHANNELS: [AnalogChannel; 4] = [Ch1, Ch2, Ch3, Ch4];
-const G1: u64 = SINGLE_HIGH_RATE;
+pub(super) const CHANNELS: [AnalogChannel; 4] = [Ch1, Ch2, Ch3, Ch4];
+pub(super) const G1: u64 = SINGLE_HIGH_RATE;
 
-fn settings(mask: u32, source: AnalogChannel, rate: u64, requests: [Request; 4]) -> Settings {
+pub(super) fn settings(mask: u32, source: AnalogChannel, rate: u64, requests: [Request; 4]) -> Settings {
     Settings {
         model: Model::Mho984,
         shape: AcquisitionShape::from_mask(mask, source).unwrap(),
@@ -316,6 +316,58 @@ fn distinguishes_constructed_references_from_actual_design_support() {
     assert_eq!(Support::from_taps(&words).unwrap().interior(10_000), Some(16..9982));
     check_trace(&plan, TapBasis::StockCompatible);
     check_trace(&plan, TapBasis::OosCandidate);
+}
+
+// Break it catches: a readout for a unity, adjacent-mean, bypassed or unsampled input, or one lane's words on another.
+// The caller passes each channel's own `Wpu`; the plan cannot check that it does.
+#[test]
+fn split_readouts_follow_each_sampled_inputs_candidate() {
+    let words = CHANNELS.map(|ch| range::wpu(1.0 + 0.25 * ch.index() as f64));
+    let expect = |plan: &NormalPlan, split: [Option<Design>; 4]| {
+        for (ch, design) in CHANNELS.into_iter().zip(split) {
+            let expected = design.map(|d| SplitReadout::new(d, &words[ch.index()]).unwrap());
+            assert_eq!(plan.split_readout(ch, &words[ch.index()]), expected, "{ch:?} {:?}", plan.settings().shape);
+        }
+    };
+    // Every mask and source, standalone inputs included: ordinary 350 MHz only where a sampled input asks for Full.
+    for requests in [[Full, Limit250, Full, Limit20], [Limit20, Full, Limit250, Full]] {
+        for mask in 1..16 {
+            for source in CHANNELS.into_iter().filter(|ch| mask & ch.mask() != 0) {
+                let mut request = settings(mask, source, G1, requests);
+                request.model = Model::Mho934;
+                let plan = NormalPlan::new(request, PairPhase::First).unwrap();
+                expect(
+                    &plan,
+                    CHANNELS
+                        .map(|ch| (mask & ch.mask() != 0 && requests[ch.index()] == Full).then_some(Design::Full350)),
+                );
+                for bypass in [Settings { rate: RATE_MAX, ..request }, Settings { calibration_bypass: true, ..request }]
+                {
+                    let plan = NormalPlan::new(bypass, PairPhase::First).unwrap();
+                    assert_eq!(plan.final_control(), Control::Bypass);
+                    expect(&plan, [None; 4]);
+                }
+                let limited = settings(mask, source, G1, [Limit20; 4]);
+                expect(&NormalPlan::new(limited, PairPhase::First).unwrap(), [None; 4]);
+            }
+        }
+    }
+    assert_ne!(SplitReadout::new(Design::Full350, &words[0]), SplitReadout::new(Design::Full350, &words[3]));
+
+    // CH1 special 500 MHz, inactive CH2 ordinary 500 MHz with an uploaded bank, CH3 adjacent mean, CH4 Full.
+    let mut quad = settings(0b1101, Ch4, G1, [Full, Full, Limit20, Full]);
+    quad.model = Model::Mho954;
+    quad.inputs[0].scale_nv = 2_750_000_000;
+    let plan = NormalPlan::new(quad, PairPhase::Unknown).unwrap();
+    assert_eq!(ids(&plan), [Some(44), Some(43), Some(47), Some(43)]);
+    expect(&plan, [Some(Design::Special500), None, None, None]);
+    quad.model = Model::Mho934;
+    let plan = NormalPlan::new(quad, PairPhase::Unknown).unwrap();
+    assert_eq!(ids(&plan), [Some(40), Some(39), Some(47), Some(39)]);
+    assert!(matches!(plan.actions()[1], Action::Upload { .. }));
+    expect(&plan, [Some(Design::Full350), None, None, Some(Design::Full350)]);
+    let single = Settings { shape: AcquisitionShape::Single(Ch1), model: Model::Mho954, ..quad };
+    expect(&NormalPlan::new(single, PairPhase::Unknown).unwrap(), [Some(Design::Special500), None, None, None]);
 }
 
 #[test]

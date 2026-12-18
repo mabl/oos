@@ -19,3 +19,5 @@ Changed:
 - On the MHO900, the screen takes the own start's hand-over only for the model, model selector and inputs it
   resolves for the unit itself; otherwise it stops with the usual cleanup
   ([MHO900 acquisition](docs/protocols/mho-acquisition.md)).
+- On the MHO900, a start that did not finish no longer sets `/oos/limits.conf` aside because of an `adc.clock_hz`
+  line, which the MHO900 cannot use; its channel restrictions stay in force ([models](docs/models.md)).

@@ -9,8 +9,8 @@
 //! within the scale's limits: `first_frame::check_settings`, the offset within the data sheet's range of the scale
 //! and then within the input limit of its record's input gain), at the time base `--timebase-ns` (whole ns/div, a step
 //! of the 1-2-5 grid, default 200000: the first target's 200 us/div) and the depth `--depth` (points, default 10000),
-//! a pair that `horizontal::view` covers, at position 0: the supplies, the clock (OOS's own table), the FPGA, PCIe,
-//! then a
+//! a pair that `horizontal::view` covers within the unit's memory limit for the inputs' wire lanes (`start_view`), at
+//! position 0: the supplies, the clock (OOS's own table), the FPGA, PCIe, then a
 //! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads
 //! of both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is
 //! a WARNING line, not a failure), the first target (`first_frame::start`), one
@@ -101,6 +101,16 @@ fn horizontal(args: &[String]) -> Result<ff::Horizontal, String> {
     Ok(h)
 }
 
+/// The start's view of `h` with the inputs of `shape`, its record within the unit's memory limit for the layout's wire
+/// lanes (`AcquisitionShape::depth_ceiling` of `limits`): `--check` and the start refuse a deeper one before the lock.
+fn start_view(
+    shape: ff::AcquisitionShape,
+    h: &ff::Horizontal,
+    limits: &oos_hal::model::Limits,
+) -> Result<ff::View, String> {
+    shape.view_within(h, ff::Processing::Normal, shape.depth_ceiling(limits))
+}
+
 /// What the start needs, read and checked before anything is switched on.
 struct Inputs {
     shape: ff::AcquisitionShape,
@@ -188,7 +198,7 @@ fn run_start(args: &[String]) -> i32 {
     );
     println!("mho-start: the unit: {}", analog.line());
     let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
-        Ok((s, h)) => match shape.view(&h, ff::Processing::Normal) {
+        Ok((s, h)) => match start_view(shape, &h, &oos_hal::model::platform().limits) {
             Ok(v) => {
                 let mut s = s;
                 if v.rate == ff::SINGLE_HIGH_RATE {
@@ -871,6 +881,45 @@ mod tests {
             (a(&["--depth", "1000", "--depth", "10000"]), "--depth given twice"),
         ] {
             assert!(horizontal(&bad).unwrap_err().contains(why), "{:?}: {:?}", bad, horizontal(&bad));
+        }
+    }
+
+    // Break it catches: `--check` or the start taking a record above a lowered memory limit (an explicit depth, the
+    // default 10k or a limit between two depths), three inputs judged by their count instead of their four wire lanes,
+    // a raised limit admitting a depth the layout does not cover, the standard limits refusing a covered one.
+    #[test]
+    fn the_start_refuses_a_record_above_the_units_memory_limit() {
+        let standard = oos_hal::model::Limits::standard();
+        let mut raised = standard.clone();
+        raised.max_mem = [1 << 40; 3];
+        let mut lowered = standard.clone();
+        lowered.max_mem = [1000, 10_000, 100_000];
+        let mut between = standard.clone();
+        between.max_mem = [2500, 99_999, 999_999];
+        for mask in 1u32..=15 {
+            for source in (0..4).filter(|c| mask & (1 << c) != 0) {
+                let trigger = ff::AnalogChannel::from_index(source).unwrap();
+                let shape = ff::AcquisitionShape::from_mask(mask, trigger).unwrap();
+                let lane = [0, 0, 1, 1, 2][shape.lanes() as usize];
+                for depth in ff::DEPTHS {
+                    for timebase_fs in [ff::TIMEBASE_FS, 10 * ff::TIMEBASE_FS, 100 * ff::TIMEBASE_FS] {
+                        let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
+                        let covered = shape.view(&h, ff::Processing::Normal);
+                        assert_eq!(start_view(shape, &h, &standard), covered, "{mask} {depth}");
+                        assert_eq!(start_view(shape, &h, &raised), covered, "{mask} {depth}");
+                        for limits in [&lowered, &between] {
+                            let got = start_view(shape, &h, limits);
+                            if u64::from(depth) > limits.max_mem[lane] && covered.is_ok() {
+                                assert!(got.unwrap_err().contains("above this unit's memory limit"), "{mask} {depth}");
+                            } else {
+                                assert_eq!(got, covered, "{mask} {depth}");
+                            }
+                        }
+                    }
+                }
+                let default = horizontal(&[]).unwrap();
+                assert!(start_view(shape, &default, &lowered).is_ok() == (shape.lanes() != 1), "{mask}");
+            }
         }
     }
 
