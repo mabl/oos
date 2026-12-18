@@ -73,7 +73,7 @@ fn writes(code: &[&str]) -> Vec<usize> {
     found
 }
 
-/// Every write of `Shared::want` and `Shared::stamp` in the production code of `ui/src` is in `wave::publish_hw`.
+/// Every write of `Shared::want` and `Shared::stamp` in the production code of `ui/src` is in `board::request::publish_hw`.
 /// Tests may set them up as the acquisition thread's counterpart.
 #[test]
 fn only_publish_hw_writes_the_acquisition_identity() {
@@ -113,7 +113,8 @@ fn only_publish_hw_writes_the_acquisition_identity() {
         let text = std::fs::read_to_string(f).unwrap();
         let code = production(&text);
         let rel = f.strip_prefix(&src).unwrap().display().to_string();
-        let body = code.iter().position(|l| l.starts_with("fn publish_hw(")).filter(|_| rel == "wave.rs");
+        let body =
+            code.iter().position(|l| l.starts_with("pub(crate) fn publish_hw(")).filter(|_| rel == "board/request.rs");
         let end = body.and_then(|b| code[b..].iter().position(|l| *l == "}").map(|e| b + e));
         for n in writes(&code) {
             match (body, end) {
@@ -122,7 +123,7 @@ fn only_publish_hw_writes_the_acquisition_identity() {
             }
         }
     }
-    assert!(bad.is_empty(), "the acquisition identity written outside wave::publish_hw:\n{}", bad.join("\n"));
+    assert!(bad.is_empty(), "the acquisition identity written outside board::request::publish_hw:\n{}", bad.join("\n"));
     // the scan sees what it is meant to see: all three writes of the owner, and every form of a write
     assert_eq!(owner, ["g.want = None;", "g.stamp = m.hw_stamp;", "g.want = Some(board().want(m));"]);
     assert!(test_only.iter().any(|t| t.ends_with("wave/identity_tests")), "{test_only:?}");

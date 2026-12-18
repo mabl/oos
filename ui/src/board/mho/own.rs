@@ -897,7 +897,7 @@ impl Own {
         let mut g = lock(out);
         if g.hold && g.final_req == final_req && !g.mho_raw.owner.ended() {
             g.final_ack = final_req;
-            crate::wave::withdraw_hw(&mut g);
+            crate::board::request::withdraw_hw(&mut g);
         }
         self.single_done = None;
         Ok(Pass::Held)

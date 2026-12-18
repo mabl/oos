@@ -21,6 +21,7 @@ pub mod mho;
 pub mod pipe;
 pub mod policy;
 pub mod profile;
+pub(crate) mod request;
 
 use crate::model::{Coupling, GenCh, Model, NCH, NGEN};
 use std::sync::{Arc, Mutex, MutexGuard};
