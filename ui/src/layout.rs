@@ -182,8 +182,8 @@ mod tests {
         // the re-export for main.rs, and the fork's fixed panel frame `W` / `H` (with TOP, BOTTOM, PLOT_Y, ...) that
         // its panel-only screens still place things from
         ("ui.rs", 4),
-        // the --size message and the panel-sized power-on picture
-        ("main.rs", 6),
+        // the panel-sized power-on pictures
+        ("main.rs", 4),
     ];
 
     /// The code outside `#[cfg(test)]` and comment lines (as in `board::boundary`).
