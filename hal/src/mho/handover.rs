@@ -19,15 +19,15 @@
 
 use super::adc_start::{Fpga, Shadows, UNITS};
 use super::first_frame::{
-    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, view, Band, Coupling, Horizontal,
-    OffsetDac, Scope, Settings, Sweep, Vertical, CHANNEL, OFFSET_DAC,
+    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, AcquisitionShape, Band, Coupling,
+    Horizontal, OffsetDac, Scope, Settings, SingleChannel, Sweep, Vertical, OFFSET_DAC,
 };
 use std::path::Path;
 
 /// The hand-over file.
 pub const STATE: &str = "/run/oos-mho/start.state";
 /// The first line, with the format's number.
-pub const FORMAT: &str = "oos-mho-start-state 4";
+pub const FORMAT: &str = "oos-mho-start-state 6";
 /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
 pub const AFE_REGS: [u8; 26] = [
     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
@@ -54,6 +54,8 @@ pub struct State {
     pub gain: f64,
     /// the offset DAC's inputs from the calibration the start read at its scale (`first_frame::OffsetDac`)
     pub dac: OffsetDac,
+    /// Startup gain and DAC by physical input, excluding the master.
+    pub extra_cal: [Option<(f64, OffsetDac)>; 4],
     pub scope: Scope,
     pub adc: Shadows,
     /// per front end, CH1 first, the words of `AFE_REGS`
@@ -68,11 +70,24 @@ pub struct State {
 /// a scale of the grid that is no whole number of mV/div in decimal mV), at the time base and depth of `h`
 /// (`timebase_text`, `depth_text`; the start's position is 0).
 pub fn result_line(serial: u64, scale_nv: i64, h: &Horizontal) -> String {
+    channel_result_line(serial, scale_nv, h, SingleChannel::Ch4)
+}
+
+pub fn channel_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel) -> String {
+    selected_result_line(serial, scale_nv, h, channel, false)
+}
+
+pub fn selected_result_line(serial: u64, scale_nv: i64, h: &Horizontal, channel: SingleChannel, pair: bool) -> String {
+    let channels = if pair { "CH1+CH4".to_string() } else { format!("CH{}", channel.index() + 1) };
+    let points = if pair { "points/channel" } else { "points" };
     format!(
-        "RESULT: acquiring CH4 at 1 MOhm, DC, {} mV/div, {}, {} points, edge trigger on CH4 (own start {:016x})",
+        "RESULT: acquiring {} at 1 MOhm, DC, {} mV/div, {}, {} {}, edge trigger on CH{} (own start {:016x})",
+        channels,
         scale_nv as f64 / 1e6,
         timebase_text(h.timebase_fs),
         depth_text(h.depth),
+        points,
+        channel.index() + 1,
         serial
     )
 }
@@ -83,12 +98,23 @@ pub fn serial_of(line: &str) -> Option<u64> {
     let line = line.trim();
     let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
     let n = hex(s, 16)?;
-    let (mv, rest) = line.strip_prefix("RESULT: acquiring CH4 at 1 MOhm, DC, ")?.split_once(" mV/div, ")?;
+    let (ch, rest) = line.strip_prefix("RESULT: acquiring CH")?.split_once(" at 1 MOhm, DC, ")?;
+    let pair = ch == "1+CH4";
+    let (_, source) = rest.split_once("edge trigger on CH")?;
+    let ch = source.split_once(' ')?.0;
+    let channel = SingleChannel::from_index(ch.parse::<usize>().ok()?.checked_sub(1)?).ok()?;
+    if pair && !matches!(channel, SingleChannel::Ch1 | SingleChannel::Ch4) {
+        return None;
+    }
+    let (mv, rest) = rest.split_once(" mV/div, ")?;
     let (tb, rest) = rest.split_once(", ")?;
-    let depth = rest.split_once(" points, ")?.0;
+    let depth = rest.split_once(" points")?.0;
     let nv = (mv.parse::<f64>().ok()? * 1e6).round() as i64;
     let h = Horizontal { timebase_fs: timebase_of_text(tb)?, depth: depth_of_text(depth)?, delay_fs: 0 };
-    (super::first_frame::on_grid(nv) && view(&h).is_ok() && line == result_line(n, nv, &h)).then_some(n)
+    (super::first_frame::on_grid(nv)
+        && super::first_frame::view_for(&h, pair).is_ok()
+        && line == selected_result_line(n, nv, &h, channel, pair))
+    .then_some(n)
 }
 
 /// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
@@ -112,17 +138,37 @@ fn hex_words<T: std::fmt::LowerHex>(v: impl IntoIterator<Item = T>, width: usize
     v.into_iter().map(|x| format!("{:0w$x}", x, w = width)).collect::<Vec<_>>().join(" ")
 }
 
-fn scope_words(s: &Scope) -> [u32; 20] {
+fn scope_words(s: &Scope) -> [u32; 21] {
     [
-        s.s1004, s.s1080, s.s1084, s.s1098, s.s1154, s.s1328, s.s201c, s.s2034, s.s205c, s.s2088, s.s208c, s.s2264,
-        s.s226c, s.s4008, s.s400c, s.s4020, s.s4034, s.s4080, s.s611c, s.delay,
+        s.s1004,
+        s.s1080,
+        s.s1084,
+        s.s1098,
+        s.s1154,
+        s.s1328,
+        s.s201c,
+        s.s2034,
+        s.s205c,
+        s.s2088,
+        s.s208c,
+        s.s2264,
+        s.s226c,
+        s.s4008,
+        s.s400c,
+        s.s4020,
+        s.s4034,
+        s.s4080,
+        s.s611c,
+        s.delay,
+        s.channel().index() as u32,
     ]
 }
 
-fn scope_of(f: Fpga, w: [u32; 20]) -> Scope {
-    let [s1004, s1080, s1084, s1098, s1154, s1328, s201c, s2034, s205c, s2088, s208c, s2264, s226c, s4008, s400c, s4020, s4034, s4080, s611c, delay] =
+fn scope_of(f: Fpga, w: [u32; 21]) -> Result<Scope, String> {
+    let [s1004, s1080, s1084, s1098, s1154, s1328, s201c, s2034, s205c, s2088, s208c, s2264, s226c, s4008, s400c, s4020, s4034, s4080, s611c, delay, channel] =
         w;
-    Scope {
+    Ok(Scope {
+        shape: AcquisitionShape::Single(SingleChannel::from_index(channel as usize)?),
         fpga: f,
         s1004,
         s1080,
@@ -144,7 +190,7 @@ fn scope_of(f: Fpga, w: [u32; 20]) -> Scope {
         s4080,
         s611c,
         delay,
-    }
+    })
 }
 
 /// The state as the file's text.
@@ -177,6 +223,19 @@ pub fn text(s: &State) -> String {
         format!("fpga {}", hex_words([f.s1000, f.s1010, f.select, f.align, f.s105c, f.adjust, f.s4004], 8)),
         format!("scope {}", hex_words(scope_words(&s.scope), 8)),
     ];
+    for (ch, cal) in s.extra_cal.iter().enumerate() {
+        if let Some((gain, dac)) = cal {
+            out.push(format!(
+                "input-cal {} {:016x} {} {} {:016x} {}",
+                ch,
+                gain.to_bits(),
+                dac.key,
+                dac.zero,
+                dac.lsb.to_bits(),
+                dac.input
+            ));
+        }
+    }
     for u in 0..UNITS {
         out.push(format!("adc-logical {} {}", u, hex_words(s.adc.logical[u], 4)));
         let w: Vec<String> = s.adc.written[u].iter().map(|x| x.map_or("-".into(), |v| format!("{:04x}", v))).collect();
@@ -213,6 +272,7 @@ pub fn parse(text: &str) -> Result<State, String> {
         horizontal: super::first_frame::FIRST_HORIZONTAL,
         gain: 0.0,
         dac: OffsetDac { key: 0, zero: 0, lsb: 0.0, input: 0 },
+        extra_cal: [None; 4],
         scope: Scope::default(),
         adc: Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] },
         afe: [[0; 26]; 4],
@@ -274,14 +334,25 @@ pub fn parse(text: &str) -> Result<State, String> {
                 st.gain = g.filter(|g| g.is_finite() && *g > 0.0).ok_or_else(|| e("not a finite positive gain"))?;
             }
             "offset-dac" => st.dac = offset_dac_of(&t).map_err(e)?,
+            "input-cal" => {
+                let i = index(4)?;
+                let [_, gain, rest @ ..] = &t[..] else {
+                    return Err(e("missing gain and offset DAC"));
+                };
+                let gain = hex(gain, 16)
+                    .map(f64::from_bits)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| e("not a finite positive gain"))?;
+                st.extra_cal[i] = Some((gain, offset_dac_of(rest).map_err(e)?));
+            }
             "fpga" => {
                 let w: [u32; 7] = words32(7)?.try_into().map_err(|_| e("not 7 words"))?;
                 let [s1000, s1010, select, align, s105c, adjust, s4004] = w;
                 st.scope.fpga = Fpga { s1000, s1010, select, align, s105c, adjust, s4004 };
             }
             "scope" => {
-                let w: [u32; 20] = words32(20)?.try_into().map_err(|_| e("not 20 words"))?;
-                st.scope = scope_of(st.scope.fpga, w);
+                let w: [u32; 21] = words32(21)?.try_into().map_err(|_| e("not 21 words"))?;
+                st.scope = scope_of(st.scope.fpga, w).map_err(|why| e(&why))?;
             }
             "adc-logical" => {
                 let u = index(UNITS)?;
@@ -314,6 +385,21 @@ pub fn parse(text: &str) -> Result<State, String> {
             _ => return Err(e("an unknown key")),
         }
     }
+    check_keys(&seen)?;
+    prepare_shape(&mut st)?;
+    consistent(&st)?;
+    Ok(st)
+}
+
+fn prepare_shape(st: &mut State) -> Result<(), String> {
+    let master = st.scope.channel();
+    let mask =
+        st.extra_cal.iter().enumerate().fold(master.mask(), |m, (i, c)| m | if c.is_some() { 1 << i } else { 0 });
+    st.scope.shape = AcquisitionShape::from_mask(mask, master)?;
+    Ok(())
+}
+
+fn check_keys(seen: &[String]) -> Result<(), String> {
     let at = |k: &str| seen.iter().position(|s| s == k);
     let need = [
         "boot",
@@ -342,29 +428,53 @@ pub fn parse(text: &str) -> Result<State, String> {
     if !missing.is_empty() {
         return Err(format!("missing: {}", missing.join(", ")));
     }
-    consistent(&st)?;
-    Ok(st)
+    Ok(())
 }
 
 /// The parsed state's parts agree: the offset DAC's record is of the setting's scale, the setting is within its
 /// limits, the horizontal setting one that `view` covers at position 0 (the start's, which the RESULT line does not
-/// name), CH4's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to CH4 at its
-/// offset.
+/// name), the scope's shadows those of a stopped rising edge on the selected channel (`Scope::check_handover`), the
+/// channel's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to the channel at
+/// its offset.
 fn consistent(st: &State) -> Result<(), String> {
-    view(&st.horizontal).map_err(|_| "the horizontal setting is not one covered".to_string())?;
+    super::first_frame::view_for(&st.horizontal, st.scope.pair())
+        .map_err(|_| "the horizontal setting is not one covered".to_string())?;
     if st.horizontal.delay_fs != 0 {
         return Err("the horizontal position is not the start's 0".into());
     }
-    if st.dac.key != st.settings.vertical.scale_nv {
+    st.scope.check_handover()?;
+    check_dac(st, st.scope.channel(), st.dac)?;
+    for (i, cal) in st.extra_cal.iter().enumerate() {
+        let ch = SingleChannel::from_index(i)?;
+        let active = st.scope.mask() & (1 << i) != 0;
+        if active != st.gear[i].is_some() {
+            return Err("the gear states do not match the capture mask".into());
+        }
+        if cal.is_some() != (active && ch != st.scope.channel()) {
+            return Err("the input calibration does not match the capture mask".into());
+        }
+        if let Some((_, dac)) = cal {
+            check_dac(st, ch, *dac)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dac(st: &State, channel: SingleChannel, dac: OffsetDac) -> Result<(), String> {
+    if dac.key != st.settings.vertical.scale_nv {
         return Err("the offset DAC's record is not of the setting's scale".into());
     }
-    check_settings(&st.settings, st.dac.limit_nv()).map_err(|_| "the setting is outside its limits".to_string())?;
-    if st.gear[CHANNEL] != Some(super::first_frame::GEAR_HIZ[st.dac.input + 1]) {
-        return Err("CH4's gear code is not the one of the offset DAC record's input gain".into());
+    check_settings(&st.settings, dac.limit_nv()).map_err(|_| "the setting is outside its limits".to_string())?;
+    let ch = channel.index();
+    if st.gear[ch] != Some(super::first_frame::GEAR_HIZ[dac.input + 1]) {
+        return Err(format!("CH{}'s gear code is not the one of the offset DAC record's input gain", ch + 1));
     }
-    let dac_word = AFE_REGS.iter().position(|&r| r == OFFSET_DAC).map(|i| st.afe[CHANNEL][i]);
-    if dac_word != Some(st.dac.code(st.settings.offset_nv)) {
-        return Err("the offset DAC's inputs do not give CH4's offset DAC word at the setting's offset".into());
+    let dac_word = AFE_REGS.iter().position(|&r| r == OFFSET_DAC).map(|i| st.afe[ch][i]);
+    if dac_word != Some(dac.code(st.settings.offset_nv)) {
+        return Err(format!(
+            "the offset DAC's inputs do not give CH{}'s offset DAC word at the setting's offset",
+            ch + 1
+        ));
     }
     Ok(())
 }
@@ -460,7 +570,14 @@ pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
     match last.and_then(serial_of) {
         Some(n)
             if n == s.serial
-                && last.map(str::trim) == Some(&result_line(n, s.settings.vertical.scale_nv, &s.horizontal)) => {}
+                && last.map(str::trim)
+                    == Some(&selected_result_line(
+                        n,
+                        s.settings.vertical.scale_nv,
+                        &s.horizontal,
+                        s.scope.channel(),
+                        s.scope.pair(),
+                    )) => {}
         Some(n) if n == s.serial => {
             return Err("the last start's RESULT line names another scale, time base or depth than the hand-over".into())
         }
@@ -505,8 +622,17 @@ mod tests {
                 adc.written[u][r] = (r % 3 != 0).then_some(0x8000 | r as u16);
             }
         }
-        let f = Fpga { s1000: 1, s1010: 2, select: 3, align: 4, s105c: 5, adjust: 6, s4004: 7 };
-        let w: [u32; 20] = std::array::from_fn(|i| 0x1000_0000 + i as u32);
+        // a stopped rising edge on CH4 (`Scope::check_handover`), with bits beside its fields that it does not own
+        let f = Fpga { s1000: 1, s1010: 2, select: 3, align: 4, s105c: 5, adjust: 6, s4004: 6 };
+        let w: [u32; 21] = std::array::from_fn(|i| match i {
+            0 => 0x1000_4000,
+            6 => 0x18aa_4706,
+            8 => 0x1000_0140,
+            10 => 0x1004_800c,
+            13 => 0x1000_0008,
+            20 => 3,
+            _ => 0x1000_0000 + i as u32,
+        });
         State {
             boot: BOOT.into(),
             serial: 0x0123_4567_89ab_cdef,
@@ -523,7 +649,8 @@ mod tests {
             horizontal: FIRST_HORIZONTAL,
             gain: 1.018_16,
             dac: OffsetDac { key: 50_000_000, zero: 32_768, lsb: -1.0 / 16_384.0, input: 0 },
-            scope: scope_of(f, w),
+            extra_cal: [None; 4],
+            scope: scope_of(f, w).unwrap(),
             adc,
             // CH4's 0x28 (index 10): the code of -150 mV with a coefficient of -2^-14 V, 32768 - 2457.6 truncated
             afe: std::array::from_fn(|c| {
@@ -532,6 +659,118 @@ mod tests {
             gear: [None, None, None, Some(0)],
             taken: None,
         }
+    }
+
+    #[test]
+    fn channel_selection_is_bound_to_the_result_and_its_own_dac() {
+        use super::super::first_frame::trig;
+        for ch in 0..4 {
+            let mut s = state();
+            s.scope.shape = AcquisitionShape::Single(SingleChannel::from_index(ch).unwrap());
+            s.scope.s4008 = s.scope.channel().mask();
+            let a = 2 * ch as u32;
+            s.scope.s201c = (s.scope.s201c & !trig::SOURCE) | trig::source(a, 0, a + 1, 1);
+            s.scope.s208c = (s.scope.s208c & trig::IIR_KEEP) | trig::iir(0, ch as u32, 0x800);
+            s.gear = std::array::from_fn(|i| (i == ch).then_some(0));
+            s.afe[ch][10] = s.dac.code(s.settings.offset_nv);
+            let parsed = parse(&text(&s)).unwrap();
+            assert_eq!(parsed, s);
+            let result = channel_result_line(s.serial, s.settings.vertical.scale_nv, &s.horizontal, s.scope.channel());
+            assert_eq!(serial_of(&result), Some(s.serial));
+            check(&parsed, BOOT, &result).unwrap();
+            let other = SingleChannel::from_index((ch + 1) % 4).unwrap();
+            assert!(check(
+                &parsed,
+                BOOT,
+                &channel_result_line(s.serial, s.settings.vertical.scale_nv, &s.horizontal, other)
+            )
+            .is_err());
+            let mut wrong = s.clone();
+            wrong.scope.s4008 = other.mask();
+            assert!(parse(&text(&wrong)).unwrap_err().contains("capture mask"));
+            wrong = s.clone();
+            wrong.scope.s201c ^= 1;
+            assert!(parse(&text(&wrong)).unwrap_err().contains("trigger route"));
+            wrong = s.clone();
+            wrong.scope.s208c = (wrong.scope.s208c & trig::IIR_KEEP) | trig::iir(0, other.index() as u32, 0x800);
+            assert!(parse(&text(&wrong)).unwrap_err().contains("IIR word is not DC on the selected channel"));
+            s.gear[ch] = None;
+            assert!(parse(&text(&s)).is_err());
+        }
+    }
+
+    // Break it catches: a hand-over taken from a board still running, or whose trigger is not the start's rising edge
+    // (a falling or either-slope pattern, the peak output of a falling edge, an event selector left set, another mode,
+    // the processing bypass, an IIR word of AC, of another channel or coefficient); a check of whole words that refuses
+    // a state for a bit beside the fields the start owns.
+    #[test]
+    fn the_scope_is_a_stopped_rising_edge_field_by_field() {
+        use super::super::first_frame::{spu, trig, SCU_RUN};
+        let s = state();
+        s.scope.check_handover().unwrap();
+        let mut beside = s.clone();
+        beside.scope.fpga.s4004 ^= !SCU_RUN;
+        beside.scope.s4008 ^= !0xf;
+        beside.scope.s201c ^= !(trig::SOURCE | trig::PATTERN | trig::EVENT);
+        beside.scope.s2034 ^= !trig::EVENT;
+        beside.scope.s1004 ^= !spu::TRIGGER_PEAK_RISING;
+        beside.scope.s205c ^= !(trig::TRIGGER_MODE | trig::PROCESSING_BYPASS);
+        beside.scope.s208c ^= trig::IIR_KEEP;
+        assert_eq!(parse(&text(&beside)).unwrap(), beside, "only the owned fields are compared");
+        type Break = fn(&mut Scope);
+        let cases: [(Break, &str); 13] = [
+            (|c| c.fpga.s4004 |= SCU_RUN, "run request is not clear"),
+            (|c| c.s4008 |= 1, "capture mask"),
+            (|c| c.s201c = (c.s201c & !trig::PATTERN) | trig::pattern(2, 0, 2, 0), "pattern is not the rising"),
+            (|c| c.s201c ^= trig::pattern(0, 0, 0, 1), "pattern is not the rising"),
+            (|c| c.s1004 &= !spu::TRIGGER_PEAK_RISING, "peak output is not the rising"),
+            (|c| c.s201c |= 1 << 24, "engine A's event selector"),
+            (|c| c.s201c |= 4 << 24, "engine A's event selector"),
+            (|c| c.s2034 |= 2 << 24, "engine B's event selector"),
+            (|c| c.s205c |= 1, "trigger mode is not the edge"),
+            (|c| c.s205c |= trig::PROCESSING_BYPASS, "processing bypass is set"),
+            (|c| c.s208c |= 1, "IIR word is not DC"),
+            (|c| c.s208c ^= 1 << 2, "IIR word is not DC on the selected channel"),
+            (|c| c.s208c ^= 1 << 4, "IIR word is not DC"),
+        ];
+        for (break_it, why) in cases {
+            let mut wrong = s.clone();
+            break_it(&mut wrong.scope);
+            assert!(wrong.scope.check_handover().unwrap_err().contains(why), "{}", why);
+            let e = parse(&text(&wrong)).unwrap_err();
+            assert!(e.contains(why), "{}: {}", why, e);
+            assert!(!e.contains("0x"), "no word in the message: {}", e);
+        }
+    }
+
+    #[test]
+    fn pair_handover_binds_both_inputs_and_the_requested_route() {
+        let mut s = state();
+        s.scope.shape = AcquisitionShape::from_mask(9, SingleChannel::Ch1).unwrap();
+        s.scope.s4008 = 9;
+        s.scope.s201c = 0x00aa_4100;
+        s.scope.s208c = 0x8000;
+        let dac4 = s.dac;
+        s.dac.zero += 100;
+        s.extra_cal[3] = Some((1.2, dac4));
+        s.afe[0][10] = s.dac.code(s.settings.offset_nv);
+        s.gear[0] = Some(0);
+        let line =
+            selected_result_line(s.serial, s.settings.vertical.scale_nv, &s.horizontal, SingleChannel::Ch1, true);
+        assert_eq!(parse(&text(&s)).unwrap(), s);
+        check(&s, BOOT, &line).unwrap();
+        assert!(check(&s, BOOT, &line.replace("CH1+CH4", "CH1").replace("points/channel", "points")).is_err());
+        let mut bad = s.clone();
+        bad.afe[3][10] ^= 1;
+        assert!(parse(&text(&bad)).unwrap_err().contains("CH4's offset DAC word"));
+        let mut bad = s.clone();
+        bad.gear[1] = Some(0);
+        assert!(parse(&text(&bad)).unwrap_err().contains("gear states"));
+        let mut bad = s.clone();
+        bad.scope.fpga.adjust |= 1;
+        assert!(parse(&text(&bad)).unwrap_err().contains("correction bypass"));
+        s.extra_cal[3] = None;
+        assert!(parse(&text(&s)).unwrap_err().contains("capture mask"));
     }
 
     // Break it catches: a field lost or swapped on the way through the file (a scope word, an ADC word not written,
@@ -638,7 +877,7 @@ mod tests {
             (replace("gain", "gain 7ff0000000000000"), "finite positive"),
             (replace("gain", "gain 0000000000000000"), "finite positive"),
             (replace("fpga", "fpga 1 2 3"), "7 words"),
-            (replace("scope", "scope 00000000"), "20 words"),
+            (replace("scope", "scope 00000000"), "21 words"),
             (replace("adc-logical 0", "adc-logical 0 0000"), "128 words"),
             (replace("adc-logical 0", "adc-logical 2 0000"), "valid index"),
             (replace("afe 0", "afe 0 zzzz"), "26 words"),

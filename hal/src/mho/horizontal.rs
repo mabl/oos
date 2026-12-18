@@ -22,6 +22,8 @@ use super::first_frame::{auto_ticks, CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_U
 /// Lane mode 1's maximum rate and lane count on the series 900 (CH4 alone).
 pub const LANE_MAX_RATE: u64 = 4_000_000_000;
 pub const LANES: u32 = 1;
+pub const PAIR_LANE_MAX_RATE: u64 = 2_000_000_000;
+pub const PAIR_LANES: u32 = 2;
 /// The DDR burst-point count and memory budget.
 pub const BURST_POINTS: u32 = 32;
 pub const MEMORY_BUDGET: u32 = 0x0200_0000;
@@ -139,10 +141,14 @@ pub fn depth_of_text(t: &str) -> Option<u32> {
 /// The prepared rate for an explicit depth, Sa/s: `min(lane maximum, trunc(trunc(D * 10^15 / S) / 10))`, then the rate
 /// substitution (`RATE_SUBSTITUTIONS`); 0 for a time base that is not positive (the division by 0 gives 0).
 pub fn rate(depth: u32, timebase_fs: i64) -> u64 {
+    prepared_rate(depth, timebase_fs, LANE_MAX_RATE)
+}
+
+fn prepared_rate(depth: u32, timebase_fs: i64, lane_max: u64) -> u64 {
     if timebase_fs <= 0 {
         return 0;
     }
-    let r = ((depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10).min(LANE_MAX_RATE as u128) as u64;
+    let r = ((depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10).min(lane_max as u128) as u64;
     RATE_SUBSTITUTIONS.iter().find(|s| s.0 == r).map_or(r, |s| s.1)
 }
 
@@ -249,6 +255,12 @@ pub fn delay_limit_fs(timebase_fs: i64, dt: i64) -> i64 {
 /// The view of `h`, Err where it leaves what this module covers (the module's header), naming the setting and the
 /// limit (no unit data).
 pub fn view(h: &Horizontal) -> Result<View, String> {
+    view_for(h, false)
+}
+
+/// Ordinary one- or two-lane view. The unextended Normal pair depth policy
+/// permits up to 50M points per lane; only the four depths in `DEPTHS` are covered here.
+pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
     let (s, d) = (h.timebase_fs, h.depth);
     let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
     if !DEPTHS.contains(&d) {
@@ -257,7 +269,8 @@ pub fn view(h: &Horizontal) -> Result<View, String> {
     if !timebase_on_grid(s) {
         return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
     }
-    let rate = rate(d, s);
+    let (lane_max, lanes) = if pair { (PAIR_LANE_MAX_RATE, PAIR_LANES) } else { (LANE_MAX_RATE, LANES) };
+    let rate = prepared_rate(d, s, lane_max);
     if rate > RATE_MAX {
         return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
     }
@@ -302,11 +315,11 @@ pub fn view(h: &Horizontal) -> Result<View, String> {
     let post = (v + dt - 1) / dt;
     let pre = (d as i64 - post).max(0);
     let memory_start = (d as i64 - memory_length) / 2;
-    let q = allocation(d, LANES);
+    let q = allocation(d, lanes);
     let cap = frame_cap(q);
-    let frames = run_frames(dt, s, d, LANES, cap);
+    let frames = run_frames(dt, s, d, lanes, cap);
     let points = memory_length as u32;
-    if frames as usize * frame_bytes(points, LANES) > READ_MAX {
+    if frames as usize * frame_bytes(points, lanes) > READ_MAX {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
     Ok(View {
@@ -333,6 +346,21 @@ mod tests {
 
     fn h(timebase_fs: i64, depth: u32, delay_fs: i64) -> Horizontal {
         Horizontal { timebase_fs, depth, delay_fs }
+    }
+
+    #[test]
+    fn pair_depth_is_per_lane_and_the_view_keeps_the_same_rate_limit() {
+        let maximum = [200_000_000, 2 * US, 20 * US, 200 * US];
+        for (d, t) in DEPTHS.into_iter().zip(maximum) {
+            let single = view(&h(t, d, 0)).unwrap();
+            let pair = view_for(&h(t, d, 0), true).unwrap();
+            assert_eq!(pair.rate, 500_000_000);
+            assert_eq!((pair.points, pair.pre, pair.post), (d, d / 2, d / 2));
+            assert_eq!(pair.q, 2 * single.q);
+            assert!(pair.run_frames as usize * frame_bytes(d, 2) <= READ_MAX);
+        }
+        assert!(view_for(&h(US, DEPTH, 0), true).unwrap_err().contains("above the 500 MSa/s"));
+        assert!(view_for(&h(20 * US, 50_000_000, 0), true).is_err(), "the policy does not imply OOS coverage");
     }
 
     // Break it catches: the substitution not applied or applied before the lane cap, a rate rounded instead of

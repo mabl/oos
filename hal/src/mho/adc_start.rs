@@ -25,11 +25,11 @@
 //!
 //! **Verified on the unit** (an MHO984, hardware code 3, warm starts; the repeated line check has not run).
 
+use super::acq;
 use super::bringup as b;
 use super::bus::Bus;
 use super::datalines::{self as dl, GROUP, LINES, TAPS};
 pub use super::datalines::{line_check_count_lines, LineCheckCount, LINE_CHECK_LIMIT_US};
-use super::{acq, calfiles};
 
 /// The ADCs, unit 0 first; the start sequence writes every word to unit 0, then unit 1.
 pub const UNITS: usize = 2;
@@ -552,63 +552,12 @@ pub struct Mode0 {
     pub fine_gain: [u32; 16],
 }
 
-/// The payload offsets of a channel mode's fields in `cal_adc.hex`: offsets, gains, sample clocks, references (not
-/// banked: both modes read 0x050),
-/// clock delays, fine gains. Modes 0 (the start's) and 3 (CH4 alone) only.
-pub const MODE_FIELDS: [(u8, [usize; 6]); 2] =
-    [(0, [0x000, 0x020, 0x040, 0x050, 0x200, 0x4d0]), (3, [0x150, 0x170, 0x190, 0x050, 0x350, 0x590])];
+mod calibration;
+pub use calibration::{ch1_ch4_fields, mode0, mode_fields};
 
-/// The mode-0 fields of a checked `cal_adc.hex` payload (`calfiles::check`), each within its field's range: offsets
-/// -1024 to 1023 and gains -64 to 63 (the start sequence skips a write outside it), sample clocks 0 to 255,
-/// references 0 to 63, fine delays 0 to 1023, coarse delays 0 to 7, fine-gain codes 0 to 3 (the fields' widths). Err
-/// names the field and its index, never a value.
-pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {
-    mode_fields(payload, 0)
-}
-
-/// `mode0` for channel mode `mode` (`MODE_FIELDS`); Err for another mode.
-pub fn mode_fields(payload: &[u8], mode: u8) -> Result<Mode0, String> {
-    let file = calfiles::FILES.iter().find(|x| x.name == "cal_adc.hex").map_or(0, |x| x.payload);
-    if payload.len() != file {
-        return Err(format!("cal_adc.hex: a payload of {} bytes, not {}", payload.len(), file));
-    }
-    let [o, g, c, r, d, f] = MODE_FIELDS
-        .iter()
-        .find(|x| x.0 == mode)
-        .map(|x| x.1)
-        .ok_or_else(|| format!("cal_adc.hex: no fields of channel mode {} known", mode))?;
-    let s16 = |o: usize, i: usize| i16::from_le_bytes([payload[o + 2 * i], payload[o + 2 * i + 1]]);
-    let u32_at = |o: usize, i: usize| {
-        u32::from_le_bytes([payload[o + 4 * i], payload[o + 4 * i + 1], payload[o + 4 * i + 2], payload[o + 4 * i + 3]])
-    };
-    let m = Mode0 {
-        offsets: std::array::from_fn(|i| s16(o, i)),
-        gains: std::array::from_fn(|i| s16(g, i)),
-        clocks: std::array::from_fn(|i| s16(c, i)),
-        refs: std::array::from_fn(|i| s16(r, i)),
-        delay: std::array::from_fn(|i| s16(d, i)),
-        fine_gain: std::array::from_fn(|i| u32_at(f, i)),
-    };
-    let check = |name: &str, v: &[i64], lo: i64, hi: i64| -> Result<(), String> {
-        match v.iter().position(|x| !(lo..=hi).contains(x)) {
-            Some(i) => Err(format!("cal_adc.hex: {} {} outside {} to {}", name, i, lo, hi)),
-            None => Ok(()),
-        }
-    };
-    let wide = |v: &[i16]| v.iter().map(|&x| x as i64).collect::<Vec<i64>>();
-    check("core offset", &wide(&m.offsets), -1024, 1023)?;
-    check("core gain", &wide(&m.gains), -64, 63)?;
-    check("sample-clock code", &wide(&m.clocks), 0, 255)?;
-    check("reference code", &wide(&m.refs), 0, 63)?;
-    check("fine clock delay", &[m.delay[0] as i64, m.delay[2] as i64], 0, 1023)?;
-    check("coarse clock delay", &[m.delay[1] as i64, m.delay[3] as i64], 0, 7)?;
-    check("fine-gain code", &m.fine_gain.iter().map(|&x| x as i64).collect::<Vec<i64>>(), 0, 3)?;
-    Ok(m)
-}
-
-/// The input mux of ADC channel mode 3 (CH4 alone), logical words of registers 0x54 and 0x55, the same on both units
-/// (the input mux code of channel mode 3 as the acquisition writes it: a code role, not a pin map).
-pub const MUX_MODE3: [(u8, u16); 2] = [(0x54, 0x1084), (0x55, 0x0002)];
+/// The input mux of a single channel, logical words of registers 0x54 and 0x55. The acquisition writes
+/// the selected channel's code to both units. These are selector codes, not a physical pin map.
+const SINGLE_MUX: [[u16; 2]; 4] = [[0x8421, 0x0000], [0x0842, 0x0001], [0x2108, 0x0004], [0x1084, 0x0002]];
 
 /// What the mode-3 application did: its bridge writes and reads, its FPGA writes, and the clock-delay read-back per
 /// unit (diagnostic only, as in the start).
@@ -620,20 +569,41 @@ pub struct Mode3 {
     pub clock_delay: [Option<u16>; UNITS],
 }
 
-/// The change to ADC channel mode 3 as the acquisition configuration makes it for CH4 alone: per unit, unit 0
-/// first, the mux words `MUX_MODE3`, then the start's sequence of
-/// corrections with the mode-3 fields `m` (`mode_fields(payload, 3)`), at a prepared rate at or below 500 MSa/s (the
-/// offset bypass branch; the first acquisition's 5 MSa/s). It continues from the shadows and FPGA words the start left
-/// (`Report::shadows`, `Report::fpga`) and leaves them updated, with the start's checks (every bridge transfer through
-/// `check_write` and `check_read`; a read not valid stops at once). The two units' kept core bits must be equal (the
-/// CPU writes them alike to both units), checked before any write.
-pub fn apply_mode3(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &Mode0) -> Result<Mode3, String> {
+/// Apply a single channel's mode (physical index 0–3), at a prepared rate at or below 500 MSa/s.
+/// `m` must be the checked fields of that mode. Both ADCs' kept core bits must agree before any write.
+pub fn apply_single_mode(
+    io: &mut impl Io,
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    mode: usize,
+    m: &Mode0,
+) -> Result<Mode3, String> {
+    let mux = *SINGLE_MUX.get(mode).ok_or("not a single-channel ADC mode")?;
+    apply_channel_mode(io, shadows, fpga, [mux; UNITS], mode, m)
+}
+
+/// Apply only CH1+CH4, at a prepared rate of at most 500 MSa/s.
+pub fn apply_ch1_ch4(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &Mode0) -> Result<Mode3, String> {
+    apply_channel_mode(io, shadows, fpga, [SINGLE_MUX[0], SINGLE_MUX[3]], 6, m)
+}
+
+fn apply_channel_mode(
+    io: &mut impl Io,
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    mux: [[u16; 2]; UNITS],
+    mode: usize,
+    m: &Mode0,
+) -> Result<Mode3, String> {
     for c in 0..CORES {
         let (g, o) = (0x15 + 8 * c, 0x14 + 8 * c);
         if (shadows.logical[0][g] ^ shadows.logical[1][g]) & 0xff80 != 0
             || (shadows.logical[0][o] ^ shadows.logical[1][o]) & 0xf800 != 0
         {
-            return Err(format!("ADC channel mode 3: the two ADCs' kept bits of core {} differ; nothing written", c));
+            return Err(format!(
+                "ADC channel mode {}: the two ADCs' kept bits of core {} differ; nothing written",
+                mode, c
+            ));
         }
     }
     let mut st = Start {
@@ -648,15 +618,16 @@ pub fn apply_mode3(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: 
         s4004: fpga.s4004,
         r: blank_report(),
     };
-    let mut res = Ok(());
-    for u in 0..UNITS {
-        for (reg, word) in MUX_MODE3 {
-            if res.is_ok() {
-                res = st.logical(u, reg, word);
+    let res = (|| {
+        for (u, words) in mux.into_iter().enumerate() {
+            for (reg, word) in [0x54, 0x55].into_iter().zip(words) {
+                st.logical(u, reg, word)?;
             }
         }
-    }
-    let res = res.and_then(|_| st.mode0(m));
+        st.corrections(m, mode == 6)
+    })();
+    // A partial application is fatal to the caller, not a new applied mode.
+    res.map_err(|e| format!("ADC channel mode {}: {}", mode, e))?;
     *shadows = st.s.clone();
     *fpga = Fpga {
         s1000: st.s1000,
@@ -667,13 +638,12 @@ pub fn apply_mode3(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: 
         adjust: st.adjust,
         s4004: st.s4004,
     };
-    res.map(|_| Mode3 {
+    Ok(Mode3 {
         adc_writes: st.r.adc_writes,
         adc_reads: st.r.adc_reads,
         fpga_writes: st.r.fpga_writes,
         clock_delay: st.r.clock_delay,
     })
-    .map_err(|e| format!("ADC channel mode 3: {}", e))
 }
 
 /// What the start drives: the FPGA's registers (the ADC bridge among them, `Bus`), waits and a monotonic clock.
@@ -703,6 +673,16 @@ pub const SELECT_START: u32 = BIT_RANGE;
 /// 20 ms.
 pub const OFFSET_BYPASS: u32 = 1;
 pub const BYPASS_WAIT_US: u64 = 20_000;
+
+/// At ≤500 MSa/s the CPU clears bypass for a pair without writing correction slots or
+/// waiting (G-ACQ-25). A single sets bypass and waits. Neither changes bits 4 or 8.
+pub fn stray_low_rate(io: &mut impl Io, adjust: &mut u32, pair: bool) {
+    *adjust = if pair { *adjust & !OFFSET_BYPASS } else { *adjust | OFFSET_BYPASS };
+    io.wr(ADJUST, *adjust);
+    if !pair {
+        io.sleep_us(BYPASS_WAIT_US);
+    }
+}
 
 /// 0x1018 (`datalines::DELAY`): bits 31:30 and 11:9 have no known function. Set them at scan taps
 /// 1 through 31. Clear them at tap 0 and when applying the taps (G-ACQ-3).
@@ -1146,22 +1126,25 @@ impl<'a, I: Io> Start<'a, I> {
     /// quarters, the offset bypass and 20 ms, core offsets, sample clocks (A, C, B, D, every intermediate word), clock
     /// delay with a read-back each, synchronization.
     fn mode0(&mut self, m: &Mode0) -> Result<(), String> {
+        self.corrections(m, false)
+    }
+
+    fn corrections(&mut self, m: &Mode0, pair: bool) -> Result<(), String> {
         for u in 0..UNITS {
             let w = (self.s.logical[u][0x09] & 0xffc0) | (m.refs[u] as u16 & 0x3f);
             self.logical(u, 0x09, w)?;
         }
         let fine = m.fine_gain.iter().enumerate().fold(0u32, |w, (i, &c)| w | (c & 3) << (2 * i));
         self.fpga(FINE_GAIN, fine);
-        for q in 0..4 {
+        for q in if pair { [0, 2, 1, 3] } else { [0, 1, 2, 3] } {
             for (u, c) in [(0, q), (0, q + 4), (1, q), (1, q + 4)] {
                 let reg = (0x15 + 8 * c) as u8;
                 let w = (self.s.logical[u][reg as usize] & 0xff80) | (m.gains[8 * u + c] as u16 & 0x7f);
                 self.logical(u, reg, w)?;
             }
         }
-        self.adjust |= OFFSET_BYPASS;
-        self.fpga(ADJUST, self.adjust);
-        self.io.sleep_us(BYPASS_WAIT_US);
+        stray_low_rate(self.io, &mut self.adjust, pair);
+        self.r.fpga_writes += 1;
         for (i, &o) in m.offsets.iter().enumerate() {
             let (u, c) = (i / CORES, i % CORES);
             let reg = (0x14 + 8 * c) as u8;
@@ -2234,6 +2217,124 @@ mod tests {
         let (r, res) = run(board, &cal());
         res.unwrap();
         r
+    }
+
+    #[test]
+    fn ch1_ch4_uses_calibration_banks_order_and_bypass() {
+        let mut payload = vec![0; 0x790];
+        let put = |buf: &mut [u8], at, value: i16| buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        for i in 0..16 {
+            put(&mut payload, 0x2a0 + 2 * i, 310 + i as i16);
+            put(&mut payload, 0x020 + 2 * i, 10 + i as i16);
+            put(&mut payload, 0x170 + 2 * i, 40 + i as i16);
+            payload[0x4d0 + 4 * i] = if i < 8 { 1 } else { 2 };
+            payload[0x590 + 4 * i] = if i < 8 { 0 } else { 3 };
+        }
+        for (at, code) in [(0x040, 71), (0x190, 81), (0x200, 201), (0x350, 301), (0x050, 21)] {
+            put(&mut payload, at, code);
+        }
+        let mode = ch1_ch4_fields(&payload).unwrap();
+        assert_eq!((mode.offsets[0], mode.offsets[15]), (310, 325));
+        assert_eq!(mode.gains, [10, 41, 12, 43, 14, 45, 16, 47, 18, 49, 20, 51, 22, 53, 24, 55]);
+        assert_eq!((mode.clocks[0], mode.delay[0], mode.refs[0]), (71, 201, 21));
+        assert_eq!(mode.fine_gain, [1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3]);
+        let mut io = Board::new();
+        let r = started(&mut io);
+        let (mut shadows, mut fpga) = (r.shadows, r.fpga);
+        fpga.adjust = 0x11;
+        let (at, log) = (io.adc_writes.len(), io.log.len());
+        apply_ch1_ch4(&mut io, &mut shadows, &mut fpga, &mode).unwrap();
+        let writes = &io.adc_writes[at..];
+        assert_eq!(&writes[..4], &[(0, 0x54, 0x9460), (0, 0x55, 4), (1, 0x54, 0x00c5), (1, 0x55, 6)]);
+        assert_eq!(
+            writes[6..22].iter().map(|&(u, r, _)| (u, r)).collect::<Vec<_>>(),
+            [
+                (0, 0x15),
+                (0, 0x35),
+                (1, 0x15),
+                (1, 0x35),
+                (0, 0x25),
+                (0, 0x45),
+                (1, 0x25),
+                (1, 0x45),
+                (0, 0x1d),
+                (0, 0x3d),
+                (1, 0x1d),
+                (1, 0x3d),
+                (0, 0x2d),
+                (0, 0x4d),
+                (1, 0x2d),
+                (1, 0x4d),
+            ]
+        );
+        assert_eq!(fpga.adjust, 0x10);
+        let events = &io.log[log..];
+        assert!(events.contains(&('w', FINE_GAIN, 0xffff_5555)));
+        assert_eq!(events.iter().filter(|e| e.1 == ADJUST).copied().collect::<Vec<_>>(), [('w', ADJUST, 0x10)]);
+        assert!(!events.iter().any(|e| e == &('s', BYPASS_WAIT_US as u32, 0) || (0x155c..=0x1570).contains(&e.1)));
+        assert!(!writes.iter().any(|&(_, r, _)| OTP_REGS.contains(&r)));
+
+        io.invalid_at = Some(0x01);
+        let before = (shadows.clone(), fpga);
+        let mut changed = mode;
+        changed.gains[0] += 1;
+        assert!(apply_ch1_ch4(&mut io, &mut shadows, &mut fpga, &changed).is_err());
+        assert_eq!((shadows, fpga), before, "a partial mode never becomes applied state");
+    }
+
+    #[test]
+    fn single_channel_modes_use_their_own_banks_and_mux() {
+        let mut payload = vec![0; 0x790];
+        for (mode, [o, g, c, d, f]) in [
+            [0x000, 0x020, 0x040, 0x200, 0x4d0],
+            [0x070, 0x090, 0x0b0, 0x270, 0x510],
+            [0x0e0, 0x100, 0x120, 0x2e0, 0x550],
+            [0x150, 0x170, 0x190, 0x350, 0x590],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = 0x50;
+            for i in 0..16 {
+                payload[o + 2 * i..o + 2 * i + 2].copy_from_slice(&(100 * mode as i16 + i as i16).to_le_bytes());
+                payload[g + 2 * i..g + 2 * i + 2].copy_from_slice(&(10 * mode as i16 + i as i16).to_le_bytes());
+                payload[f + 4 * i..f + 4 * i + 4].copy_from_slice(&(mode as u32).to_le_bytes());
+            }
+            payload[c..c + 2].copy_from_slice(&(20 * mode as i16).to_le_bytes());
+            payload[c + 8..c + 10].copy_from_slice(&(20 * mode as i16 + 1).to_le_bytes());
+            payload[r..r + 2].copy_from_slice(&17i16.to_le_bytes());
+            payload[r + 2..r + 4].copy_from_slice(&18i16.to_le_bytes());
+            payload[d..d + 2].copy_from_slice(&(30 * mode as i16).to_le_bytes());
+            payload[d + 4..d + 6].copy_from_slice(&(30 * mode as i16 + 1).to_le_bytes());
+        }
+        for (mode, mux) in [[0x9460, 4], [0x1803, 5], [0x3149, 0], [0x00c5, 6]].into_iter().enumerate() {
+            let m = mode_fields(&payload, mode as u8).unwrap();
+            assert_eq!(m.offsets[15], 100 * mode as i16 + 15);
+            assert_eq!(m.gains[15], 10 * mode as i16 + 15);
+            assert_eq!(m.clocks[0], 20 * mode as i16);
+            assert_eq!(m.clocks[4], 20 * mode as i16 + 1);
+            assert_eq!(m.refs, [17, 18]);
+            assert_eq!(m.delay[0], 30 * mode as i16);
+            assert_eq!(m.delay[2], 30 * mode as i16 + 1);
+            assert_eq!(m.fine_gain, [mode as u32; 16]);
+            let mut board = Board::new();
+            let r = started(&mut board);
+            let mut shadows = r.shadows;
+            let mut fpga = r.fpga;
+            let n = board.adc_writes.len();
+            let l = board.log.len();
+            apply_single_mode(&mut board, &mut shadows, &mut fpga, mode, &m).unwrap();
+            assert_eq!(
+                board.adc_writes[n..n + 4],
+                [(0, 0x54, mux[0]), (0, 0x55, mux[1]), (1, 0x54, mux[0]), (1, 0x55, mux[1])]
+            );
+            assert_eq!(fpga.adjust & OFFSET_BYPASS, OFFSET_BYPASS);
+            assert!(board.log[l..].contains(&('s', BYPASS_WAIT_US as u32, 0)));
+            assert!(board.adc_writes[n..].iter().all(|w| !OTP_REGS.contains(&w.1)));
+            let n = board.log.len();
+            assert!(apply_single_mode(&mut board, &mut shadows, &mut fpga, 4, &m).is_err());
+            assert_eq!(board.log.len(), n);
+        }
     }
 
     fn failed(board: &mut Board) -> (Report, String) {

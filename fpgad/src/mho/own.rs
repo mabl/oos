@@ -26,13 +26,14 @@
 //! governed by `step_wise`, with the fan bound and below its hot trip (`board::check_fpga_zone`). A failure after the
 //! supplies are on stops the acquisition if it was configured and switches the ADCs' and front ends' supplies off again
 //! in shutdown order (`bringup::power_down`), the FPGA left powered; the RESULT line says where it stopped and why, and
-//! System info shows it. `--power-off` switches those supplies off alone, with the lock held: `oos-mho-live` runs it
-//! after a start that died without a RESULT line. Its report is quiet (`bringup::QUIET`): `oos-mho-live` keeps it in
-//! /oos, where a report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap,
-//! code, sample or efuse word; the margin report's narrowest runs and warnings are its only training results. Ran on an
-//! MHO984 (hardware code 3) at boot with the offset and level 0, by hand with `--offset-mv` and `--level-mv`, and
-//! `--check` refused a level beyond its limit; `--scale-mv` at the scales from 5 mV/div to 5 V/div; `--timebase-ns`,
-//! `--depth` and the failure paths have not run on hardware.
+//! System info shows it. `--power-off --yes` switches those supplies off alone, with the lock held and without reading
+//! the saved setup: `oos-mho-live` runs it after a start that died without a RESULT line. Its report is quiet
+//! (`bringup::QUIET`): `oos-mho-live` keeps it in /oos, where a report for posting collects it. It holds counts and
+//! verdicts, no word read from the ADCs, no tap, code, sample or efuse word. The margin report's narrowest runs and
+//! warnings are its only training results. Ran on an MHO984
+//! (hardware code 3) at boot with the offset and level 0, by hand with `--offset-mv` and `--level-mv`, and `--check`
+//! refused a level beyond its limit; `--scale-mv` at the scales from 5 mV/div to 5 V/div; `--timebase-ns`, `--depth`
+//! and the failure paths have not run on hardware.
 
 use super::bringup as bu;
 use oos_hal::dho::bus::Bus;
@@ -98,6 +99,7 @@ fn horizontal(args: &[String]) -> Result<ff::Horizontal, String> {
 
 /// What the start needs, read and checked before anything is switched on.
 struct Inputs {
+    shape: ff::AcquisitionShape,
     settings: ff::Settings,
     horizontal: ff::Horizontal,
     code: u32,
@@ -105,6 +107,7 @@ struct Inputs {
     words: Vec<u32>,
     source: String,
     cal: ff::Cal,
+    pair: Option<ff::Cal>,
     files: Vec<String>,
     model: String,
     mode0: adc_start::Mode0,
@@ -112,14 +115,66 @@ struct Inputs {
     serial: u64,
 }
 
-pub(super) fn run(args: &[String]) -> i32 {
+pub(super) fn run(argv: &[String]) -> i32 {
     bu::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    dispatch(
+        argv,
+        run_start,
+        || super::take_board("oos-fpgad mho-start --own", "RESULT: refused"),
+        || handover::remove(Path::new(handover::STATE)),
+        supplies_off,
+    )
+}
+
+// The board dispatcher passes the executable and subcommand as well as the options.
+fn options(argv: &[String]) -> &[String] {
+    argv.get(2..).unwrap_or_default()
+}
+
+/// Reserve the power-off option even when malformed, so it cannot fall through to either acquisition start.
+pub(super) fn power_off_requested(argv: &[String]) -> bool {
+    options(argv).iter().any(|a| a == "--power-off" || a.starts_with("--power-off="))
+}
+
+fn dispatch<L>(
+    argv: &[String],
+    run_start: impl FnOnce(&[String]) -> i32,
+    take_lock: impl FnOnce() -> Option<L>,
+    forget: impl FnOnce() -> Result<(), String>,
+    off: impl FnOnce() -> Result<String, String>,
+) -> i32 {
+    if !power_off_requested(argv) {
+        return run_start(argv);
+    }
+    // Release must not depend on acquisition preflight: an explicit start can have bypassed the saved setup.
+    let args = options(argv);
+    let count = |flag: &str| args.iter().filter(|a| a.as_str() == flag).count();
+    let yes = count("--yes");
+    if count("--own") != 1 || count("--power-off") != 1 || yes > 1 || args.len() != 2 + yes {
+        println!("RESULT: refused: use mho-start --own --power-off [--yes] with no other arguments");
+        return 2;
+    }
+    let Some(_lock) = take_lock() else { return 2 };
+    power_off(args, forget, off)
+}
+
+fn run_start(args: &[String]) -> i32 {
+    let shape = match selection(args) {
+        Ok(ch) => ch,
+        Err(e) => {
+            println!("RESULT: refused: {}; nothing switched on", e);
+            return 2;
+        }
+    };
+    let (channel, pair) = (shape.trigger(), shape.is_pair());
+    let ch = channel.index() + 1;
+    let inputs_name = if pair { "CH1+CH4".to_string() } else { format!("CH{}", ch) };
     println!(
-        "mho-start --own: OOS's own start of the acquisition board: CH4 at 1 MOhm, DC, edge trigger \
-         on CH4, sweep AUTO"
+        "mho-start --own: OOS's own start of the acquisition board: {} at 1 MOhm, DC, edge trigger \
+         on CH{}, sweep AUTO", inputs_name, ch
     );
     let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
-        Ok((s, h)) => match ff::view(&h) {
+        Ok((s, h)) => match ff::view_for(&h, pair) {
             Ok(v) => (s, h, v),
             Err(e) => {
                 println!("RESULT: refused: {}; nothing switched on", e);
@@ -132,7 +187,8 @@ pub(super) fn run(args: &[String]) -> i32 {
         }
     };
     println!(
-        "mho-start: CH4 at {} mV/div, its offset {} mV, the trigger level {} mV; {}, {} points ({} Sa/s)",
+        "mho-start: {} at {} mV/div, offset {} mV, the trigger level {} mV; {}, {} points per channel ({} Sa/s)",
+        inputs_name,
         settings.vertical.scale_nv / 1_000_000,
         settings.offset_nv / 1_000_000,
         settings.level_nv / 1_000_000,
@@ -149,10 +205,7 @@ pub(super) fn run(args: &[String]) -> i32 {
     }
     // the board's lock before the first line is requested (the straps), held for the run
     let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
-    if args.iter().any(|a| a == "--power-off") {
-        return power_off(args, || handover::remove(Path::new(handover::STATE)), supplies_off);
-    }
-    let inputs = match inputs(args, settings, h) {
+    let inputs = match inputs(args, settings, h, shape) {
         Ok(i) => i,
         Err(e) => {
             println!("RESULT: refused: {}; nothing switched on", e);
@@ -175,7 +228,16 @@ pub(super) fn run(args: &[String]) -> i32 {
     let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
     match start(&inputs, &mut powered, &mut configured) {
         Ok(()) => {
-            println!("{}", handover::result_line(inputs.serial, inputs.settings.vertical.scale_nv, &inputs.horizontal));
+            println!(
+                "{}",
+                handover::selected_result_line(
+                    inputs.serial,
+                    inputs.settings.vertical.scale_nv,
+                    &inputs.horizontal,
+                    channel,
+                    pair
+                )
+            );
             0
         }
         Err((step, e)) => {
@@ -192,6 +254,26 @@ pub(super) fn run(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn selection(args: &[String]) -> Result<ff::AcquisitionShape, String> {
+    use oos_hal::mho::start_inputs;
+    if args.iter().filter(|a| *a == "--channel").count() > 1 {
+        return Err("--channel given twice".into());
+    }
+    if args.iter().filter(|a| *a == "--trigger-channel").count() > 1 {
+        return Err("--trigger-channel given twice".into());
+    }
+    let trigger = super::opt(args, "--trigger-channel").map(start_inputs::channel).transpose()?;
+    let selected = match super::opt(args, "--channel") {
+        Some(list) => start_inputs::explicit(list, trigger)?,
+        None if trigger.is_some() => return Err("--trigger-channel requires --channel".into()),
+        None => start_inputs::read()?,
+    };
+    if selected.is_pair() && selected.mask() != 9 || selected.lanes() > 2 {
+        return Err("this own start supports singles or CH1+CH4".into());
+    }
+    Ok(selected)
 }
 
 /// The ADCs' and front ends' supplies switched off in shutdown order (`bringup::power_down`),
@@ -214,7 +296,11 @@ fn supplies_off() -> Result<String, String> {
 /// hand-over removal is attempted (`forget`), it switches (`off`) even if removal failed. It exits 0 only when the
 /// hand-over is gone and every supply switched off, else 1 with the
 /// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
-fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: impl FnOnce() -> Result<String, String>) -> i32 {
+fn power_off(
+    args: &[String],
+    forget: impl FnOnce() -> Result<(), String>,
+    off: impl FnOnce() -> Result<String, String>,
+) -> i32 {
     if !args.iter().any(|a| a == "--yes") {
         println!("mho-start --own --power-off: switches the ADCs' and front ends' supplies off; run again with --yes");
         return 0;
@@ -225,16 +311,28 @@ fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: 
     let said = off.unwrap_or_else(|e| e);
     match forgotten {
         Ok(()) => println!("RESULT: the own start's supplies: {}", said),
-        Err(e) => println!("RESULT: the own start's supplies: {}; earlier hand-over could not be removed: {}; power the unit off", said, e),
+        Err(e) => println!(
+            "RESULT: the own start's supplies: {}; earlier hand-over could not be removed: {}; power the unit off",
+            said, e
+        ),
     }
-    if ok { 0 } else { 1 }
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 /// The inputs from the options and the unit, each checked, with the checked offset and level `settings` and the
 /// horizontal setting `horizontal`: the hardware
 /// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
 /// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
-fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal) -> Result<Inputs, String> {
+fn inputs(
+    args: &[String],
+    settings: ff::Settings,
+    horizontal: ff::Horizontal,
+    shape: ff::AcquisitionShape,
+) -> Result<Inputs, String> {
     let given = match super::opt(args, "--hw-code") {
         Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
         None => None,
@@ -247,14 +345,26 @@ fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal) -
         return Err(format!("no FPGA image for hardware code {}", code));
     };
     let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
-    let (cal, from, model, mut files) = bu::first_frame_files(super::opt(args, "--model"), &dirs, &settings.vertical)?;
-    ff::check_settings(&settings, cal.offset_limit_nv())?;
-    println!("mho-start: the start's calibration: {}", from);
+    let bu::FirstFrameFiles { first: cal, other, description, model, paths: mut files } = bu::first_frame_files_for(
+        super::opt(args, "--model"),
+        &dirs,
+        &settings.vertical,
+        shape.physical_input(0).expect("first input").index(),
+        shape.is_pair(),
+    )?;
+    for c in std::iter::once(&cal).chain(other.as_ref()) {
+        ff::check_settings(&settings, c.offset_limit_nv())?;
+    }
+    println!("mho-start: the start's calibration: {}", description);
     let (mode0, adc_from) = bu::cal_adc(&dirs)?;
     println!("mho-start: {}: passed, its mode-0 fields within their ranges", adc_from);
+    if let Some(ch4) = &other {
+        println!("mho-start: CH4 at the same scale: bank {} record {}", ch4.selection.bank, ch4.selection.slot);
+    }
     let (words, source) = bu::clock_source(code, None)?;
     files.push(adc_from);
     Ok(Inputs {
+        shape,
         settings,
         horizontal,
         code,
@@ -262,6 +372,7 @@ fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal) -
         words,
         source,
         cal,
+        pair: other,
         files,
         model,
         mode0,
@@ -315,28 +426,13 @@ fn start(
     r.map_err(&e)?;
     let (mut shadows, mut fpga) = started.ok_or("the ADC start left no state".to_string()).map_err(e)?;
     let e = step("first-target");
-    let ch4 = chips.get(ff::CHANNEL).map(|c| c.words).ok_or("CH4 was not set up".to_string()).map_err(&e)?;
+    let ch = i.shape.trigger().index();
     let mut io = bu::FirstIo {
         adc: bu::AdcIo::open().map_err(&e)?,
         afe: afe_init::GpioBus::open().map_err(&e)?,
-        gear: None,
+        gear: std::array::from_fn(|_| None),
     };
-    let afe = ff::afe_shadows(&ch4);
-    let (report, res) = ff::start(
-        &mut io,
-        &i.cal,
-        &i.settings,
-        &i.horizontal,
-        &mut shadows,
-        &mut fpga,
-        &afe,
-        &ff::Overrides::default(),
-        false,
-    );
-    for l in ff::report_lines(&report, false) {
-        println!("mho-start: {}", l);
-    }
-    let (scope, view) = res.map_err(&e)?;
+    let (scope, view, afe) = first_target(i, &mut io, &chips, &mut shadows, &mut fpga).map_err(&e)?;
     let configured = configured.insert((scope, io));
     let e = step("self-test");
     let (scope, io) = (&mut configured.0, &mut configured.1);
@@ -347,7 +443,7 @@ fn start(
         "mho-start: self-test frame: {} of 1 readable {} ms after the arm, {} bytes, decoded; the acquisition stopped",
         frames.len(),
         us / 1000,
-        ff::frame_bytes(view.points, ff::LANES)
+        ff::frame_bytes(view.points, scope.lanes())
     );
     println!(
         "mho-start: 0x4020 with the sweep AUTO reads bit 7 {} and bit 11 {} (read back following the sweep on the unit; \
@@ -356,7 +452,9 @@ fn start(
         (status & ff::spu::SWEEP_STATUS_NORMAL != 0) as u8
     );
     let e = step("hand-over");
-    let w = report.wpu.ok_or("no waveform gain".to_string()).map_err(&e)?;
+    let front = i.cal.selection.channel;
+    let selected = if ch == front { &i.cal } else { i.pair.as_ref().expect("active trigger") };
+    let other = i.pair.as_ref().map(|cal| if ch == front { cal } else { &i.cal });
     let state = handover::State {
         boot: i.boot.clone(),
         serial: i.serial,
@@ -366,12 +464,24 @@ fn start(
         cal: i.files.clone(),
         settings: i.settings,
         horizontal: i.horizontal,
-        gain: w.effective,
-        dac: ff::OffsetDac::of(&i.cal),
+        gain: ff::wpu(selected.record.gain).effective,
+        dac: ff::OffsetDac::of(selected),
+        extra_cal: std::array::from_fn(|c| {
+            other.filter(|cal| cal.selection.channel == c)
+                .map(|cal| (ff::wpu(cal.record.gain).effective, ff::OffsetDac::of(cal)))
+        }),
         scope: *scope,
         adc: shadows,
-        afe: afe_words(&chips, &report.afe_ch4),
-        gear: [None, None, None, Some(ff::GEAR_HIZ[i.cal.input() + 1])],
+        afe,
+        gear: std::array::from_fn(|c| {
+            if c == front {
+                Some(ff::GEAR_HIZ[i.cal.input() + 1])
+            } else if c == ff::CHANNEL {
+                i.pair.as_ref().map(|cal| ff::GEAR_HIZ[cal.input() + 1])
+            } else {
+                None
+            }
+        }),
         taken: None,
     };
     handover::write(Path::new(handover::STATE), &state).map_err(e)?;
@@ -379,12 +489,54 @@ fn start(
     Ok(())
 }
 
+fn first_target(
+    i: &Inputs,
+    io: &mut bu::FirstIo,
+    chips: &[afe_init::Chip],
+    shadows: &mut adc_start::Shadows,
+    fpga: &mut adc_start::Fpga,
+) -> Result<(ff::Scope, ff::View, [[u16; 26]; 4]), String> {
+    let front = i.shape.physical_input(0).expect("first input");
+    let ch = front.index();
+    let shadow =
+        |c: usize| chips.get(c).map(|c| ff::afe_shadows(&c.words)).ok_or_else(|| format!("CH{} was not set up", c + 1));
+    let afe = shadow(ch)?;
+    if let Some(cal) = &i.pair {
+        let mut words = [[0; 0x40]; 2];
+        for (c, a) in [afe, shadow(ff::CHANNEL)?].into_iter().enumerate() {
+            for (reg, word) in a {
+                words[c][reg as usize] = word;
+            }
+        }
+        let (scope, view) = ff::start_pair(
+            io,
+            (i.shape.trigger(), [(&i.cal, &i.settings), (cal, &i.settings)]),
+            &i.horizontal,
+            (shadows, fpga),
+            &mut words,
+            &cal.mode3,
+        )?;
+        let mut all = afe_words(chips, &[], ch);
+        for (c, channel) in ff::PAIR_CHANNELS.into_iter().enumerate() {
+            all[channel.index()] = handover::AFE_REGS.map(|r| words[c][r as usize]);
+        }
+        return Ok((scope, view, all));
+    }
+    let (report, res) =
+        ff::start(io, &i.cal, &i.settings, &i.horizontal, shadows, fpga, &afe, &ff::Overrides::default(), false);
+    for l in ff::report_lines(&report, false) {
+        println!("mho-start: {}", l);
+    }
+    let (scope, view) = res?;
+    Ok((scope, view, afe_words(chips, &report.afe_input, ch)))
+}
+
 /// The front ends' words of `handover::AFE_REGS`, CH1 first: each chip's after its set-up (`afe_init::shadows_after`
 /// of its efuse words), CH4's after the first target's application (`ch4`).
-fn afe_words(chips: &[afe_init::Chip], ch4: &[(u8, u16)]) -> [[u16; 26]; 4] {
+fn afe_words(chips: &[afe_init::Chip], selected: &[(u8, u16)], channel: usize) -> [[u16; 26]; 4] {
     std::array::from_fn(|c| {
-        let set: Vec<(u8, u16)> = if c == ff::CHANNEL {
-            ch4.to_vec()
+        let set: Vec<(u8, u16)> = if c == channel {
+            selected.to_vec()
         } else {
             chips.get(c).map(|x| afe_init::shadows_after(&x.words)).unwrap_or_default()
         };
@@ -399,7 +551,7 @@ fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Resul
     scope.capture(io, 0, 1);
     let (n, us) = scope.poll(io, 0, 1)?;
     let frames = scope.read(io, 0, n, v.points)?;
-    if frames.len() != 1 || frames[0].codes.len() != v.points as usize {
+    if frames.len() != 1 || frames[0].codes.len() != v.points as usize * scope.lanes() as usize {
         return Err(format!("the Single gave {} frame(s), not one of {} points", frames.len(), v.points));
     }
     Ok((frames, us))
@@ -424,6 +576,114 @@ fn wait_zone() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oos_hal::mho::start_inputs;
+    use std::cell::RefCell;
+
+    fn own_argv(args: &[&str]) -> Vec<String> {
+        ["oos-fpgad", "mho-start"].into_iter().chain(args.iter().copied()).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn power_off_does_not_run_acquisition_preflight() {
+        struct Lock<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Lock<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("unlock");
+            }
+        }
+
+        for saved in [
+            start_inputs::restored("none"),
+            start_inputs::restored("2 4"),
+            Err("the saved setup's selection is not ready".into()),
+        ] {
+            let trace = RefCell::new(Vec::new());
+            let run = |argv: Vec<String>, lock: bool| {
+                trace.borrow_mut().clear();
+                dispatch(
+                    &argv,
+                    |args| {
+                        assert_eq!(args, argv);
+                        trace.borrow_mut().push("preflight");
+                        if saved.is_err() { 2 } else { 0 }
+                    },
+                    || {
+                        trace.borrow_mut().push("lock");
+                        lock.then(|| Lock(&trace))
+                    },
+                    || {
+                        trace.borrow_mut().push("forget");
+                        Ok(())
+                    },
+                    || {
+                        trace.borrow_mut().push("off");
+                        Ok("supplies off".into())
+                    },
+                )
+            };
+            for args in [["--own", "--yes"], ["--own", "--check"]] {
+                assert_eq!(run(own_argv(&args), true), 2);
+                assert_eq!(*trace.borrow(), ["preflight"]);
+            }
+            assert_eq!(run(own_argv(&["--own", "--power-off", "--yes"]), true), 0);
+            assert_eq!(*trace.borrow(), ["lock", "forget", "off", "unlock"]);
+            assert_eq!(run(own_argv(&["--own", "--power-off"]), true), 0);
+            assert_eq!(*trace.borrow(), ["lock", "unlock"]);
+            let mut unconfirmed = own_argv(&["--own", "--power-off"]);
+            unconfirmed[0] = "--yes".into();
+            assert_eq!(run(unconfirmed, true), 0);
+            assert_eq!(*trace.borrow(), ["lock", "unlock"]);
+            assert_eq!(run(own_argv(&["--own", "--power-off", "--yes"]), false), 2);
+            assert_eq!(*trace.borrow(), ["lock"]);
+        }
+    }
+
+    #[test]
+    fn malformed_power_off_never_takes_the_lock_or_runs_a_start() {
+        for args in [
+            &["--own", "--power-off", "--yes", "--check"][..],
+            &["--own", "--power-off", "--yes", "--input-file", "file"],
+            &["--own", "--power-off", "--yes", "--channel", "2"],
+            &["--own", "--power-off", "--yes", "--offset-mv"],
+            &["--own", "--power-off", "--yes", "--unexpected"],
+            &["--own", "--power-off", "--yes", "extra"],
+            &["--own", "--power-off", "--yes", "--yes"],
+            &["--own", "--power-off", "--yes", "--own"],
+            &["--own", "--power-off", "--yes", "--power-off"],
+            &["--own", "--power-off=yes", "--yes"],
+            &["--power-off", "--yes"],
+        ] {
+            let argv = own_argv(args);
+            assert_eq!(
+                dispatch::<()>(
+                    &argv,
+                    |_| panic!("unexpected acquisition preflight"),
+                    || panic!("unexpected lock request"),
+                    || panic!("unexpected hand-over removal"),
+                    || panic!("unexpected supply release"),
+                ),
+                2,
+                "{args:?}",
+            );
+        }
+    }
+
+    // Break it catches: a channel taken from a value that is not the literal digit ("+1", "04"), the default not CH4.
+    #[test]
+    fn own_channel_option_is_one_based_and_defaults_to_ch4() {
+        assert_eq!(
+            selection(&["--channel".into(), "1,4".into()]).unwrap(),
+            ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap()
+        );
+        for n in 1..=4 {
+            let args = ["--channel".to_owned(), n.to_string()];
+            assert_eq!(selection(&args).unwrap().trigger().index(), n - 1);
+        }
+        for n in ["0", "5", "1+4", "bad", "+1", "01", "04", " 1", "1 ", ""] {
+            assert!(selection(&["--channel".into(), n.into()]).is_err());
+        }
+        assert!(selection(&["--channel".into(), "1".into(), "--channel".into(), "4".into()]).is_err());
+    }
 
     // Break it catches: `--power-off --yes` exiting 0 when a supply write failed, or 1 when both switched; a switch
     // without `--yes`, or failing to switch supplies off after the hand-over could not be deleted.
@@ -465,7 +725,10 @@ mod tests {
     #[test]
     fn the_offset_and_level_are_whole_millivolts_within_the_limits() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST });
+        assert_eq!(
+            settings(&a(&["--yes"])).unwrap(),
+            ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST }
+        );
         let s = settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--yes"])).unwrap();
         assert_eq!((s.offset_nv, s.level_nv, s.sweep), (-150_000_000, 150_000_000, ff::Sweep::Auto));
         assert!(settings(&a(&["--offset-mv", "1000", "--level-mv", "-1225"])).is_ok());
@@ -542,16 +805,10 @@ mod tests {
     #[test]
     fn the_front_ends_words_are_handed_over_per_chip() {
         let chips: Vec<afe_init::Chip> = (0..4)
-            .map(|c| afe_init::Chip {
-                chip: c,
-                words: [c as u16 + 1; 6],
-                status_rest: 0,
-                writes: 0,
-                reads: 0,
-            })
+            .map(|c| afe_init::Chip { chip: c, words: [c as u16 + 1; 6], status_rest: 0, writes: 0, reads: 0 })
             .collect();
         let ch4: Vec<(u8, u16)> = handover::AFE_REGS.iter().map(|&r| (r, 0x4000 | r as u16)).collect();
-        let w = afe_words(&chips, &ch4);
+        let w = afe_words(&chips, &ch4, ff::CHANNEL);
         assert_eq!(w[3], handover::AFE_REGS.map(|r| 0x4000 | r as u16));
         for c in 0..3 {
             let after = afe_init::shadows_after(&chips[c].words);

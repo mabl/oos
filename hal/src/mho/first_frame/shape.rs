@@ -3,7 +3,7 @@
 
 //! Physical inputs, the wire frame and the comparator source of an acquisition.
 
-use super::LANES;
+use super::{trig, LANES, PAIR_LANES};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalogChannel {
@@ -26,12 +26,76 @@ impl AnalogChannel {
     pub fn mask(self) -> u32 {
         1 << self.index()
     }
+
+    pub(super) fn comparator_a(self) -> u32 {
+        trig::LEVEL_A[self.index()]
+    }
+}
+
+/// The two physical inputs in acquisition order. The selector numbers are
+/// independent of the wire lane count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PairInputs {
+    Ch1Ch4 = 6,
+}
+
+impl PairInputs {
+    pub fn from_mask(mask: u32) -> Option<Self> {
+        Some(match mask {
+            9 => Self::Ch1Ch4,
+            _ => return None,
+        })
+    }
+
+    pub fn selector(self) -> usize {
+        self as usize
+    }
+
+    pub fn channels(self) -> [AnalogChannel; 2] {
+        match self {
+            Self::Ch1Ch4 => [AnalogChannel::Ch1, AnalogChannel::Ch4],
+        }
+    }
+
+    fn mask(self) -> u32 {
+        let [a, b] = self.channels();
+        a.mask() | b.mask()
+    }
+}
+
+/// A checked two-input route. The comparator must belong to the pair.
+///
+/// ```
+/// use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
+/// let route = PairRoute::new(PairInputs::Ch1Ch4, AnalogChannel::Ch4).unwrap();
+/// assert_eq!(AcquisitionShape::Pair(route).trigger(), AnalogChannel::Ch4);
+/// assert!(PairRoute::new(PairInputs::Ch1Ch4, AnalogChannel::Ch2).is_err());
+/// ```
+///
+/// Constructing a route without validation is not allowed:
+///
+/// ```compile_fail
+/// use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
+/// let _ = AcquisitionShape::Pair(PairRoute(PairInputs::Ch1Ch4, AnalogChannel::Ch2));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairRoute(PairInputs, AnalogChannel);
+
+impl PairRoute {
+    pub fn new(inputs: PairInputs, trigger: AnalogChannel) -> Result<Self, &'static str> {
+        if inputs.mask() & trigger.mask() == 0 {
+            return Err("the trigger source must be in the analog capture mask");
+        }
+        Ok(Self(inputs, trigger))
+    }
 }
 
 /// The layouts admitted by the own acquisition path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquisitionShape {
     Single(AnalogChannel),
+    Pair(PairRoute),
 }
 
 impl Default for AcquisitionShape {
@@ -48,31 +112,58 @@ impl AcquisitionShape {
         }
         Ok(match mask.count_ones() {
             1 => Self::Single(trigger),
+            2 => Self::Pair(PairRoute::new(PairInputs::from_mask(mask).ok_or("unsupported pair")?, trigger)?),
             _ => return Err("unsupported capture mask"),
         })
+    }
+
+    pub fn with_trigger(self, trigger: AnalogChannel) -> Result<Self, &'static str> {
+        Self::from_mask(self.mask(), trigger)
+    }
+
+    pub fn pair_inputs(self) -> Option<PairInputs> {
+        match self {
+            Self::Pair(PairRoute(inputs, _)) => Some(inputs),
+            _ => None,
+        }
     }
 
     pub fn trigger(self) -> AnalogChannel {
         match self {
             Self::Single(ch) => ch,
+            Self::Pair(PairRoute(_, ch)) => ch,
         }
+    }
+
+    pub fn is_pair(self) -> bool {
+        self.pair_inputs().is_some()
     }
 
     pub fn mask(self) -> u32 {
         match self {
             Self::Single(ch) => ch.mask(),
+            Self::Pair(PairRoute(inputs, _)) => inputs.mask(),
         }
     }
 
     pub fn lanes(self) -> u32 {
         match self {
             Self::Single(_) => LANES,
+            Self::Pair(_) => PAIR_LANES,
+        }
+    }
+
+    pub fn wire_lane(self, channel: AnalogChannel) -> Option<usize> {
+        match self {
+            Self::Single(ch) => (ch == channel).then_some(0),
+            Self::Pair(PairRoute(inputs, _)) => inputs.channels().iter().position(|&ch| ch == channel),
         }
     }
 
     pub fn physical_input(self, lane: usize) -> Option<AnalogChannel> {
         match self {
             Self::Single(ch) => (lane == 0).then_some(ch),
+            Self::Pair(PairRoute(inputs, _)) => inputs.channels().get(lane).copied(),
         }
     }
 
