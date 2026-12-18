@@ -334,6 +334,8 @@ impl Ui {
 mod tests {
     use super::*;
 
+    // the DHO800/DHO900's model table (`oos_hal::dho::target::MODEL_TABLE`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn selfcal_offers_and_runs_only_the_channels_of_the_model() {
         // #1173: a DHO802 or DHO812 has two analog inputs; its list, All and the remote start stop at CH2

@@ -1305,6 +1305,7 @@ mod average_native_tests;
 mod fast_path_sum_tests;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(oos_board = "dho")]
 #[cfg(test)]
 mod newest_counted_once_tests;
 #[cfg(test)]

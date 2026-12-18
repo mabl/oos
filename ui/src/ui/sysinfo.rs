@@ -132,6 +132,18 @@ fn card_asked_row(
     }
 }
 
+/// The rows of the last start of the acquisition board: a failure's reason (`Board::start_failure`) and its warnings
+/// (`Board::start_warnings`), under their own heading; none when it neither failed nor warned.
+fn start_rows(failure: Option<String>, warnings: Vec<String>) -> Vec<Row> {
+    if failure.is_none() && warnings.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::Head("Acquisition start".into())];
+    rows.extend(failure.map(|why| Row::Note(format!("failed: {}", why), RED)));
+    rows.extend(warnings.into_iter().map(|w| Row::Note(w, AMBER)));
+    rows
+}
+
 /// Colour of a temperature against a warning and a limit.
 fn temp_col(t: f32, warn: f32, limit: f32) -> Rgb {
     if t >= limit {
@@ -303,6 +315,7 @@ impl Ui {
             d.push(Row::Head("Warnings".into()));
             d.extend(p.warnings.iter().map(|w| Row::Note(w.clone(), AMBER)));
         }
+        d.extend(start_rows(board().start_failure(), board().start_warnings()));
         d
     }
 
@@ -425,7 +438,7 @@ fn sysinfo_temps(readings: Option<(u32, Option<(f32, f32)>)>) -> Vec<Row> {
         }
         None => b.push(kvc("FPGA die", "-", DIM)),
     }
-    b.push(kv("Fan", "always on (GPIO hog)"));
+    b.push(kv("Fan", board().fan()));
     b.push(Row::Head("Temperature limits".into()));
     b.push(kv("SoC throttling", "70 / 85 \u{b0}C (kernel)"));
     b.push(kv("SoC alarm", format!("{:.0} \u{b0}C", soc)));
@@ -524,6 +537,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn opens_refreshes_and_closes_like_a_dialog() {
         let mut ui = crate::ui::testkit::demo_ui();
         ui.activate(Item::SysInfo);
@@ -543,6 +557,22 @@ mod tests {
         assert!(ui.dialog.is_none() && ui.sysinfo.rows.is_none());
     }
 
+    // Break it catches: a failed start of the board left out of System info, or a start that did not fail shown there.
+    #[test]
+    fn a_failed_start_of_the_board_shows_its_reason() {
+        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()), Vec::new());
+        assert!(matches!(&rows[..], [Row::Head(h), Row::Note(n, c)]
+            if h == "Acquisition start" && n == "failed: the bring-up stopped at clock: PLL2 not locked" && *c == RED));
+        assert!(start_rows(None, Vec::new()).is_empty());
+        // a start that handed the board over with a warning of its margin report
+        let rows = start_rows(None, vec!["WARNING: ADC 1 data line(s) 7 (8 taps)".into()]);
+        assert!(matches!(&rows[..], [Row::Head(_), Row::Note(n, c)] if n.starts_with("WARNING: ADC 1") && *c == AMBER));
+        // the DHO800/DHO900 have no such start
+        #[cfg(oos_board = "dho")]
+        assert!(board().start_failure().is_none() && board().start_warnings().is_empty());
+    }
+
+    #[cfg(oos_board = "dho")]
     #[test]
     fn the_profile_is_on_the_page() {
         use crate::board::profile::{Agreement, SAFE};
@@ -562,6 +592,7 @@ mod tests {
     }
 
     /// Every value the profile block can show fits its cell at every text size, with the font the page picks.
+    #[cfg(oos_board = "dho")]
     #[test]
     fn every_profile_value_fits_its_cell() {
         use crate::board::profile::{Agreement, Mismatch, SAFE};

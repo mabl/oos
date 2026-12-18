@@ -347,9 +347,10 @@ impl Platform {
         !self.overrides.is_empty()
     }
 
-    /// False on another board (`foreign`): then nothing may touch the acquisition hardware, the generator or the LA.
+    /// False on another board (`foreign`), and on a board OOS has no acquisition code for (`Target::acquisition`,
+    /// the MHO900): then nothing may touch the acquisition hardware, the generator, the LA or the front panel.
     pub fn drives_hardware(&self) -> bool {
-        self.foreign.is_none()
+        self.foreign.is_none() && ACTIVE.acquisition
     }
 }
 
@@ -633,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn model_table() {
         let c = lookup("dho802").unwrap();
         assert_eq!(
@@ -649,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn detection_and_overrides() {
         let f = encode_vendor(&[(5, "DHO812"), (7, "DHO8A123")]);
         let p = Platform::build(Some(&f), None, None);
@@ -684,6 +687,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn another_board_is_not_driven() {
         for m in ["MHO934", "MHO98", "DHO1074", "DHO4204", "HDO1104"] {
             let f = encode_vendor(&[(5, m), (7, "X1234567")]);
@@ -755,12 +759,14 @@ mod bad_limits_tests {
 }
 
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod unit_defaults_tests {
     use super::*;
 
     const DHO804_UNIT: &str = "# physically a DHO804: no generator board, no LA connector\nafg = no\nla = no\n";
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn unit_defaults_change_capabilities_not_identity() {
         let f = encode_vendor(&[(5, "DHO924S"), (7, "DHO9A000000001")]);
         let p = Platform::build_unit(Some(&f), Some(DHO804_UNIT), None, None);
@@ -777,6 +783,7 @@ mod unit_defaults_tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn limits_conf_and_forced_model_on_top() {
         let f = encode_vendor(&[(5, "DHO924S")]);
         // the generator board fitted later: limits.conf switches it on again (experimental)
@@ -793,6 +800,7 @@ mod unit_defaults_tests {
     }
 
     #[test]
+    #[cfg(oos_board = "dho")]
     fn unit_file_takes_capability_keys_only() {
         let p = Platform::build_unit(
             None,

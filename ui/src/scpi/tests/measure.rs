@@ -856,6 +856,7 @@ mod fence {
     /// Host-side model of a running session whose board reports the FPGA's Average (16 records), CH1 alone at 1 us/div:
     /// the frames come through the step's simulated queue, `capture` made as an average frame with `hw_avg` set. Nothing
     /// here ran on a unit; that the FPGA's average behaves this way is not yet verified on hardware.
+    #[cfg(oos_board = "dho")]
     fn averaged() -> (Scpi, Ui, Canvas, crate::board::HwShared) {
         let (s, mut ui, cv, shared) = stepped();
         (ui.m.acq, ui.m.avg_hw, ui.m.avg_count) = (AcqMode::Average, true, 16);
@@ -864,6 +865,7 @@ mod fence {
         (s, ui, cv, shared)
     }
 
+    #[cfg(oos_board = "dho")]
     fn averaged_capture(seq: u64, amplitude: f32, stamp: u64) -> crate::board::Frame {
         crate::board::Frame { hw_avg: true, ..capture(seq, false, amplitude, stamp) }
     }
@@ -874,6 +876,7 @@ mod fence {
     /// has not come; a late frame of the old stamp, which the thread read before it saw the change, does not release
     /// the query either. Only an average of the new settings answers. The frames are simulated; how the FPGA's average
     /// delivers them is not yet verified on hardware.
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_hardware_average_before_a_setting_change_is_not_answered_after_it() {
         let (mut s, mut ui, cv, shared) = averaged();
@@ -905,6 +908,7 @@ mod fence {
     /// Break it catches (stale Average): a SINGLE pressed again with the same settings, which the hardware average
     /// starts over for (`hw_avg_restart`), answering the average of the press before. The press moves the stamp and
     /// asks the thread to clear its average; the query waits for the average of the new press.
+    #[cfg(oos_board = "dho")]
     #[test]
     fn a_new_single_does_not_answer_the_hardware_average_of_the_press_before() {
         let (mut s, mut ui, cv, shared) = averaged();

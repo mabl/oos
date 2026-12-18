@@ -95,6 +95,10 @@ pub struct Target {
     pub set_adc_clock: fn(&mut Limits, f64) -> Result<(), String>,
     /// the ADC clocks of System > Overclock, the standard clock first
     pub clock_steps: &'static [f64],
+    /// OOS has code for the acquisition hardware of this board. False for a port of the platform alone: then nothing
+    /// touches the FPGA, the front ends, the generator or the front panel, and the screen shows the demo signal
+    /// (`model::Platform::drives_hardware`, docs/porting.md)
+    pub acquisition: bool,
 }
 
 /// The board this build is for: `OOS_BOARD` when OOS is built, `dho` by default (build.rs, ADR 0067).
@@ -121,6 +125,11 @@ pub const FAMILIES: &[Target] = &[crate::dho::target::DHO];
 /// a field of `Target`, which would change the layout of `Target` in every program.
 #[cfg(oos_board = "dho")]
 pub const DEPTHS: &[(&str, u64)] = &crate::dho::target::DEPTHS;
+
+/// The built-in generators of the largest model of the board this build is for: the UI's generator slots (`NGEN`).
+/// Chosen together with `ACTIVE`, beside `Target` like `DEPTHS`: 1 on the DHO800/DHO900.
+#[cfg(oos_board = "dho")]
+pub const GENERATORS: usize = 1;
 
 /// Whether a resolved sysfs path lies on the device of the card controller `controller` (`Target::card_controller`):
 /// one of its components is `fe320000` or `fe320000.<driver>` (`fe320000.mmc`), not `fe320000-other`. The update's

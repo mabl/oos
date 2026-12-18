@@ -39,6 +39,23 @@ pub struct Rec {
     pub last: i32,
 }
 
+impl Rec {
+    /// The record in the first 56 bytes of `b` (little-endian fields; the MHO900's records have the same layout).
+    pub fn from_bytes(b: &[u8]) -> Rec {
+        let mut g = [0; 8];
+        for (k, x) in g.iter_mut().enumerate() {
+            *x = i32::from_le_bytes(crate::bytes_at(b, 8 + 4 * k));
+        }
+        Rec {
+            key: i64::from_le_bytes(crate::bytes_at(b, 0)),
+            g,
+            gain: f64::from_le_bytes(crate::bytes_at(b, 40)),
+            zero: i32::from_le_bytes(crate::bytes_at(b, 48)),
+            last: i32::from_le_bytes(crate::bytes_at(b, 52)),
+        }
+    }
+}
+
 const HDR: usize = 28;
 
 /// One block group of cal_vertical: four channels of 801 records.
@@ -129,18 +146,7 @@ impl Cal {
         let stride = vertical_stride(self.vertical.len() - HDR);
         let groups = ((self.vertical.len() - HDR) / (GROUP_RECS * stride)).max(1);
         let o = HDR + ((var.min(groups - 1) * 4 + ch) * 801 + idx) * stride;
-        let b = &self.vertical[o..o + 56];
-        let mut g = [0; 8];
-        for (k, x) in g.iter_mut().enumerate() {
-            *x = i32::from_le_bytes(crate::bytes_at(b, 8 + 4 * k));
-        }
-        Rec {
-            key: i64::from_le_bytes(crate::bytes_at(b, 0)),
-            g,
-            gain: f64::from_le_bytes(crate::bytes_at(b, 40)),
-            zero: i32::from_le_bytes(crate::bytes_at(b, 48)),
-            last: i32::from_le_bytes(crate::bytes_at(b, 52)),
-        }
+        Rec::from_bytes(&self.vertical[o..o + 56])
     }
 
     /// V per offset-DAC code of channel `ch` on input-gain path `ig` (cal_lsb, factory only).
@@ -956,6 +962,7 @@ pub fn configure_ch(
 }
 
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod tests {
     use super::*;
 

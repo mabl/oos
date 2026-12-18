@@ -703,6 +703,8 @@ mod tests {
         assert!(ui.cursor_badge().is_none(), "an unavailable source cannot claim the old CH1 label");
     }
 
+    // the DHO800/DHO900's model table (`oos_hal::dho::target::MODEL_TABLE`)
+    #[cfg(oos_board = "dho")]
     #[test]
     fn the_sources_popup_offers_the_logic_analyser_and_the_generator_only_on_models_that_have_them() {
         // #1175: a DHO804 has neither, a DHO914 the LA port only, a DHO924S both
@@ -732,6 +734,12 @@ mod tests {
             assert_eq!(rows.contains(&"Generator".to_string()), generator, "{model}: {rows:?}");
             assert_eq!(rows.len(), la as usize + generator as usize, "{model}: {rows:?}");
         }
+    }
+
+    // Break it catches: the popup listing the LA or the generator where the unit's platform does not offer them, or
+    // not every channel of the unit's model; on every board family.
+    #[test]
+    fn the_sources_popup_takes_the_units_platform() {
         // the popup itself takes the unit's model (the host's is a DHO924S) and lists every channel of it
         let mut ui = mixed();
         ui.workspace_action(Action::Sources);

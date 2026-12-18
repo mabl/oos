@@ -3,6 +3,9 @@
 //! Layout and size of one batch of codes at 1 and 4 channels: the record stride in the C2H stream, its alignment,
 //! the bytes moved per record, and that the decoded batch is a view of the receive buffer, not a copy.
 
+// the DHO800/DHO900's rates and record sizes
+#![cfg(oos_board = "dho")]
+
 use std::io;
 
 use oos_hal::dho::boot::sim::SimClock;

@@ -161,6 +161,10 @@ impl Board for Dho {
         hw::avg_hw_ok(m)
     }
 
+    fn auto_depth(&self) -> bool {
+        true
+    }
+
     fn vscale_steps_nv(&self) -> Vec<i64> {
         afe::scale_ladder()
     }
@@ -208,6 +212,10 @@ impl Board for Dho {
             .collect()
     }
 
+    fn fan(&self) -> &'static str {
+        "always on (GPIO hog)"
+    }
+
     fn clock_steps(&self) -> &'static [f64] {
         oos_hal::target::ACTIVE.clock_steps
     }
@@ -233,15 +241,6 @@ impl Board for Dho {
 
     fn panel_keys(&self, b: &mut Vec<u8>) -> Vec<u8> {
         // frames FA cmd data crc7 AF; anything else is skipped byte by byte
-        let mut keys = Vec::new();
-        while b.len() >= 5 {
-            if b[0] != 0xfa || b[4] != 0xaf || b[3] != panel::crc7(b[1], b[2]) {
-                b.remove(0);
-                continue;
-            }
-            keys.push(b[2]);
-            b.drain(..5);
-        }
-        keys
+        panel::keys(&panel::take(b))
     }
 }

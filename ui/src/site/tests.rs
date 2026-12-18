@@ -990,6 +990,7 @@ fn mcp_panel_screenshot_waits_past_a_held_picture() {
 }
 
 #[test]
+#[cfg(oos_board = "dho")]
 fn mcp_session() {
     // over HTTP: a notification gets 202 with no body and no type
     let mut h = Web::open(0);
@@ -1020,6 +1021,7 @@ fn mcp_session() {
 }
 
 #[test]
+#[cfg(oos_board = "dho")]
 fn scpi_extensions() {
     let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
     for _ in 0..3 {

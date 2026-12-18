@@ -137,14 +137,21 @@ fn main() {
     }
     let experimental = p.experimental();
     let foreign = p.foreign.clone();
+    let drives = p.drives_hardware();
     oos_hal::model::init(p);
     // the floors of the live compression, read now so that a setting that is not a whole number is named at the
     // start (ADR 0114), not when a view first compresses
     let _ = board::policy::compress::floors();
-    // another board (docs/porting.md): no hardware source, the demo signal instead
-    let args: Vec<String> = match &foreign {
-        Some(_) => args.iter().filter(|a| !matches!(a.as_str(), "--hw" | "--fpga-live" | "--afe")).cloned().collect(),
-        None => args,
+    // another board (docs/porting.md), or a build for a board without acquisition code (the MHO900, docs/mho.md): no
+    // hardware source, the demo signal instead; on a board that takes them by hand, `--hw` and `--fpga-live` stay
+    let by_hand = foreign.is_none() && <board::Active as board::Board>::LIVE_BY_HAND;
+    let args: Vec<String> = match drives {
+        false => args
+            .iter()
+            .filter(|a| a.as_str() != "--afe" && (!matches!(a.as_str(), "--hw" | "--fpga-live") || by_hand))
+            .cloned()
+            .collect(),
+        true => args,
     };
     // the boot card's lines of the kernel log, read once on a helper thread (System info, :SYSTem:CARD?); it moves
     // itself to the A53 first, also when a failed read is tried again from the frame loop or the SCPI thread
@@ -163,6 +170,11 @@ fn main() {
         ui.toast(&format!(
             "This is a {}: OOS drives DHO800/DHO900 hardware only. Demo signal shown (docs/porting.md)",
             m
+        ));
+    } else if !drives && !args.iter().any(|a| a == "--hw") {
+        ui.toast(&format!(
+            "OOS does not acquire on the {} yet: demo signal shown (docs/mho.md)",
+            oos_hal::target::ACTIVE.family_name
         ));
     }
     ui.overclock.path = limits;

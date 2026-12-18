@@ -70,6 +70,8 @@ class Parts(unittest.TestCase):
     def test_the_programs_for_the_scope(self):
         for f in ("hal/src/dho/seq.rs", "hal/src/update/pkg.rs", "ui/src/board/dho/hw.rs", "fpgad/Cargo.toml", "rust-toolchain.toml"):
             self.assertTrue(scope(f), f)
+        # the front panel's frames, shared by every family (`oos_hal::panelframe`), go into each family's programs
+        self.assertTrue(scope("hal/src/panelframe.rs"), "the panel's frames shared by the families")
         self.assertFalse(scope("ui/src/scpi.rs", "hal/src/model.rs"), "no path a unit proves: unit passes anyway")
         self.assertFalse(scope("hal/src/dho/seq.rs", "rootfs/init"), "the image: equal programs prove too little")
 
@@ -113,7 +115,7 @@ class Families(unittest.TestCase):
 
     def test_neutral_code_reaches_every_family(self):
         for f in ("hal/src/target.rs", "ui/src/board/mod.rs", "ui/src/board/policy/mod.rs", "fpgad/src/main.rs",
-                  "dsp/src/fft.rs", "rootfs/initramfs/etc/rcS", "hal/src/mhox/a.rs"):
+                  "dsp/src/fft.rs", "rootfs/initramfs/etc/rcS", "hal/src/mhox/a.rs", "hal/src/panelframe.rs"):
             self.assertEqual(families(self.root, f), ["dho", "mho"], f)
         self.assertEqual(families(self.root, "hal/src/mho/seq.rs", "ui/src/scpi.rs"), ["dho", "mho"])
         self.assertEqual(families(self.root, all_parts=True), ["dho", "mho"])

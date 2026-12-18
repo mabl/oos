@@ -80,6 +80,9 @@ pub trait Board: Sync + 'static {
     const MAX_CHANNELS: usize;
     /// built-in generators of the largest model of the board (the unit's own: `model::gen_count`)
     const MAX_GENERATORS: usize;
+    /// `--hw` and `--fpga-live` are taken where `Platform::drives_hardware` is false: started by hand only (the
+    /// MHO900's own start, docs/mho.md "OOS's own start")
+    const LIVE_BY_HAND: bool = false;
 
     /// board family, for logs
     fn name(&self) -> &'static str;
@@ -123,6 +126,10 @@ pub trait Board: Sync + 'static {
     /// the frames.
     fn avg_hw(&self, m: &Model) -> bool;
 
+    /// The record of Auto memory depth follows `Model::auto_depth` (Extended or Screen, ADR 0104): the menu offers the
+    /// choice only then. False where the board's Auto record does not take it.
+    fn auto_depth(&self) -> bool;
+
     /// The DVM reads the board's hardware DVM (`DvmWant`) instead of the records; off where the board has none or it is
     /// not enabled.
     fn dvm_hw(&self) -> bool;
@@ -151,6 +158,10 @@ pub trait Board: Sync + 'static {
     // ---- front end
     /// the fine volts-per-division steps of the front end, in nV
     fn vscale_steps_nv(&self) -> Vec<i64>;
+    /// Largest scale at the BNC (V/div) with the 50 ohm input, on a board that limits it there
+    fn dc50_max_scale(&self) -> Option<f32> {
+        None
+    }
     /// the input couplings of the channels, in menu order
     fn couplings(&self) -> &'static [Coupling];
 
@@ -170,9 +181,26 @@ pub trait Board: Sync + 'static {
     // ---- board readings
     /// the FPGA version this build expects (System info)
     fn fpga_version(&self) -> u32;
+    /// While the board's acquisition applies only some settings: the model's others put back at what the board
+    /// acquires, and a line naming them for the screen (a refusal the user sees); None when nothing was put back. The
+    /// default holds nothing.
+    fn hold_to(&self, _: &mut Model) -> Option<String> {
+        None
+    }
+    /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System
+    /// info); None when it did not fail, ran in no start, or the board has no such start
+    fn start_failure(&self) -> Option<String> {
+        None
+    }
+    /// the warnings of the last start of the acquisition board (System info), whether or not it failed
+    fn start_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// alarm limits (degC): SoC, FPGA
     fn temp_limits(&self) -> (f32, f32);
     fn thermal_zones(&self) -> Vec<Zone>;
+    /// how the fan is run (System info)
+    fn fan(&self) -> &'static str;
     /// ADC clocks of System > Overclock, the standard one first
     fn clock_steps(&self) -> &'static [f64];
 

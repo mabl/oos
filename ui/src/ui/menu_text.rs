@@ -680,7 +680,9 @@ pub(super) fn on_off(on: bool) -> String {
     if on { "On" } else { "Off" }.into()
 }
 
+// the DHO800/DHO900's depths (125M at most; the MHO900's go to 100M)
 #[cfg(test)]
+#[cfg(oos_board = "dho")]
 mod depth_tests {
     use super::*;
 

@@ -67,6 +67,7 @@ fn print_model() {
     }
 }
 
+#[cfg(oos_board = "dho")] // the commands of the DHO800/DHO900 only (dho/mod.rs)
 fn num(s: &str) -> Result<u32, String> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16),
@@ -86,6 +87,7 @@ fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a String> {
 }
 
 /// Option `k` is given.
+#[cfg(oos_board = "dho")] // the commands of the DHO800/DHO900 only (dho/mod.rs)
 fn flag(a: &[String], k: &str) -> bool {
     a.iter().any(|x| x == k)
 }
