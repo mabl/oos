@@ -42,12 +42,12 @@ pub fn want(m: &Model) -> Option<Want> {
 
 /// A frame of the deep-memory read through the compression (min/max pairs of a record above 1 M points).
 pub fn deep_pairs(f: &Frame) -> bool {
-    f.envelope && !f.roll && !f.scan && f.acq.1 > MAX_DEPTH as usize
+    f.hw_peak.is_none() && f.envelope && !f.roll && !f.scan && f.acq.1 > MAX_DEPTH as usize
 }
 
 /// A raw read of a deep record's screen window (the record of its batch while raw deep reads come).
 pub fn deep_raw_frame(f: &Frame) -> bool {
-    !f.envelope && !f.roll && !f.scan && f.acq.1 > MAX_DEPTH as usize
+    f.hw_peak.is_none() && !f.envelope && !f.roll && !f.scan && f.acq.1 > MAX_DEPTH as usize
 }
 
 /// The deep record behind the pair frame `f` at `tdiv` per division as the acquisition's plan sees it

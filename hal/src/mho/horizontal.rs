@@ -8,12 +8,12 @@
 //! the frames of a capture. `first_frame` composes the acquisition and horizontal configuration from a `View` (and
 //! re-exports this module). Arithmetic only; nothing here touches the board.
 //!
-//! **What is covered** (`view` refuses the rest, with the reason): CH4 alone (lane mode 1), Normal acquisition, the
-//! depths 1k, 10k, 100k and 1M points (`DEPTHS`, the depth selectors 1 to 4), rates up to 500 MSa/s (`RATE_MAX`),
-//! a whole number of 1 to 1000 samples per pixel over a full screen of 1000 pixels (so the preparation's Sinc
-//! factor is 1, its linear ratio 1:1 and its compression 1, and the transfer is the selected memory range itself),
+//! **What is covered** (`view` refuses the rest, with the reason): Normal acquisition, explicit depths through
+//! 100M points with one lane or 50M points per lane with two, rates up to 500 MSa/s (`RATE_MAX`),
+//! a whole number of samples per pixel over a full screen of 1000 pixels (Sinc 1, linear 1:1,
+//! and the smallest exact compression divisor leaving at most 1000 points per pixel),
 //! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
-//! of the card-to-host stream (`READ_MAX`), and the trigger point on the screen (`delay_limit_fs`). With 10k points
+//! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. With 10k points
 //! that is 2 µs/div to 20 ms/div; the other depths shift the range by their factor (1k from 200 ns/div, 1M from
 //! 200 µs/div), less the time bases whose substituted rate gives no whole number of samples per pixel.
 
@@ -30,9 +30,15 @@ pub const MEMORY_BUDGET: u32 = 0x0200_0000;
 /// The first target's time base (200 µs/div, in fs) and explicit depth (10,000 points).
 pub const TIMEBASE_FS: i64 = 200_000_000_000;
 pub const DEPTH: u32 = 10_000;
-/// The depths covered: the depth selectors 1 to 4 (points per lane). The larger ones (10M and up; 5M the series
-/// refuses) need the transfer's compression (more than 1000 samples per pixel) and frames beyond one read.
-pub const DEPTHS: [u32; 4] = [1_000, 10_000, 100_000, 1_000_000];
+/// The UI's Auto selector. The prepared depth is kept separately in `View::depth`.
+pub const AUTO_DEPTH: u32 = 0;
+const MAX_AUTO_POINTS: u32 = 1_000_000;
+/// Unextended Normal depth selectors (points per lane). Series 900 refuses 5M.
+pub const DEPTHS: [u32; 8] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 25_000_000, 50_000_000, 100_000_000];
+
+pub fn supported_depth(depth: u32, pair: bool) -> bool {
+    DEPTHS.contains(&depth) && (!pair || depth <= 50_000_000)
+}
 /// The highest rate covered, Sa/s. Above it the acquisition configuration replaces the offset bypass that this
 /// module's configuration writes with the interleave (Stray) correction from the unit's stray files, which OOS does not
 /// read, and from 1 GSa/s its bandwidth rule selects FIR profiles; neither is implemented.
@@ -149,7 +155,24 @@ fn prepared_rate(depth: u32, timebase_fs: i64, lane_max: u64) -> u64 {
         return 0;
     }
     let r = ((depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10).min(lane_max as u128) as u64;
-    RATE_SUBSTITUTIONS.iter().find(|s| s.0 == r).map_or(r, |s| s.1)
+    substitute_rate(r)
+}
+
+fn substitute_rate(rate: u64) -> u64 {
+    RATE_SUBSTITUTIONS.iter().find(|s| s.0 == rate).map_or(rate, |s| s.1)
+}
+
+fn auto_depth_rate(s: i64, lane_max: u64) -> (u32, u64) {
+    let points = |r: u64| 10 * s as u128 * r as u128 / 1_000_000_000_000_000;
+    let initial_depth = points(lane_max);
+    let (depth, rate) = if initial_depth > u128::from(MAX_AUTO_POINTS) {
+        let depth = MAX_AUTO_POINTS;
+        (depth, ((u128::from(depth) * 1_000_000_000_000_000 / s as u128) / 10) as u64)
+    } else {
+        (initial_depth as u32, lane_max)
+    };
+    let actual_rate = substitute_rate(rate);
+    (if actual_rate != rate { points(actual_rate) as u32 } else { depth }, actual_rate)
 }
 
 /// The sample period, fs (0 for a rate of 0).
@@ -212,24 +235,44 @@ pub fn delay_code(rate: u64) -> u32 {
     }
 }
 
+/// Peak column for the covered one- and two-lane rates.
+pub fn peak_delay_code(rate: u64, pair: bool) -> u32 {
+    match (rate, pair) {
+        (500_000_000 | 250_000_000, false) => 9,
+        (500_000_000, true) => 7,
+        (250_000_000, true) => 10,
+        _ => 15,
+    }
+}
+
 /// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
 pub fn frame_bytes(points: u32, lanes: u32) -> usize {
     16 + 2 * points as usize * lanes as usize
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Processing {
+    #[default]
+    Normal,
+    Peak,
+}
+
 /// The view of a horizontal setting `h`, as the preparation computes it: the rate and sample period; the screen
 /// span `T - 5 * S` to `T + 5 * S` at the position T and the record from `T0 = T - trunc(D * dt / 2)`, so that the
 /// selected memory range (whole points per pixel `S / 100 / dt`, 1000 pixels) starts at `(D - memory length) / 2`
-/// whatever the position, with no fraction; Sinc 1, linear 1:1, compression 1, transfer length P = the memory length;
+/// whatever the position, with no fraction; Sinc 1, linear 1:1, transfer length P = memory length / compression;
 /// the post-trigger points `ceil((D * dt + T0) / dt)` (the span 0 taken as 1), the pre-trigger points the rest of D
 /// (at least 0), the post-fine delay `D * dt + T0 - post * dt`; the allocation, frame cap and frames of a capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View {
     pub h: Horizontal,
+    pub processing: Processing,
+    pub depth: u32,
     pub rate: u64,
     pub dt: i64,
     pub memory_start: u32,
     pub memory_length: u32,
+    pub compression: u32,
     pub points: u32,
     pub pre: u32,
     pub post: u32,
@@ -240,16 +283,35 @@ pub struct View {
 }
 
 impl View {
+    pub fn peak(&self) -> bool {
+        self.processing == Processing::Peak
+    }
+
     /// The trigger point's sample in a frame: the pre-trigger points less the memory range's start.
     pub fn trigger_index(&self) -> u32 {
-        self.pre.saturating_sub(self.memory_start)
+        self.pre.saturating_sub(self.memory_start) / self.compression
+    }
+
+    /// The nominal trigger index on the transferred grid, including a trigger outside the view.
+    pub fn transfer_trigger(&self) -> f64 {
+        (5 * self.h.timebase_fs - self.h.delay_fs) as f64 / self.transfer_dt() as f64
+    }
+
+    /// Keep a sample inside either end of the record, including at the UI's whole-sample positions.
+    pub fn delay_limit(&self) -> i64 {
+        i64::from(self.depth / 2) * self.dt - self.dt
+    }
+
+    /// Nominal interval of the transferred points; there is no interpolation or output-count rounding here.
+    pub fn transfer_dt(&self) -> i64 {
+        self.dt * i64::from(self.compression)
     }
 }
 
-/// The position's limit at the time base `timebase_fs` with the sample period `dt`, fs: the trigger point on the
-/// screen, a sample inside either edge (`5 * S - dt` either side of the centre).
-pub fn delay_limit_fs(timebase_fs: i64, dt: i64) -> i64 {
-    5 * timebase_fs - dt
+fn compression(pixel_points: i64) -> i64 {
+    ((pixel_points - 1) / PIXEL_POINTS_MAX + 1..=pixel_points)
+        .find(|&factor| pixel_points % factor == 0)
+        .expect("the whole pixel is an exact divisor")
 }
 
 /// The view of `h`, Err where it leaves what this module covers (the module's header), naming the setting and the
@@ -258,30 +320,35 @@ pub fn view(h: &Horizontal) -> Result<View, String> {
     view_for(h, false)
 }
 
-/// Ordinary one- or two-lane view. The unextended Normal pair depth policy
-/// permits up to 50M points per lane; only the four depths in `DEPTHS` are covered here.
+/// Ordinary one- or two-lane view using the unextended Normal depth policy.
 pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
-    let (s, d) = (h.timebase_fs, h.depth);
-    let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
-    if !DEPTHS.contains(&d) {
-        return Err(format!("the depth {} points is not one covered (1k, 10k, 100k, 1M)", depth_text(d)));
+    view_for_mode(h, pair, Processing::Normal)
+}
+
+/// Prepare the ordinary framed path. Peak window/transport admission is limited to complete
+/// pairs of uncompressed words; the behavior of Peak combined with compression is open.
+pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Result<View, String> {
+    let (s, requested) = (h.timebase_fs, h.depth);
+    if requested != AUTO_DEPTH && !supported_depth(requested, pair) {
+        return Err(format!("the depth {} points is not covered for this lane count", depth_text(requested)));
     }
     if !timebase_on_grid(s) {
         return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
     }
     let (lane_max, lanes) = if pair { (PAIR_LANE_MAX_RATE, PAIR_LANES) } else { (LANE_MAX_RATE, LANES) };
-    let rate = prepared_rate(d, s, lane_max);
+    let (d, rate) = if requested == AUTO_DEPTH {
+        auto_depth_rate(s, lane_max)
+    } else {
+        (requested, prepared_rate(requested, s, lane_max))
+    };
+    let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
     if rate > RATE_MAX {
         return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
     }
     let dt = dt_fs(rate);
     let pixel = s / 100;
-    if dt == 0 || s % 100 != 0 || pixel % dt != 0 || !(1..=PIXEL_POINTS_MAX).contains(&(pixel / dt)) {
-        return Err(format!(
-            "{}: {} MSa/s gives no whole number of 1 to 1000 samples per pixel",
-            what(),
-            rate as f64 / 1e6
-        ));
+    if dt == 0 || s % 100 != 0 || pixel % dt != 0 || pixel < dt {
+        return Err(format!("{}: {} MSa/s gives no whole number of samples per pixel", what(), rate as f64 / 1e6));
     }
     let memory_length = PIXELS * (pixel / dt);
     if memory_length > d as i64 || (d as i64 - memory_length) % 2 != 0 {
@@ -297,10 +364,10 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
         ));
     }
     let span = d as i64 * dt;
-    let limit = delay_limit_fs(s, dt);
+    let limit = (d as i64 / 2) * dt - dt;
     if h.delay_fs.unsigned_abs() > limit as u64 {
         return Err(format!(
-            "{}: the position {} us is beyond ±{} us (the trigger point on the screen)",
+            "{}: the position {} us is beyond ±{} us (the trigger point inside the record)",
             what(),
             h.delay_fs as f64 / 1e9,
             limit as f64 / 1e9
@@ -318,16 +385,23 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
     let q = allocation(d, lanes);
     let cap = frame_cap(q);
     let frames = run_frames(dt, s, d, lanes, cap);
-    let points = memory_length as u32;
+    let compression = compression(pixel / dt);
+    let points = (memory_length / compression) as u32;
+    if processing == Processing::Peak && (compression != 1 || memory_start % 2 != 0 || !points.is_multiple_of(2)) {
+        return Err(format!("{}: Peak requires an uncompressed window of complete pairs", what()));
+    }
     if frames as usize * frame_bytes(points, lanes) > READ_MAX {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
     Ok(View {
         h: *h,
+        processing,
+        depth: d,
         rate,
         dt,
         memory_start: memory_start as u32,
-        memory_length: points,
+        memory_length: memory_length as u32,
+        compression: compression as u32,
         points,
         pre: pre as u32,
         post: post as u32,
@@ -341,6 +415,14 @@ pub fn view_for(h: &Horizontal, pair: bool) -> Result<View, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_does_not_inherit_the_normal_delay_column_or_compressed_window() {
+        assert_eq!([peak_delay_code(250_000_000, false), peak_delay_code(250_000_000, true)], [9, 10]);
+        let deep = Horizontal { timebase_fs: 20_000_000_000_000, depth: 10_000_000, delay_fs: 0 };
+        assert!(view_for(&deep, false).unwrap().compression > 1);
+        assert!(view_for_mode(&deep, false, Processing::Peak).is_err());
+    }
 
     const US: i64 = 1_000_000_000;
 
@@ -360,7 +442,43 @@ mod tests {
             assert!(pair.run_frames as usize * frame_bytes(d, 2) <= READ_MAX);
         }
         assert!(view_for(&h(US, DEPTH, 0), true).unwrap_err().contains("above the 500 MSa/s"));
-        assert!(view_for(&h(20 * US, 50_000_000, 0), true).is_err(), "the policy does not imply OOS coverage");
+        assert!(view_for(&h(20_000 * US, 100_000_000, 0), true).is_err(), "the unextended pair cap is 50M");
+    }
+
+    #[test]
+    fn deep_counts_separate_record_window_transfer_and_allocation() {
+        for (d, ms, pair, expected) in [
+            (10_000_000, 5, false, (1_875_000, 6_250_000, 10, 625_000, 80_000_000, 524_288, 30)),
+            (10_000_000, 10, true, (2_500_000, 5_000_000, 5, 1_000_000, 100_000_000, 1_048_576, 15)),
+            (25_000_000, 5, false, (0, 25_000_000, 25, 1_000_000, 50_000_000, 782_336, 20)),
+            (50_000_000, 10, true, (0, 50_000_000, 50, 1_000_000, 100_000_000, 3_125_248, 5)),
+            (100_000_000, 20, false, (0, 100_000_000, 100, 1_000_000, 200_000_000, 3_125_248, 5)),
+        ] {
+            let v = view_for(&h(ms * 1000 * US, d, 0), pair).unwrap();
+            assert_eq!(
+                (v.memory_start, v.memory_length, v.compression, v.points, v.transfer_dt(), v.q, v.cap),
+                expected
+            );
+            assert_eq!((v.pre + v.post, v.run_frames, tx8(v.points)), (d, 1, v.points));
+        }
+        assert_eq!([1000, 1001, 1009, 6250].map(compression), [1, 7, 1009, 10]);
+    }
+
+    #[test]
+    fn auto_keeps_the_prepared_rate_and_recomputes_the_record_after_substitution() {
+        for pair in [false, true] {
+            for (us, rate, depth) in [
+                (200, 500_000_000, 1_000_000),
+                (500, 125_000_000, 625_000),
+                (1000, 50_000_000, 500_000),
+                (5000, 10_000_000, 500_000),
+                (20_000, 5_000_000, 1_000_000),
+            ] {
+                let v = view_for(&h(us * US, AUTO_DEPTH, 0), pair).unwrap();
+                assert_eq!((v.h.depth, v.rate, v.depth, v.points), (AUTO_DEPTH, rate, depth, depth));
+                assert_eq!((v.memory_start, v.pre, v.post), (0, depth / 2, depth / 2));
+            }
+        }
     }
 
     // Break it catches: the substitution not applied or applied before the lane cap, a rate rounded instead of
@@ -412,12 +530,12 @@ mod tests {
         assert_eq!((v.pre, v.post, v.post_fine), (7000, 3000, -1_000_000));
         // the position's limits: a sample inside the screen's edges, the memory range unchanged
         let at = |d| view(&h(50 * US, 10_000, d));
-        let limit = delay_limit_fs(50 * US, 100_000_000);
-        assert_eq!(limit, 250 * US - 100_000_000);
-        assert_eq!(at(limit).map(|v| (v.memory_start, v.trigger_index())), Ok((2500, 1)));
-        assert_eq!(at(-limit).map(|v| (v.memory_start, v.trigger_index())), Ok((2500, 4999)));
-        for bad in [limit + 1, -limit - 1, 250 * US, i64::MIN, i64::MAX] {
-            assert!(at(bad).unwrap_err().contains("the trigger point on the screen"), "{}", bad);
+        let limit = at(0).unwrap().delay_limit();
+        assert_eq!(limit, 500 * US - 100_000_000);
+        assert_eq!(at(300 * US).map(|v| (v.memory_start, v.transfer_trigger() as i32)), Ok((2500, -500)));
+        assert_eq!(at(-300 * US).map(|v| (v.memory_start, v.transfer_trigger() as i32)), Ok((2500, 5500)));
+        for bad in [limit + 1, -limit - 1, 500 * US, i64::MIN, i64::MAX] {
+            assert!(at(bad).unwrap_err().contains("the trigger point inside the record"), "{}", bad);
         }
     }
 
@@ -427,9 +545,8 @@ mod tests {
     #[test]
     fn what_is_not_covered_is_refused() {
         for (bad, why) in [
-            (h(200 * US, 10_000_000, 0), "the depth 10M points is not one covered"),
+            (h(200 * US, 10_000_000, 0), "above the 500 MSa/s"),
             (h(200 * US, 5_000_000, 0), "the depth 5M points"),
-            (h(200 * US, 0, 0), "the depth 0 points"),
             (h(300 * US, 10_000, 0), "300 us/div is not a time base of the 1-2-5 grid"),
             (h(0, 10_000, 0), "not a time base"),
             (h(-200 * US, 10_000, 0), "not a time base"),
@@ -467,7 +584,7 @@ mod tests {
         assert_eq!(covered(10_000), without(from(2 * US), &[5 * US]));
         assert_eq!(covered(100_000), without(from(20 * US), &[50 * US]));
         assert_eq!(covered(1_000_000), without(from(200 * US), &[]));
-        for d in DEPTHS {
+        for d in [1000, 10_000, 100_000, 1_000_000] {
             for s in covered(d) {
                 let v = view(&h(s, d, 0)).unwrap();
                 let bytes = v.run_frames as usize * frame_bytes(v.points, LANES);
@@ -476,10 +593,10 @@ mod tests {
                 assert!(v.run_frames >= 1 && v.run_frames <= v.cap && v.q * (2 * v.cap) <= MEMORY_BUDGET);
                 assert!(v.memory_start + v.memory_length <= d && v.pre + v.post == d);
                 assert_eq!((v.memory_length as i64 * v.dt, v.post_fine), (10 * s, 0), "the screen's ten divisions");
-                let limit = delay_limit_fs(s, v.dt);
+                let limit = v.delay_limit();
                 for p in [limit, -limit] {
                     let w = view(&h(s, d, p)).unwrap();
-                    assert!((1..w.points).contains(&w.trigger_index()), "{} {} {}", s, d, p);
+                    assert!((1..d).contains(&w.pre), "{} {} {}", s, d, p);
                     assert_eq!((w.memory_start, w.memory_length), (v.memory_start, v.memory_length));
                 }
             }
@@ -505,7 +622,7 @@ mod tests {
         for bad in ["0.2 us/div", "2000 ns/div", "200 us", "x us/div", "-2 us/div", "200 ps/div"] {
             assert_eq!(timebase_of_text(bad), None, "{}", bad);
         }
-        assert_eq!(DEPTHS.map(depth_text), ["1k", "10k", "100k", "1M"]);
+        assert_eq!(DEPTHS.map(depth_text), ["1k", "10k", "100k", "1M", "10M", "25M", "50M", "100M"]);
         for d in DEPTHS {
             assert_eq!(depth_of_text(&depth_text(d)), Some(d));
         }

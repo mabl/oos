@@ -29,9 +29,9 @@
 //! every scale of the 1 MOhm grid (1 mV/div to 10 V/div at the input), DC, AC or GND coupling and the 20 MHz limit,
 //! each word from the same formulas as the start's and the unit's calibration record of the setting (`Book::cal`), and
 //! with another horizontal setting (`Scope::horizontal`): a time base, depth and position that `horizontal::view`
-//! covers (with 10k points 2 µs/div to 20 ms/div, the depths 1k to 1M, rates up to 500 MSa/s, the trigger point on the
-//! screen), written as the scope configuration of a start at it. `run` is `start` at the first target's 200 µs/div and
-//! 10k points (with census 4), one Single, the Run and the stop.
+//! covers (with 10k points 2 µs/div to 20 ms/div, rates up to 500 MSa/s, and the trigger point inside the record),
+//! written as the scope configuration of a start at it. `run` is `start` at the first target's 200 µs/div and 10k
+//! points (with census 4), one Single, the Run and the stop.
 //!
 //! **CH4's vertical setting** (`Vertical`) follows the CPU's vertical setting. The record of a scale is the
 //! first key of the grid at or above it in the bank of the bandwidth class (`calfiles::select`; the 20 MHz limit
@@ -63,8 +63,13 @@ use super::{acq, afe_init};
 
 mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
+mod mode;
 mod pair;
+mod retained;
+pub use retained::check_retained_page;
 mod shape;
+#[cfg(test)]
+use shape::test_shape;
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 mod timing;
@@ -524,7 +529,11 @@ impl<R: std::io::Read> std::io::Read for OneRead<R> {
         if std::mem::replace(&mut self.done, true) {
             return Ok(0);
         }
-        self.inner.read(buf)
+        let count = self.inner.read(buf)?;
+        if count > buf.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "C2H returned more bytes than requested"));
+        }
+        Ok(count)
     }
 }
 
@@ -899,7 +908,7 @@ pub mod spu {
     /// `COMPRESSION_FIXED`.
     pub const COMPRESSION_MAIN: u32 = 0x1170;
     pub const COMPRESSION_ZOOM: u32 = 0x1174;
-    pub const COMPRESSION_OFF: u32 = 1;
+    pub const COMPRESSION_ENABLE: u32 = 1 << 31;
     /// The transmit counts: the auxiliary analog count (1000, for this setting), main
     /// and zoom (the points rounded up to eight).
     pub const TRANSMIT_AUX: u32 = 0x11fc;
@@ -1223,17 +1232,9 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::RATE_COMPANION, 0);
         start::stray_low_rate(self.io, &mut self.s.fpga.adjust, self.s.shape.is_pair());
         self.r.fpga_writes += 1;
-        let code = if self.s.pair() && v.rate == 250_000_000 { 7 } else { delay_code(v.rate) };
-        let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
-        let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
-        self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
-        self.w(spu::ACQUISITION_DELAY, self.s.s1328);
-        self.w1004(self.s.s1004 & !(spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE));
-        self.w(spu::AVERAGE_PARAMETER, AVERAGE_COUNT.wrapping_sub(1).max(1));
-        self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
-        self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
+        self.configure_mode(v, lane_max);
         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
-        self.w(spu::DEPTH, v.h.depth);
+        self.w(spu::DEPTH, v.depth);
         self.w(spu::PRE, v.pre);
         self.w(spu::POST, v.post);
         self.w(spu::ALLOCATION, v.q);
@@ -1282,9 +1283,10 @@ impl<I: Io> Seq<'_, I> {
             self.delay_word(spu::COARSE_DELAY_MAIN, selector, 0);
         }
         self.fine_delay(v, residual);
-        // 8: compression off (factor 1) for main and zoom, the transmit counts, the multiplier word
-        self.w(spu::COMPRESSION_MAIN, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
-        self.w(spu::COMPRESSION_ZOOM, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
+        // 8: main and zoom use the same prepared divisor (zoom is dormant); enable only above one.
+        let compression = compression_word(v.compression);
+        self.w(spu::COMPRESSION_MAIN, compression);
+        self.w(spu::COMPRESSION_ZOOM, compression);
         self.w(spu::TRANSMIT_AUX, spu::TRANSMIT_AUX_COUNT);
         self.w(spu::TRANSMIT_MAIN, tx8(v.points));
         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
@@ -1432,17 +1434,29 @@ impl<I: Io> Seq<'_, I> {
     /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
     /// one read of the n frames.
     fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
+        let last = n.checked_sub(1).and_then(|n| base.checked_add(n)).ok_or("invalid playback range")?;
+        let lanes = self.s.lanes();
+        let frame = 16 + 2 * u64::from(points) * u64::from(lanes);
+        if points == 0 || u64::from(n) > READ_MAX as u64 / frame {
+            return Err("playback frames do not fit one read".into());
+        }
         self.stop();
+        self.play(base, last);
+        let data = self.io.c2h((frame * u64::from(n)) as usize)?;
+        decode_lanes(&data, n as usize, points, lanes)
+    }
+
+    fn play(&mut self, base: u32, last: u32) {
         self.dispatch(|s| {
             s.w(SCU_INTERVAL, 0);
             s.w(SCU_TIMEOUT, 0);
-            s.range(base, base, base.wrapping_add(n - 1), RANGE_SELECT | PLAYBACK, BIT26);
+            s.range(base, base, last, RANGE_SELECT | PLAYBACK, BIT26);
         });
-        let lanes = self.s.lanes();
-        let bytes = n as usize * frame_bytes(points, lanes);
-        let data = self.io.c2h(bytes)?;
-        decode_lanes(&data, n as usize, points, lanes)
     }
+}
+
+fn compression_word(divisor: u32) -> u32 {
+    COMPRESSION_FIXED | (if divisor > 1 { spu::COMPRESSION_ENABLE } else { 0 }) | divisor
 }
 
 /// What a whole first acquisition hands back: the report, and the Single's frame with the Run's frames.
@@ -1619,10 +1633,22 @@ impl Scope {
         second: Option<Wave>,
         sweep: Sweep,
     ) -> Result<View, String> {
+        self.horizontal_for_mode(io, (h, Processing::Normal), first, second, sweep)
+    }
+
+    /// Apply a prepared horizontal setting with the requested processing.
+    pub fn horizontal_for_mode(
+        &mut self,
+        io: &mut impl Io,
+        (h, processing): (&Horizontal, Processing),
+        first: Wave,
+        second: Option<Wave>,
+        sweep: Sweep,
+    ) -> Result<View, String> {
         if self.pair() != second.is_some() {
             return Err("waveform settings do not match the capture mask".into());
         }
-        let v = view_for(h, self.pair())?;
+        let v = view_for_mode(h, self.pair(), processing)?;
         check_before(&self.fpga, &[])?;
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
@@ -1777,6 +1803,52 @@ impl Scope {
         })?;
         *afe = s;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod peak_tests {
+    use super::*;
+
+    #[test]
+    fn peak_delay_and_mode_follow_the_rate_and_restore_normal() {
+        let w = (wpu(1.0), Band::Full);
+        for pair in [false, true] {
+            for (timebase_fs, depth, rate, normal, peak_code) in [
+                (2_000_000_000, 10_000, 500_000_000, 6, if pair { 7 } else { 9 }),
+                (200_000_000_000, 10_000, 5_000_000, 13, 15),
+            ] {
+                let mut board = super::tests::Board::default();
+                let mut scope = Scope { shape: test_shape(pair, SingleChannel::Ch4), ..Scope::default() };
+                let h = Horizontal { timebase_fs, depth, ..FIRST_HORIZONTAL };
+                for peak in [false, true, false] {
+                    let processing = if peak { Processing::Peak } else { Processing::Normal };
+                    let v = scope
+                        .horizontal_for_mode(&mut board, (&h, processing), w, pair.then_some(w), Sweep::Auto)
+                        .unwrap();
+                    assert_eq!(v.rate, rate);
+                    let mode = super::tests::writes_to(&board, 0x1004).pop().unwrap();
+                    assert_eq!(mode & (spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE), u32::from(peak) << 1);
+                    let delay = super::tests::writes_to(&board, 0x1328).pop().unwrap();
+                    assert_eq!(delay, 0x10000 | (if peak { peak_code } else { normal }) << 4);
+                    assert_eq!(frame_bytes(v.points, scope.lanes()), 16 + (2 * v.points * scope.lanes()) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_stay_in_each_lane_and_frame() {
+        let mut bytes = Vec::new();
+        for words in [[1u16, 11, 2, 12, 3, 13, 4, 14], [21, 31, 22, 32, 23, 33, 24, 34]] {
+            bytes.extend([0u8; 16]);
+            bytes.extend(words.into_iter().flat_map(u16::to_le_bytes));
+        }
+        let frames = decode_lanes(&bytes, 2, 4, 2).unwrap();
+        assert_eq!(frames[0].pair_codes(), [vec![1, 2, 3, 4], vec![11, 12, 13, 14]]);
+        assert_eq!(frames[1].pair_codes(), [vec![21, 22, 23, 24], vec![31, 32, 33, 34]]);
+        bytes.pop();
+        assert!(decode_lanes(&bytes, 2, 4, 2).is_err());
     }
 }
 
@@ -2488,7 +2560,7 @@ mod tests {
     /// frames readable after `gate_after` polls of the gate (`frames` per capture, from the base written); answers a
     /// read of the stream with frames of a square wave (or `short` bytes fewer).
     #[derive(Default)]
-    struct Board {
+    pub(super) struct Board {
         log: Vec<(char, u32, u32)>,
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<(usize, u8)>,
@@ -2758,7 +2830,7 @@ mod tests {
         (r, res, fpga)
     }
 
-    fn writes_to(board: &Board, off: u32) -> Vec<u32> {
+    pub(super) fn writes_to(board: &Board, off: u32) -> Vec<u32> {
         board.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
     }
 
@@ -3244,7 +3316,7 @@ mod tests {
         let before = (b.log.len(), scope);
         let e =
             scope.horizontal(&mut b, &Horizontal { depth: 5_000_000, ..to }, &w, Band::Full, Sweep::Auto).unwrap_err();
-        assert!(e.contains("not one covered"), "{}", e);
+        assert!(e.contains("not covered"), "{}", e);
         scope.fpga.s1000 |= BRACKET;
         assert!(scope.horizontal(&mut b, &to, &w, Band::Full, Sweep::Auto).unwrap_err().contains("bit 8"));
         assert_eq!(b.log.len(), before.0);
@@ -3660,6 +3732,40 @@ mod tests {
             digest(&normal),
             digest(&auto)
         );
+    }
+
+    #[test]
+    fn a_retained_page_replays_one_slot_with_exact_bytes_and_restores_the_view() {
+        let mut io = Board::default();
+        let mut scope =
+            Scope { shape: AcquisitionShape::from_mask(9, AnalogChannel::Ch4).unwrap(), ..Scope::default() };
+        let h = Horizontal { depth: 10_000_000, timebase_fs: 5_000_000_000_000, delay_fs: 0 };
+        let v = view_for(&h, true).unwrap();
+        let slot = v.cap;
+        assert!(scope.read_retained(&mut io, &v, slot, v.depth - 1..v.depth + 1).is_err());
+        assert!(io.log.is_empty() && io.reads.is_empty());
+        let mut wire = vec![0xdb; 16];
+        for i in 0..8u16 {
+            wire.extend(i.to_le_bytes());
+            wire.extend((60_000 - i).to_le_bytes());
+        }
+        io.stream = Some(wire.clone());
+        let tail = v.depth - 8;
+        let frame = scope.read_retained(&mut io, &v, slot, tail + 1..tail + 3).unwrap();
+        assert_eq!(frame.codes, [1, 59_999, 2, 59_998]);
+        assert_eq!(io.reads, [48]);
+        assert_eq!(writes_to(&io, spu::MAIN_WINDOW_START), [tail, v.memory_start]);
+        assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [8, v.points]);
+        assert_eq!(writes_to(&io, spu::COMPRESSION_MAIN), [0x4000_0001, 0xc000_000a]);
+        assert_eq!(writes_to(&io, acq::scu::WINDOW[0]), [slot]);
+        assert!(writes_to(&io, spu::FINE_DELAY_MAIN).is_empty());
+        assert_eq!(scope.fpga.s4004 & SCU_RUN, 0);
+        for wrong in [47, 49] {
+            wire.resize(wrong, 0);
+            io.stream = Some(wire.clone());
+            let mut s = scope;
+            assert!(s.read_retained(&mut io, &v, slot, tail + 1..tail + 3).is_err());
+        }
     }
 
     // Break it catches: census 4 not right after the channel mode's last bridge write (before the acquisition words,

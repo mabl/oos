@@ -885,26 +885,13 @@ fn scan_picture_wraps_and_fills_the_screen() {
     let m = Model::default();
     let v: Vec<f32> = (0..1000).map(|i| i as f32).collect();
     let f = Frame {
-        reread: false,
-        origin: None,
-        drawn: false,
-        full_rate: false,
-        range: Default::default(),
         seq: 1,
         dt: 1e-3,
-        pre: 0,
         ch: [v, Vec::new(), Vec::new(), Vec::new()],
-        roll: false,
         envelope: true,
         scan: true,
         partial: true,
-        acq: (0.0, 0),
-        stamp: 0,
-        captured: None,
-        la: None,
-        fixed_ti: None,
-        hw_avg: false,
-        basic: Default::default(),
+        ..Default::default()
     };
     let r = to_record(&Arc::new(f), &m, 100, 1.0, -0.5);
     assert!(r.partial && !r.triggered);

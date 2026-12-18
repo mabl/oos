@@ -461,17 +461,22 @@ front-end write or gear line that fails closes the bracket again and writes noth
 first target's own words (step 2) are this application at 50 mV/div with the triplet.
 
 **Another horizontal setting of CH4** (`hal/src/mho/horizontal.rs`, `Scope::horizontal`; `start` takes one too): a time
-base of the 1-2-5 grid, an explicit depth and a horizontal position T (the time at the screen's centre relative to the
+base of the 1-2-5 grid, a depth selector and a horizontal position T (the time at the screen's centre relative to the
 trigger), composed for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisition:
 
 - the rate `min(4 GSa/s, trunc(trunc(D x 10^15 / S) / 10))` with S in fs/div, then the substitutions (20 to 10,
   40 to 25, 100 to 50, 200 to 125, 400 to 250 and 625 to 500 MSa/s, 1.25 to 1 and 2.5 to 2 GSa/s); `0x10d0` bit 15
   and the high-rate divider above 250 MSa/s, else `0x10d8` = 250 MSa/s over the rate; `0x1004` bit 2 below 500 MSa/s;
   the acquisition-delay code of the rate (6 at 500 MSa/s, 8 at 250 MSa/s, 13 at the others covered);
-- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with a whole number q of 1 to
-  1000 samples per pixel (S / 100 / dt), the selected memory range is `1000 q` points from `(D - 1000 q) / 2`
-  whatever the position, with no fraction; Sinc 1, linear interpolation 1:1 and compression 1, so the transfer is that
-  range (`0x11f0`/`0x11f4` its count rounded up to eight), the windows `0x1100`/`0x1104` its length + 721 and + 593
+- with Auto depth, compute visible points at the lane maximum and cap at 1,000,000. If the cap binds, derive the rate
+  from the capped depth. After a rate substitution, recompute Auto depth from the new rate and the screen span. An
+  explicit depth does not change;
+- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with a whole number q of
+  samples per pixel (`S / 100 / dt`), the selected memory range is `1000 q` points from `(D - 1000 q) / 2`
+  whatever the position, with no fraction. Sinc is 1 and linear interpolation is 1:1. Select the smallest exact
+  divisor c of q that leaves `q/c <= 1000`. The 28-bit factor goes in `0x1170`/`0x1174`; bit 31 is set for `c > 1`.
+  The transfer has `1000 q/c` points per lane on a nominal `dt * c` grid, with no further rounding or interpolation.
+  `0x11f0`/`0x11f4` take that count rounded up to eight; the windows `0x1100`/`0x1104` take the **memory** length + 721 and + 593
   (K = 0), their starts `0x1108`/`0x110c` its start, the Sinc input lengths its length + 56;
 - the post-trigger points `ceil((D x dt + T0) / dt)` (a span of 0 taken as 1), the pre-trigger points the rest of D
   (at least 0), the post-fine delay `D x dt + T0 - post x dt`, which enters CH4's fine code `(7 dt + post-fine) / dt`
@@ -483,20 +488,30 @@ armed: the acquisition, the horizontal words, the waveform gain, the mask unit o
 timers and the fine-trigger enable (the CPU makes a configuration pass for a horizontal change; the ADC
 channel mode is not applied again, the channel mask being unchanged), keeping the lane filter flags of the bandwidth on
 the board and the lane inversion flags the start set. The next capture starts at bank 0 (the frame cap changes with the
-depth). In a frame the trigger point is at the pre-trigger points less the memory range's start.
+depth). The nominal trigger index on the transfer grid is `(5 S - T) / (dt * c)`; it can be negative or beyond the
+last point. A compressed transfer describes a view, not native sample timing. The physical selection within each
+compression bin is not established.
 
-What is covered, and why the rest is refused before a write: the depths 1k, 10k, 100k and 1M points (the depth
-selectors 1 to 4; 10M and up need the transfer's compression, more than 1000 samples per pixel); rates up to
+What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
+1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the configuration replaces the offset bypass with the interleave correction from the unit's
-stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); a whole number of 1 to 1000 samples per pixel
+stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); a positive whole number of samples per pixel
 (a substituted rate that leaves a fraction, as 125 MSa/s at 5 us/div with 10k, needs linear interpolation; fewer than
 one, Sinc interpolation); the record's span and AUTO's timeout within half the 2 s a capture may wait (so 20 ms/div at
 most; the Roll and Scan modes start at 50 and 200 ms/div); one read of the stream (4 MiB) for a capture's frames;
-the position within `5 S - dt` of the centre (the trigger point on the screen, at least a sample from either edge; the
-stock system allows more: pre-trigger beyond the screen and delays after the record). With 10k points that is 2 us/div
+the position within `trunc(D/2) * dt - dt` of the record centre. A screen that does not fit the record is refused.
+With 10k points that is 2 us/div
 to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
 20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, for that setting.
+
+**Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.
+The acquisition thread replays only the accepted slot and only when it still backs the stopped picture. It sets an
+eight-point-aligned main window inside the record, disables compression and requests exactly one framed read with at
+most one million aggregate words (2,000,016 bytes including the prefix). It then stops playback and restores the
+main screen window, compression and transmit count. An inexact transfer ends acquisition without publishing the page.
+The 2 s SCPI reply deadline does not cancel in-flight DMA: the driver has its own per-descriptor-batch timeout.
+Native sample registration and repeatability across pages have not been verified on hardware.
 
 **Fields whose meaning is not known** carry the value specified here (gap G-ACQ-9): 0x1148 = 0xc0
 after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
@@ -538,7 +553,7 @@ the filter path used a scratch build of it).
 The pair uses physical mask `0x9` and two acquisition lanes. The stock rate
 divider uses the pair's lane maximum of 2 GSa/s. OOS admits prepared rates up
 to 500 MSa/s and Normal acquisition only. The unextended Normal depth
-cap is 50M points per lane; OOS supports 1k, 10k, 100k and 1M subject to the
+cap is 50M points per lane, subject to the
 same view, sample-rate and single-read bounds as the single-input path.
 Record depth and transmit counts are per lane; allocation and capture size
 account for both lanes. Each frame has one 16-byte header followed by pairs

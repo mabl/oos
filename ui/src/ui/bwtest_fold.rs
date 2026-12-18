@@ -70,7 +70,7 @@ impl Key {
         }
         match (&self.held, self.src, rec.and_then(|r| r.raw.as_ref())) {
             (Some(Held::Frame(f, 0, i1)), WaveId::Ch(c), Some(r)) => {
-                !r.frame.envelope
+                r.frame.native_samples()
                     && f.as_ptr() == Arc::as_ptr(&r.frame)
                     && *i1 == r.frame.ch[c].len()
                     && self.dt == r.frame.dt
@@ -337,7 +337,10 @@ impl Ui {
     /// The key of a fold of `id` as it is now: of the newest record's channel, or of a ref slot.
     fn bw_key_of(&self, id: WaveId) -> Option<Key> {
         match id {
-            WaveId::Ch(c) => Some(self.bw_key(self.last[0].as_ref()?, c)),
+            WaveId::Ch(c) => {
+                let rec = self.bw_record(self.last[0].as_ref()?);
+                (rec.input != crate::wave::SampleKind::Processed).then(|| self.bw_key(rec, c))
+            }
             WaveId::Ref(i) => {
                 let r = self.refs.get(i)?.as_ref()?;
                 let held = Some(Held::Ref(Arc::downgrade(&r.v)));
@@ -433,13 +436,18 @@ impl Ui {
         let rec = self.bw_record(rec);
         let range = self.bw_range(rec, c);
         let n = range.map_or(rec.ch[c].len(), |(i0, i1)| i1 - i0);
-        if n < 1000 {
+        let reduced = rec.input == crate::wave::SampleKind::Processed;
+        if reduced || n < 1000 {
             self.azr.bw_t = self.now;
             self.azr.bw = None;
             let bg = &mut self.azr.bw_bg;
             bg.release_page(|_| true);
             (bg.newest, bg.shown) = (None, false);
-            self.azr.bw_info = format!("CH{}: record too short ({} points)", c + 1, n);
+            self.azr.bw_info = if reduced {
+                format!("CH{}: no native sample timing", c + 1)
+            } else {
+                format!("CH{}: record too short ({} points)", c + 1, n)
+            };
             return;
         }
         let key = self.bw_key(rec, c);
@@ -804,6 +812,25 @@ mod tests {
         let mut rec = record(square(2000, 50.7), 1e-9, Some((square(8192, period), 1e-9)));
         Arc::get_mut(&mut rec.raw.as_mut().unwrap().frame).unwrap().envelope = true;
         rec
+    }
+
+    #[test]
+    fn a_reduced_transfer_is_not_a_native_window() {
+        let mut rec = record(square(2000, 50.7), 1e-9, Some((square(8192, 37.3), 1e-9)));
+        let f = Arc::get_mut(&mut rec.raw.as_mut().unwrap().frame).unwrap();
+        f.nominal_ti = Some(-12.0);
+        f.acq = (1e9, 100_000);
+        assert!(f.native_samples(), "the trigger can be outside an uncompressed window");
+        f.acq.0 *= 4.0;
+        rec.input = crate::wave::SampleKind::Processed;
+        let mut ui = stopped_on(&rec, &rec);
+        assert!(ui.raw_info(0).is_none());
+        assert!(ui.raw_volts(0).is_none());
+        assert!(ui.measurement_channel_samples(&rec, 0).is_none());
+        assert!(matches!(ui.bw_fact(WaveId::Ch(0)), Ok(None)));
+        ui.bw_update(&rec);
+        assert!(ui.azr.bw_bg.newest.is_none() && ui.azr.bw_bg.out.is_none());
+        assert!(ui.azr.bw_info.contains("no native sample timing"));
     }
 
     /// Min/max pairs are no captured samples: a retained frame of them is not folded in place of the shown record, and

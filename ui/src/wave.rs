@@ -66,6 +66,7 @@ pub enum SampleKind {
     #[default]
     Raw,
     Envelope,
+    Processed,
     Peak,
     HiRes,
 }
@@ -74,6 +75,7 @@ impl SampleKind {
     pub fn timing_problem(self) -> Option<&'static str> {
         match self {
             Self::Envelope => Some("Min/max envelope has no sample timing"),
+            Self::Processed => Some("Compressed view has no native sample timing"),
             Self::Peak => Some("Peak min/max has no sample timing"),
             Self::Raw | Self::HiRes => None,
         }
@@ -629,6 +631,23 @@ impl Source {
         None
     }
 
+    /// The MHO's own path drives the board.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_own(&self) -> bool {
+        matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.own)
+    }
+
+    /// `n` frames the screen took out of the queue and then left out: counted as an obsolete view, as the queue's own
+    /// drops are (`Shared::discard_queue`). The caller counts only frames that count in the queue
+    /// (`Frame::queue_counts`).
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_exclude(&self, n: u64) {
+        if let Source::Hw { shared, .. } = self {
+            hw(shared).dropped += n;
+            crate::board::pipe::counters().exclude(crate::board::pipe::Cause::ObsoleteView, n);
+        }
+    }
+
     /// Hardware source: FPGA version (0 = not reached) and the latest XADC reading (die degC, VCCINT V).
     pub fn hw_board(&self) -> Option<(u32, Option<(f32, f32)>)> {
         if let Source::Hw { shared, .. } = self {
@@ -1099,7 +1118,9 @@ fn acquire_replay(
         basic,
         la: None,
         fixed_ti: None,
+        nominal_ti: None,
         hw_avg: false,
+        hw_peak: None,
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });
     Some(Record {

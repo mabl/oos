@@ -333,7 +333,9 @@ impl SlowRun {
                 captured: None,
                 la,
                 fixed_ti: None,
+                nominal_ti: None,
                 hw_avg: false,
+                hw_peak: None,
                 basic: Default::default(),
                 range: super::decode::ranges(s),
             }
@@ -365,7 +367,9 @@ impl SlowRun {
                 captured: None,
                 la,
                 fixed_ti: None,
+                nominal_ti: None,
                 hw_avg: false,
+                hw_peak: None,
                 basic: Default::default(),
                 range: super::decode::ranges(s),
             }

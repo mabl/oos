@@ -120,6 +120,7 @@ fn previous_frame() -> Frame {
         ch: std::array::from_fn(|_| vec![99.0; 8]),
         roll: true,
         envelope: true,
+        hw_peak: Some(true),
         scan: true,
         partial: true,
         acq: (1.0, 99),
@@ -129,6 +130,7 @@ fn previous_frame() -> Frame {
         range: [Some((-99.0, 99.0)); NCH],
         la: Some(crate::logic::LaRec { words: Arc::new(vec![99]), t0: 1.0, dt: 1.0 }),
         fixed_ti: Some(99.0),
+        nominal_ti: Some(-99.5),
         hw_avg: true,
         reread: true,
         origin: Some(99),
@@ -148,6 +150,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
         ch: _,
         roll,
         envelope,
+        hw_peak,
         scan,
         partial,
         acq,
@@ -157,6 +160,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
         range,
         la,
         fixed_ti,
+        nominal_ti,
         hw_avg,
         reread,
         origin,
@@ -171,6 +175,8 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
     assert_eq!([*roll, *envelope, *scan, *partial, *hw_avg, *reread, *drawn], [false; 7]);
     assert!(la.is_none());
     assert_eq!(*fixed_ti, None);
+    assert_eq!(*nominal_ti, None);
+    assert_eq!(*hw_peak, None);
     assert_eq!(*origin, None);
     assert!(*full_rate, "read at the full rate of its channel set");
     for c in 0..NCH {

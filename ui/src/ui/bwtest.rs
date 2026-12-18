@@ -98,7 +98,9 @@ impl Ui {
     /// Bandwidth folds the captured raw samples, not a window read later for drawing in STOP.
     fn bw_capture<'a>(m: &Model, history: &records::History, stop: &'a acquire::Stop) -> Option<&'a Record> {
         stop.raw.as_ref().filter(|r| {
-            m.run == RunState::Stop && history.pos.is_none() && r.raw.as_ref().is_some_and(|raw| !raw.frame.envelope)
+            m.run == RunState::Stop
+                && history.pos.is_none()
+                && r.raw.as_ref().is_some_and(|raw| raw.frame.native_samples())
         })
     }
 
@@ -122,6 +124,9 @@ impl Ui {
     /// screen record.
     fn bw_range(&self, rec: &Record, c: usize) -> Option<(usize, usize)> {
         let r = rec.raw.as_ref()?;
+        if r.frame.screen_processed() {
+            return None;
+        }
         if !r.frame.ch[c].is_empty() && r.frame.dt > 0.0 {
             return Some((0, r.frame.ch[c].len()));
         }

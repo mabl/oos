@@ -30,13 +30,13 @@ pub fn hold(m: &Model, f: Option<&Frame>) -> bool {
 /// A frame of the live compression (min/max pairs at most `MAX_DEPTH` deep), as opposed to the deep-memory read,
 /// roll and scan.
 pub fn live(f: &Frame) -> bool {
-    f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
+    f.hw_peak.is_none() && f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
 }
 
 /// A raw frame of a view the live compression runs in: while it runs, the raw read of its batch's newest frame (at
 /// most one per `RAW_PERIOD`).
 pub fn live_raw(f: &Frame) -> bool {
-    !f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
+    f.hw_peak.is_none() && !f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
 }
 
 /// A frame of the live compression that holds a crop of its record (the played window,
@@ -562,6 +562,33 @@ mod tests {
         assert_eq!(smooth_len(0.2), 4);
         assert_eq!(smooth_len(0.9), 2);
         assert_eq!(smooth_len(1e-6), 256);
+    }
+
+    #[test]
+    fn hardware_peak_is_the_record_at_both_drawing_densities() {
+        let m = Model::default();
+        let window = m.time_per_div() as f64 * HDIV as f64;
+        for n in [200, 4000] {
+            let mut f = Frame {
+                hw_peak: Some(true),
+                envelope: true,
+                nominal_ti: Some(n as f64 / 2.0),
+                dt: window / n as f64,
+                acq: (n as f64 / window, n),
+                ..Frame::default()
+            };
+            f.ch[0] = (0..n).map(|i| if i < n / 2 { -0.1 } else { 0.1 }).collect();
+            assert!(!live(&f) && !hold(&m, Some(&f)));
+            let mut a = crate::wave::Phosphor::new(600, 240);
+            let mut b = crate::wave::Phosphor::new(600, 240);
+            crate::drawpipe::draw_frame(&mut a, &m, &f, None);
+            f.pre = n / 3;
+            crate::drawpipe::draw_frame(&mut b, &m, &f, None);
+            assert!(spans(&a).iter().any(Option::is_some));
+            assert_eq!(spans(&a), spans(&b), "the nominal trigger anchors the pairs");
+            f.acq.1 = 10_000_000;
+            assert!(!crate::deepmeas::deep_pairs(&f));
+        }
     }
 
     #[test]
