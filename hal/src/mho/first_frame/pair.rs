@@ -53,7 +53,7 @@ fn pair_delays(inputs: PairInputs, master: SingleChannel, channel_fs: [i64; 4], 
     (packed, [first, second].map(|i| residual[i].wrapping_sub(residual[j])))
 }
 
-/// Round the full pair fine code to the nearest sample, with ties away from zero.
+/// Round the full Normal fine code to the nearest sample, with ties away from zero.
 /// With truncation in a centred record with CH1 triggering, CH4's −250 ps
 /// board residual lowers `7 * dt` to code 6 while CH1 stays at 7. Both codes
 /// are 7 with CH4 triggering. On unit 2 (2026-12-11), OOS using truncation
@@ -116,6 +116,8 @@ impl<I: Io> Seq<'_, I> {
             for (lane, term) in residual.into_iter().enumerate() {
                 self.delay_word(spu::FINE_DELAY_MAIN, 1 << lane, pair_fine_code(v, term));
             }
+        } else if v.rate == SINGLE_HIGH_RATE {
+            self.delay_word(spu::FINE_DELAY_MAIN, spu::FINE_LANE, pair_fine_code(v, residual[0]));
         } else {
             self.delay_word(spu::FINE_DELAY_MAIN, spu::FINE_LANE, fine_code(v, residual[0]));
         }

@@ -331,7 +331,8 @@ impl Ui {
     /// Messages as an amber pill at the top centre of the plot; next to or under an open menu dialog that would
     /// cover it (it never hides dialog controls).
     pub(super) fn draw_toast(&self, cv: &mut Canvas) {
-        let Some((s, _)) = &self.toast else { return };
+        let warning = self.src.is_hw().then(|| board().acquisition_warning()).flatten();
+        let Some(s) = self.toast.as_ref().map(|(s, _)| s.as_str()).or(warning) else { return };
         let f = self.fonts();
         let tw = f.mb.width(s) + 44;
         let body = self.frame().body;

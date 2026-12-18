@@ -316,6 +316,9 @@ impl Ui {
             d.extend(p.warnings.iter().map(|w| Row::Note(w.clone(), AMBER)));
         }
         d.extend(start_rows(board().start_failure(), board().start_warnings()));
+        if let Some(warning) = board().acquisition_warning() {
+            d.push(Row::Note(warning.into(), AMBER));
+        }
         d
     }
 

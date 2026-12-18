@@ -110,6 +110,8 @@ struct Inputs {
     files: Vec<String>,
     model: String,
     mode0: adc_start::Mode0,
+    stray: Option<calfiles::StrayTable>,
+    model_selector: u32,
     boot: String,
     serial: u64,
 }
@@ -174,7 +176,13 @@ fn run_start(args: &[String]) -> i32 {
     );
     let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
         Ok((s, h)) => match shape.view(&h, ff::Processing::Normal) {
-            Ok(v) => (s, h, v),
+            Ok(v) => {
+                let mut s = s;
+                if v.rate == ff::SINGLE_HIGH_RATE {
+                    s.vertical.band = ff::Band::Limit20;
+                }
+                (s, h, v)
+            }
             Err(e) => {
                 println!("RESULT: refused: {}; nothing switched on", e);
                 return 2;
@@ -196,6 +204,9 @@ fn run_start(args: &[String]) -> i32 {
         v.rate
     );
     if args.iter().any(|a| a == "--check") {
+        if v.rate == ff::SINGLE_HIGH_RATE {
+            println!("mho-start: 1 GSa/s uses the analogue 20 MHz limit and refuses an invalid Stray file");
+        }
         println!(
             "mho-start --own --check: within the scale's limits (the offset within the data sheet's range; the record's \
              own limit is checked when the calibration is read), a time base and depth covered; nothing taken or touched"
@@ -313,7 +324,13 @@ fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal, s
         return Err(format!("no FPGA image for hardware code {}", code));
     };
     let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
-    let bu::FirstFrameFiles { channels: cal, description, model, paths: mut files } =
+    let stray = (shape.view(&horizontal, ff::Processing::Normal)?.rate == ff::SINGLE_HIGH_RATE)
+        .then(|| calfiles::StrayTable::read(shape.trigger(), Path::new(calfiles::DATA_DIR)))
+        .transpose()?;
+    if stray.as_ref().is_some_and(calfiles::StrayTable::uncorrected) {
+        println!("mho-start: {}", calfiles::STRAY_UNCORRECTED);
+    }
+    let bu::FirstFrameFiles { channels: cal, description, model, selector: model_selector, paths: mut files } =
         bu::first_frame_files_for(super::opt(args, "--model"), &dirs, &settings.vertical, shape)?;
     for c in cal.iter().flatten() {
         ff::check_settings(&settings, c.offset_limit_nv())?;
@@ -335,6 +352,8 @@ fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal, s
         files,
         model,
         mode0,
+        stray,
+        model_selector,
         boot: handover::boot_id()?,
         serial: handover::new_serial()?,
     })
@@ -420,7 +439,7 @@ fn start(
         serial: i.serial,
         hw_code: i.code,
         model: i.model.clone(),
-        selector: primary.selection().selector,
+        selector: if i.stray.is_some() { i.model_selector } else { primary.selection().selector },
         cal: i.files.clone(),
         settings: i.settings,
         horizontal: i.horizontal,
@@ -465,7 +484,12 @@ fn first_target(
     }
     let afe = ff::AfeShadow::from_registers(i.shape.trigger(), &shadow(ch)?);
     let cal = i.cal[0].as_ref().expect("single calibration");
-    let (report, res) = session.start_single(io, (cal, &i.settings, &i.horizontal), (shadows, fpga), &afe);
+    let (report, res) = session.start_single_calibrated(
+        io,
+        (cal, &i.settings, &i.horizontal, i.stray.as_ref()),
+        (shadows, fpga),
+        &afe,
+    );
     for l in ff::report_lines(&report, false) {
         println!("mho-start: {}", l);
     }
@@ -733,7 +757,7 @@ mod tests {
             (a(&["--depth", "10k"]), "--depth takes the points"),
             (a(&["--depth", "5000000"]), "--depth takes the points"),
             (a(&["--depth", "0"]), "--depth takes the points"),
-            (a(&["--timebase-ns", "1000"]), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
+            (a(&["--timebase-ns", "500"]), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
             (a(&["--timebase-ns", "5000"]), "125 MSa/s gives no whole number"),
             (a(&["--timebase-ns", "50000000"]), "the record and AUTO's timeout take longer"),
             (a(&["--timebase-ns", "2000", "--depth", "1000000"]), "4000 MSa/s is above"),

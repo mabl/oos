@@ -120,8 +120,18 @@ pub fn apply_single_mode(
     fpga: &mut Fpga,
     m: &SingleMode,
 ) -> Result<Mode3, String> {
+    apply_single_mode_with_stray(io, shadows, fpga, m, None)
+}
+
+pub(crate) fn apply_single_mode_with_stray(
+    io: &mut impl Io,
+    shadows: &mut Shadows,
+    fpga: &mut Fpga,
+    m: &SingleMode,
+    stray: Option<&super::stray::SingleStray<'_>>,
+) -> Result<Mode3, String> {
     let mode = m.channel().index();
-    apply_channel_mode(io, shadows, fpga, [SINGLE_MUX[mode]; UNITS], mode, &m.fields)
+    apply_channel_mode(io, shadows, fpga, [SINGLE_MUX[mode]; UNITS], mode, &m.fields, stray)
 }
 
 /// Apply a checked two-input mode at a prepared rate of at most 500 MSa/s.
@@ -133,6 +143,7 @@ pub fn apply_pair(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &
         m.inputs().channels().map(|ch| SINGLE_MUX[ch.index()]),
         m.inputs().selector(),
         &m.fields,
+        None,
     )
 }
 
@@ -143,7 +154,7 @@ pub fn apply_quad_mode(
     fpga: &mut Fpga,
     m: &QuadMode,
 ) -> Result<Mode3, String> {
-    apply_channel_mode(io, shadows, fpga, QUAD_MUX, 10, &m.0)
+    apply_channel_mode(io, shadows, fpga, QUAD_MUX, 10, &m.0, None)
 }
 
 /// A signed logical core-offset field, before register-specific inversion on the wire.

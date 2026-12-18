@@ -243,10 +243,15 @@ impl Board for Mho {
             own_mode_entry(m, shape.is_pair());
         }
         #[cfg(target_os = "linux")]
-        let mut back =
-            own_target_shape(m, crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref), last, shape);
+        let mut back = own_target_with_stray(
+            m,
+            crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
+            last,
+            shape,
+            own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
+        );
         #[cfg(not(target_os = "linux"))]
-        let mut back = own_target_shape(m, [None; 4], last, shape);
+        let mut back = own_target_with_stray(m, [None; 4], last, shape, false);
         match own_holdoff(m.holdoff as f64) {
             Ok(_) => HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed),
             Err(why) => {
@@ -262,7 +267,13 @@ impl Board for Mho {
             } else {
                 shape.active().map(|(_, c)| format!("CH{}", c.index() + 1)).collect::<Vec<_>>().join("+")
             };
-            format!("MHO900: own start on {} (1 MOhm, up to 500 MSa/s); not applied: {}", inputs, back.join(", "))
+            #[cfg(target_os = "linux")]
+            if back.contains(&STRAY_TIMEBASE_HOLD) {
+                if let Some(fault) = crate::board::lock(&own::STRAY_FAULT).as_ref() {
+                    return format!("CH{}: {fault}; not applied: {}", channel + 1, back.join(", "));
+                }
+            }
+            format!("MHO900: own start on {} (1 MOhm); not applied: {}", inputs, back.join(", "))
         })
     }
 
@@ -403,6 +414,16 @@ impl Board for Mho {
     fn start_warnings(&self) -> Vec<String> {
         let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).unwrap_or_default();
         oos_hal::mho::acq::start_warnings(&text)
+    }
+
+    fn acquisition_warning(&self) -> Option<&'static str> {
+        #[cfg(target_os = "linux")]
+        if own::ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+            && own::STRAY_UNCORRECTED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some(oos_hal::mho::calfiles::STRAY_UNCORRECTED);
+        }
+        None
     }
 
     fn temp_limits(&self) -> (f32, f32) {
@@ -561,11 +582,24 @@ fn own_shape(mask: u32, channel: usize) -> oos_hal::mho::first_frame::Acquisitio
         .expect("started mask")
 }
 
+#[cfg(test)]
 fn own_target_shape(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
     last: Option<usize>,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
+) -> Vec<&'static str> {
+    own_target_with_stray(m, limits, last, shape, false)
+}
+
+const STRAY_TIMEBASE_HOLD: &str = "the 1 GSa/s time base (Stray file refused)";
+
+fn own_target_with_stray(
+    m: &mut Model,
+    limits: [Option<&OffsetLimits>; 4],
+    last: Option<usize>,
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+    stray_ready: bool,
 ) -> Vec<&'static str> {
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
@@ -629,24 +663,48 @@ fn own_target_shape(
     }
     let depth = points(m.mdepth) as u32;
     let ts = tscales();
-    let at = |i: usize| {
+    let high_allowed = stray_ready && m.acq == AcqMode::Normal && m.trig_type == TrigType::Edge;
+    let prepared = |i: usize| {
         let timebase_fs = ff::timebase_key(ts[i] as f64)?;
         shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal).ok()
     };
-    if pin(at(m.tscale).is_none(), "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)") {
+    let at = |i: usize| {
+        let v = prepared(i)?;
+        (v.rate <= ff::RATE_MAX || high_allowed).then_some(v)
+    };
+    let why = if !stray_ready
+        && m.acq == AcqMode::Normal
+        && m.trig_type == TrigType::Edge
+        && prepared(m.tscale).is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE)
+    {
+        STRAY_TIMEBASE_HOLD
+    } else {
+        "the time base (with 10k points 2 us/div to 20 ms/div, up to 500 MSa/s)"
+    };
+    if pin(at(m.tscale).is_none(), why) {
+        // An unsupported setting must not select the unqualified high-rate cell by fallback.
+        let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
         let now = ts[m.tscale];
         let far = |i: usize| (ts[i] / now).ln().abs();
         let onward = match last.filter(|&l| l < ts.len()) {
-            Some(l) if l < m.tscale => (m.tscale + 1..ts.len()).find(|&i| at(i).is_some()),
-            Some(l) if l > m.tscale => (0..m.tscale).rev().find(|&i| at(i).is_some()),
+            Some(l) if l < m.tscale => (m.tscale + 1..ts.len()).find(|&i| fallback(i)),
+            Some(l) if l > m.tscale => (0..m.tscale).rev().find(|&i| fallback(i)),
             _ => None,
         };
-        let nearest = || (0..ts.len()).filter(|&i| at(i).is_some()).min_by(|&a, &b| far(a).total_cmp(&far(b)));
+        let nearest = || (0..ts.len()).filter(|&i| fallback(i)).min_by(|&a, &b| far(a).total_cmp(&far(b)));
         if let Some(i) = onward.or_else(nearest) {
             m.tscale = i;
         }
     }
     if let Some(v) = at(m.tscale) {
+        if v.rate == ff::SINGLE_HIGH_RATE {
+            let limit20 = crate::model::BWS.iter().position(|&(_, mhz)| mhz == 20).expect("20 MHz menu setting");
+            let changed = m.ch.iter().any(|k| k.bw != limit20);
+            pin(changed, "wider bandwidth at 1 GSa/s (20 MHz only)");
+            for k in &mut m.ch {
+                k.bw = limit20;
+            }
+        }
         let limit = v.delay_limit();
         let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
@@ -867,6 +925,37 @@ mod tests {
         assert_eq!(own_holdoff(0.001_500_001), own_holdoff(0.0015), "both requests encode the same tick");
         for seconds in [0.991, 10.1, -0.01, f64::NAN] {
             assert!(own_holdoff(seconds).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_calibrated_single_normal_input_can_select_one_gigasample() {
+        let timebase = |seconds| crate::model::tscales().iter().position(|&t| t == seconds).unwrap();
+        let fast = timebase(1e-6);
+        let faster = timebase(5e-7);
+        for mask in [1u32, 2, 4, 8, 9, 15] {
+            let shape = own_shape(mask, mask.trailing_zeros() as usize);
+            let mut m = Model {
+                mdepth: crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap(),
+                ..Model::default()
+            };
+            for ready in [false, true] {
+                m.tscale = fast;
+                for k in &mut m.ch {
+                    k.bw = crate::model::BW_AUTO;
+                }
+                let held = own_target_with_stray(&mut m, [None; 4], None, shape, ready);
+                if ready && shape.lanes() == 1 {
+                    assert_eq!(m.tscale, fast);
+                    assert!(held.contains(&"wider bandwidth at 1 GSa/s (20 MHz only)"));
+                    assert!(m.ch.iter().all(|k| crate::model::BWS[k.bw].1 == 20));
+                    m.tscale = faster;
+                    own_target_with_stray(&mut m, [None; 4], None, shape, ready);
+                    assert_eq!(m.tscale, timebase(2e-6), "unsupported settings do not fall back into 1 GSa/s");
+                } else {
+                    assert_eq!(m.tscale, timebase(2e-6));
+                }
+            }
         }
     }
 

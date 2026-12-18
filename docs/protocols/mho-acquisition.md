@@ -862,8 +862,14 @@ formula and a test keeps the two equal.
 
 The FIR uses left-justified signed 12-bit input codes and 64 signed 23-bit taps in units of 2^-22.
 Each coefficient word has its bank in bits 31:30 and its index in bits 28:23; bit 29 is clear.
-Tap `j` multiplies the input at `k + 32 - j` for output index `k`. For a retained input slice
-with no external context, model only the interior: 31 prior and 32 later samples are needed.
+Tap `j` multiplies the input at `k + 32 - j` for output index `k`. Model only outputs
+whose nonzero inputs lie in the available slice. With nonzero taps at both ends,
+31 prior and 32 later samples are needed. For first and last nonzero taps
+`a,b`, a page `[s,e)` needs the logical input span `[s+32-b,e+32-a)`.
+The host `Support` check reports which page outputs that span permits using
+the whole record or only the page. It does not choose what to read or pad
+either physical end. Those fetch boundaries and filtered Average's
+32-count behavior are not established on the MHO900 own path.
 This is the read kernel's registration, not a change to the reported trigger or timestamps.
 
 The stopped RAW model takes the signed low 39 bits `z` of the sum and produces the even code
@@ -874,12 +880,154 @@ and output saturation. They do not distinguish a separate signed clamp before wa
 OOS's host model has not run on a scope.
 
 The HighRes choices use a windowed sinc with a symmetric 50 dB Dolph-Chebyshev
-window and a two-stage quantizer:
+window. HighRes and the two-tap adjacent mean use a two-stage quantizer:
 normalize at DC, round to ten-thousandths (nearest even), then rescale by the
-sum of those integers with a final floor. These
+sum of those integers with a final floor. The special-range reference shapes
+instead interpolate gains on a 64-knot grid, starting the stopband at a named
+zero knot. They use a 1024-point inverse with 31.5 samples of phase, then a
+symmetric Hamming window and a single floor after DC normalization. These
 constructions reproduce the reference quantization, including a small DC
 deficit. A reference is not permission to load a filter with insufficient
 accumulator headroom.
+
+#### Single-input Normal acquisition at 1 GSa/s
+
+The own path admits exactly 1 GSa/s above 500 MSa/s, with one active input,
+1 MΩ, an edge trigger and the analogue 20 MHz limit. The hardware lane maximum
+remains 4 GSa/s for preparing the view. At 1 GSa/s the rate-control word is
+`0x10d0 = 0x8004`: bit 15 selects the high-rate path and the divider is 4.
+The low-rate divider `0x10d8` is 1, the companion `0x10d4` is zero, and the
+Normal acquisition delay code in `0x1328[15:4]` is 6. The 20 MHz range uses
+bank 0, triplet `(0, 0, 5)` and all four lane filter flags. The Normal FPGA
+FIR is bypassed. The ordinary delay writer rounds the complete fine quotient
+to the nearest integer, ties away from zero, at this rate; it applies no
+software sample shift.
+
+The single-input configuration reads its interleave calibration stream from
+`/rigol/data`, with no default-directory lookup. An absent file selects the
+defaults for every slot: nominal unity gain `0x4000`
+and both offsets zero. The CPU still uploads these values with the correction
+path selected. Its cleared per-input flag does not gate the upload; its
+other effects are unknown. OOS labels the interleave uncorrected; it does
+not claim the resulting samples or timing equal bypass. A present but
+invalid or unreadable file refuses 1 GSa/s before applying the view.
+Ignoring a checked-stream error can leave the coefficients
+partially overwritten. The 1 MΩ classes use the first ceiling at or above the scale:
+5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000 or 10000 mV/div. The
+correction words are the low halfwords of the selected class's 16 gains
+and two arrays of 16 offsets.
+
+The ADC mode pass requests Stray correction between ADC core gains and
+offsets. The acquisition pass repeats it after rate selection, including
+on changes that reuse the ADC mode. Both calls pulse `0x1574` bit 8, wait
+20 ms, set bit 4, clear bypass bit 0, wait 20 ms, then upload all 16 slots.
+In outer index order `i = 0..3`, each group takes the bit reversal of
+`(phase + 4*i) mod 16`, with `phase = ((coarse_fs / 1000 + 120000) / 250) mod 16`.
+Within that group, index `j = 0..3` selects slot `(i + 4*j) XOR 3`. For each
+slot, the gain, first offset and second offset take the ports
+`0x155c/0x1568`, `0x1560/0x156c` and `0x1564/0x1570` respectively. Each
+port takes the 16-bit value, a one-hot selection, then a cleared selection.
+
+On return to 500 MSa/s or below, a single input sets bypass and waits 20 ms.
+Grouped low-rate settings still clear bypass without an upload. The waits
+are the CPU sequence, not hardware completion checks. No safe Stray
+read-back is established. The host trace cannot establish the reset effect
+or the physical slot-to-sample mapping; grouped 1 GSa/s remains held.
+
+#### Normal wideband candidates at 1 GSa/s
+
+The host-only designs below preserve the DC-normalized reference response
+without copying a tap table. Their maximum deviations are numerical
+comparisons, not RF measurements. In-band comparisons end at the lesser of
+the nominal bandwidth and 400 MHz. `J` is the maximum of complex relative
+error, relative error slope, and absolute upper-band error, normalized to
+their respective limits. Wrap margin applies to the actual taps and the
+entire input lattice, not the restored response.
+
+| 1 MΩ path | Purpose | J | Max dB / degrees / delay samples | Wrap margin |
+|---|---|---:|---|---:|
+| 250 MHz | Restore the missing 0.145 dB at DC without overflowing the centre tap | 0.8794 | 0.04176 / 0.12074 / 0.03148 | 35.07% |
+| Ordinary 350 MHz | Preserve the response with 7/8 tap gain | 0.1916 | 0.00935 / 0.01920 / 0.00241 | 9.96% |
+| Ordinary 500 MHz | Reproduce the response at exact unity DC | 0.1309 | 0.00573 / 0.02757 / 0.00371 | 2.87% |
+| Special 500 MHz | Preserve the symmetric response with 3/4 tap gain | 0.00061 | 0.000014 / 0 / 0 | 10.62% |
+
+The special 350 MHz range uses ordinary 350 MHz compensation instead of
+the reference whose knots correspond to the 2 GSa/s shape. This substitution
+does not establish the special-range analogue response.
+
+The ordinary designs use frequency-domain gain and phase inputs spaced
+62.5 MHz apart. These approximate the corrections for analogue gain and phase
+at the digital input to the FIR, relative to DC and the slot-32 time origin.
+They are inferred from the digital transfer, not independent path
+measurements. The 250 MHz construction separates a putative least-squares
+bandwidth stage from the correction and multiplies it back in before rate
+conversion. The minimax solve preserves that shape after accounting for the
+reference's centre-tap saturation. The ordinary full-bandwidth designs
+instead apply a shared bandwidth stage after decimation. See
+[`tools/mho-fir-design.py`](../../tools/mho-fir-design.py) for the numerical
+inputs and constraints.
+
+On a split-gain path, the post-FIR code `q` needs exact gain restoration
+before any consumer interprets it: `32 G + O + floor(8 q G / (1024 p))`,
+where the taps sum to `p/8` of unity. Keep the original gain and origin,
+and do not round an intermediate code or change the ADC gain or trigger
+scale. No clipped neutral read can recover the unclipped code. The host
+tests cover the constant lattice; a stopped-record A/B and verified
+restoration on each waveform path are required before these choices can be
+offered on the scope.
+
+#### Normal FIR selection
+
+The host map returns the effective analogue triplet and vertical
+calibration bank together with the FIR decision. It first resolves the
+input-referred scale. At or below 0.2 mV/div, Full and 250 MHz become
+20 MHz; above that and at or below 0.5 mV/div, Full becomes 250 MHz.
+Above those overrides, Full uses the model's limit, with 800 or 1000 MHz
+demoted to 500 MHz at 1 MΩ. The 1 MΩ range starts at 1 mV/div, so these
+small-scale overrides do not normally apply to that path.
+
+The special predicate for 350 and 500 MHz at 1 MΩ requires physical
+CH1, at least 2.75 V/div at the input, and a known board code of 3 or
+less. It changes the FIR, not the calibration bank. At 1 GSa/s with one
+lane, the map marks the unity-gain candidates as meeting the design
+gates and holds the split-gain candidates for stopped-record verification.
+All 50 Ω choices remain pending separately, including bypass. The
+350 MHz 50 Ω reference also fails the wrap bound at 1 GSa/s.
+
+The host `NormalPlan` keeps all four settings, including those for inactive
+inputs. Its first pass selects the Normal reference profile for the settled
+rate and effective analogue path. The second pass selects the adjacent mean
+for a 20 MHz input if another input requested a filter and either belongs
+to the sample mask or the layout uses four lanes. The analogue triplet, vertical
+bank and nominal fine fraction do not change in the second pass. The
+fraction is a reference CPU operand, not a timing correction in OOS.
+
+The loader model visits all four inputs in physical order. Bypass
+changes the shared enable even for an inactive input. Single- and two-lane
+uploads skip inactive inputs; four-lane uploads use each input's physical
+bank, including the inactive fourth slot of a three-input capture.
+An upload requests load, streams 64 entries per selected bank, then
+requests enable. Every control operation requests 64, as does the final
+Normal output-count operation. Single-lane banks repeat every fourth tap;
+two-lane groups use two banks per sampled input, each repeating every
+second tap. Four-lane banks use all taps in order.
+
+Bypass preserves the CPU's pair bank phase. Single- and four-lane writers
+reset it, even when the single writer skips an inactive input. A filtered
+pair requires the first phase and a complete cycle. The plan refuses a
+wrong final enable or a missing bank, including an inactive four-lane bank
+when the shared filter is enabled. It assumes no prior bank contents;
+on interruption the predicted phase and coverage are not evidence of
+accepted state. These are models of CPU requests, not verification
+of coefficient placement, completion or sample timing on OOS hardware.
+
+Simulation selects either independently constructed reference
+taps or explicitly named OOS candidates. Missing taps refuse the complete
+simulation. The 20 MHz companion uses the same adjacent mean for either
+basis. The FIR envelope check accepts neither filtered output nor 50 Ω
+operation; it allows only current 1 MΩ bypass requests, with all four
+explicitly at 20 MHz above 500 MSa/s and only one sampled input at 1 GSa/s.
+Neither the plan nor the envelope check is called by the acquisition path.
 
 ## 6. Measurements
 
