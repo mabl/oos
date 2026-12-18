@@ -462,7 +462,8 @@ a LAN that is already limited to one prefix, a random password is an acceptable 
 `ssh-copy-id` add the first key.
 
 **First start.** The scope makes, once, in `/oos/ssh` on the data partition (kept over updates and power-offs; without
-the partition in `/tmp/oos-ssh`, made again at every start):
+the partition in `/run/oos-ssh`, made again at every start; not under `/tmp`, which everyone may write to, as
+Dropbear takes no key below such a folder):
 
 | file | what |
 |---|---|
