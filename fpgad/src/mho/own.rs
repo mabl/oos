@@ -854,9 +854,9 @@ mod tests {
     }
 
     // Break it catches: a time base in other units than whole ns/div or off the 1-2-5 grid taken, a depth other than
-    // the covered ones taken, a pair the view refuses taken (above 500 MSa/s, no whole samples per pixel, beyond 20
-    // ms/div), the defaults not the first target's, an option given twice taken by
-    // its first value, a position other than 0.
+    // the covered ones taken, a pair the view refuses taken (above 500 MSa/s, beyond 20 ms/div), one it covers refused
+    // (a fraction of a sample per pixel, 5 us/div at 10k),
+    // the defaults not the first target's, an option given twice taken by its first value, a position other than 0.
     #[test]
     fn the_time_base_and_depth_are_whole_values_the_view_covers() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -866,6 +866,7 @@ mod tests {
         assert_eq!(horizontal(&a(&["--timebase-ns", "200", "--depth", "1000"])).unwrap().timebase_fs, 200_000_000);
         assert_eq!(horizontal(&a(&["--depth", "1000000"])).unwrap().depth, 1_000_000, "1M at 200 us/div");
         assert_eq!(horizontal(&a(&["--timebase-ns", "20000000"])).unwrap().timebase_fs, 20_000_000_000_000);
+        assert_eq!(horizontal(&a(&["--timebase-ns", "5000"])).unwrap().timebase_fs, 5_000_000_000, "125 MSa/s");
         for (bad, why) in [
             (a(&["--timebase-ns", "0.2"]), "--timebase-ns takes whole nanoseconds per division of the 1-2-5 grid"),
             (a(&["--timebase-ns", "300"]), "--timebase-ns takes whole nanoseconds"),
@@ -875,7 +876,6 @@ mod tests {
             (a(&["--depth", "5000000"]), "--depth takes the points"),
             (a(&["--depth", "0"]), "--depth takes the points"),
             (a(&["--timebase-ns", "500"]), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
-            (a(&["--timebase-ns", "5000"]), "125 MSa/s gives no whole number"),
             (a(&["--timebase-ns", "50000000"]), "the record and AUTO's timeout take longer"),
             (a(&["--timebase-ns", "2000", "--depth", "1000000"]), "4000 MSa/s is above"),
             (a(&["--timebase-ns", "2000", "--timebase-ns", "200000"]), "--timebase-ns given twice"),

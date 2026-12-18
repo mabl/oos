@@ -1433,7 +1433,18 @@ mod tests {
         let depth = |d: u64| crate::model::mdepths().iter().position(|x| x.1 == d).unwrap();
         let mut m = Model::default();
         own_target(&mut m, None);
-        for (t, d) in [(200e-9, 1000), (2e-6, 10_000), (20e-6, 100_000), (500e-6, 1_000_000), (20e-3, 10_000)] {
+        // also a fraction of a sample per pixel at stock's rate: 1k at 500 ns/div (125 MSa/s) and 1 us/div (50 MSa/s),
+        // 10k at 5 us/div (125 MSa/s, a window of 7000 points)
+        for (t, d) in [
+            (200e-9, 1000),
+            (500e-9, 1000),
+            (1e-6, 1000),
+            (2e-6, 10_000),
+            (5e-6, 10_000),
+            (20e-6, 100_000),
+            (500e-6, 1_000_000),
+            (20e-3, 10_000),
+        ] {
             (m.tscale, m.mdepth, m.delay) = (step(t), depth(d), 0.0);
             assert!(own_target(&mut m, None).is_empty(), "{} s/div at {}", t, d);
         }
@@ -1445,20 +1456,17 @@ mod tests {
         (m.tscale, m.mdepth) = (step(2e-6), depth(1_000_000));
         assert_eq!(own_target(&mut m, None).len(), 1);
         assert_eq!(ts[m.tscale], 200e-6, "1M: from 200 us/div");
-        (m.tscale, m.mdepth) = (step(500e-9), depth(1000));
+        (m.tscale, m.mdepth) = (step(50e-9), depth(1000));
         own_target(&mut m, None);
-        assert_eq!(ts[m.tscale], 200e-9, "1k: 200 ns/div nearer than 2 us/div");
+        assert_eq!(ts[m.tscale], 200e-9, "1k: 2 GSa/s at 50 ns/div, 1 GSa/s at 100 ns/div not prepared");
         (m.tscale, m.mdepth) = (step(50e-3), depth(10_000));
         own_target(&mut m, None);
         assert_eq!(ts[m.tscale], 20e-3, "beyond 20 ms/div");
-        // the knob turned into a gap goes on to the next covered step in its direction
-        for (from, to, d, now) in [
-            (200e-9, 500e-9, 1000, 2e-6),
-            (2e-6, 1e-6, 1000, 200e-9),
-            (10e-6, 5e-6, 10_000, 2e-6),
-            (2e-6, 5e-6, 10_000, 10e-6),
-            (20e-3, 50e-3, 10_000, 20e-3),
-        ] {
+        // the knob turned past the covered steps: no covered step beyond in its direction, the nearest one (the only
+        // steps not covered are at the fast and the slow end, and the 1 GSa/s cell without its Stray table)
+        for (from, to, d, now) in
+            [(200e-9, 100e-9, 1000, 200e-9), (2e-6, 1e-6, 10_000, 2e-6), (20e-3, 50e-3, 10_000, 20e-3)]
+        {
             (m.tscale, m.mdepth) = (step(to), depth(d));
             assert_eq!(own_target_from(&mut m, [None; 2], Some(step(from)), 3, false).len(), 1);
             assert_eq!(ts[m.tscale], now, "{} to {} s/div at {}", from, to, d);
@@ -1576,13 +1584,14 @@ mod tests {
         assert!(held.contains(&AUTO_CEILING_HOLD), "{held:?}");
         assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (100e-6, 1000, false));
         assert!(held.contains(&"the horizontal position (the trigger point inside the record)"), "{held:?}");
-        // 10k at 1 us/div is 1 GSa/s; 1k is not covered there: the nearest covered time base at 1k
+        // 10k at 1 us/div is 1 GSa/s; 1k there is 50 MSa/s, a fraction of a sample per pixel: the time base stays, the
+        // band released
         let mut m = Model { tscale: step(1e-6), mdepth: at(10_000), ..Model::default() };
         own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 100_000_000));
         assert!(m.bw_held);
         let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
-        assert!(held.contains(&DEPTH_CEILING_HOLD), "{held:?}");
-        assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (2e-6, 1000, false));
+        assert!(held.contains(&DEPTH_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
+        assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (1e-6, 1000, false));
         // Auto at 2 us/div is 80k at 4 GSa/s, never admitted: at the standard limits the time base moves as before;
         // above a 1k limit 1k at 50 MSa/s is judged there and the time base stays
         let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };

@@ -12,12 +12,14 @@
 //! 100M points with one lane or 50M points per lane with two, rates up to 500 MSa/s (`RATE_MAX`)
 //! and the 1 GSa/s Normal cell for one lane. Applying the high-rate view requires checked single-input
 //! interleave calibration and the analogue 20 MHz limit.
-//! a whole number of samples per pixel over a full screen of 1000 pixels (Sinc 1, linear 1:1,
-//! and the smallest exact compression divisor leaving at most 1000 points per pixel),
+//! A window of 1000 pixels of the smallest whole number of samples per pixel that covers the screen, centred in the
+//! record and never longer than it (Sinc 1, linear 1:1: where the screen holds a fraction of a sample per pixel, or
+//! less than one, the window is wider than the screen and the host draws it, without using FPGA
+//! interpolation; Peak, High res and Average keep the windows of a whole number of samples per pixel over the screen),
+//! and the smallest exact compression divisor leaving at most 1000 points per pixel,
 //! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
 //! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. With 10k points
-//! that is 1 µs/div to 20 ms/div on one lane and from 2 µs/div on grouped inputs, less the time bases whose
-//! substituted rate gives no whole number of samples per pixel.
+//! that is 1 µs/div to 20 ms/div on one lane and from 2 µs/div on grouped inputs.
 
 use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 
@@ -418,8 +420,9 @@ pub fn average_depth_limit(pair: bool, entering: bool) -> u32 {
 
 /// The view of a horizontal setting `h`, as the preparation computes it: the rate and sample period; the screen
 /// span `T - 5 * S` to `T + 5 * S` at the position T and the record from `T0 = T - trunc(D * dt / 2)`, so that the
-/// selected memory range (whole points per pixel `S / 100 / dt`, 1000 pixels) starts at `(D - memory length) / 2`
-/// whatever the position, with no fraction; Sinc 1, linear 1:1, transfer length P = memory length / compression;
+/// selected memory range (1000 pixels of `ceil(S / 100 / dt)` whole points, at most D) starts at
+/// `(D - memory length) / 2` whatever the position, with no fraction; Sinc 1, linear 1:1, transfer length
+/// P = memory length / compression, whose transmit count (`tx8`) is P itself;
 /// the post-trigger points `ceil((D * dt + T0) / dt)` (the span 0 taken as 1), the pre-trigger points the rest of D
 /// (at least 0), the post-fine delay `D * dt + T0 - post * dt`; the allocation, frame cap and frames of a capture.
 ///
@@ -479,9 +482,13 @@ impl View {
         self.pre.saturating_sub(self.memory_start) / self.compression
     }
 
-    /// The nominal trigger index on the transferred grid, including a trigger outside the view.
+    /// The nominal trigger index on the transferred grid, including a trigger outside the view: the trigger's time
+    /// from the window's first sample, `-T0 - start * dt` with the record's start `T0 = T - trunc(D * dt / 2)`, in
+    /// transferred points. Where the window is the screen (`memory_length * dt = 10 * S`) that is `(5 * S - T)`.
     pub fn transfer_trigger(&self) -> f64 {
-        (5 * self.h.timebase_fs - self.h.delay_fs) as f64 / self.transfer_dt() as f64
+        let span = i64::from(self.depth) * self.dt;
+        let from_window = span / 2 - self.h.delay_fs - i64::from(self.memory_start) * self.dt;
+        from_window as f64 / self.transfer_dt() as f64
     }
 
     /// Keep a sample inside either end of the record, including at the UI's whole-sample positions.
@@ -495,10 +502,11 @@ impl View {
     }
 }
 
-fn compression(pixel_points: i64, max_per_pixel: i64) -> i64 {
+/// The smallest factor that divides both the samples of a pixel and the window's length and leaves at most
+/// `max_per_pixel` points per pixel; None where none does (a window cut to the record's length).
+fn window_compression(pixel_points: i64, memory_length: i64, max_per_pixel: i64) -> Option<i64> {
     ((pixel_points - 1) / max_per_pixel + 1..=pixel_points)
-        .find(|&factor| pixel_points % factor == 0)
-        .expect("the whole pixel is an exact divisor")
+        .find(|&factor| pixel_points % factor == 0 && memory_length % factor == 0)
 }
 
 /// The view of `h`, Err where it leaves what this module covers (the module's header), naming the setting and the
@@ -550,11 +558,21 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
     }
     let dt = dt_fs(rate);
     let pixel = s / 100;
-    if dt == 0 || s % 100 != 0 || pixel % dt != 0 || pixel < dt {
-        return Err(format!("{}: {} MSa/s gives no whole number of samples per pixel", what(), rate as f64 / 1e6));
+    if dt == 0 || s % 100 != 0 {
+        return Err(format!("{}: {} MSa/s gives no sample period", what(), rate as f64 / 1e6));
     }
-    let memory_length = PIXELS * (pixel / dt);
-    if memory_length > d as i64 || (d as i64 - memory_length) % 2 != 0 {
+    // the smallest whole number of samples per pixel whose 1000 pixels cover the screen, the window within the record
+    let whole = pixel % dt == 0;
+    if !whole && processing != Processing::Normal {
+        return Err(format!(
+            "{}: {} MSa/s gives no whole number of samples per pixel, which this mode requires",
+            what(),
+            rate as f64 / 1e6
+        ));
+    }
+    let pixel_points = (pixel + dt - 1) / dt;
+    let memory_length = (PIXELS * pixel_points).min(d as i64);
+    if (memory_length as i128 * dt as i128) < 10 * s as i128 || (d as i64 - memory_length) % 2 != 0 {
         return Err(format!("{}: the screen is not a centred part of the record", what()));
     }
     let (_, timeout) = auto_ticks(s, HOLDOFF_FS);
@@ -604,8 +622,14 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
     if pixel_cap == 0 {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
-    let compression = compression(pixel / dt, pixel_cap);
+    let Some(compression) = window_compression(pixel_points, memory_length, pixel_cap) else {
+        return Err(format!("{}: no compression divides the window exactly", what()));
+    };
     let points = (memory_length / compression) as u32;
+    // the FPGA transmits a multiple of eight points (`tx8`), the read takes `points`: they must be the same count
+    if tx8(points) != points {
+        return Err(format!("{}: {} points a transfer are not a multiple of eight", what(), points));
+    }
     if processing == Processing::Peak && (compression != 1 || memory_start % 2 != 0 || !points.is_multiple_of(2)) {
         return Err(format!("{}: Peak requires an uncompressed window of complete pairs", what()));
     }
@@ -760,7 +784,9 @@ mod tests {
             );
             assert_eq!((v.pre + v.post, v.run_frames, tx8(v.points)), (d, 1, v.points));
         }
-        assert_eq!([1000, 1001, 1009, 6250].map(|p| compression(p, PIXEL_POINTS_MAX)), [1, 7, 1009, 10]);
+        let compression = |p: i64| window_compression(p, PIXELS * p, PIXEL_POINTS_MAX);
+        assert_eq!([1000, 1001, 1009, 6250].map(compression), [1, 7, 1009, 10].map(Some));
+        assert_eq!(window_compression(1001, 1000, PIXEL_POINTS_MAX), None, "no factor of 1001 divides 1000");
     }
 
     #[test]
@@ -839,7 +865,7 @@ mod tests {
     }
 
     // Break it catches: a setting outside what is covered taken (a depth beyond 1M or the series' refused 5M, a time
-    // base off the grid, a rate above 500 MSa/s, a substituted rate that gives a fraction of a sample per pixel, a
+    // base off the grid, a rate above 500 MSa/s, Peak, High res or Average at a fraction of a sample per pixel, a
     // record whose span and AUTO's timeout exceed half the capture's limit), a value of the unit in a message.
     #[test]
     fn what_is_not_covered_is_refused() {
@@ -850,9 +876,6 @@ mod tests {
             (h(0, 10_000, 0), "not a time base"),
             (h(-200 * US, 10_000, 0), "not a time base"),
             (h(US / 2, 10_000, 0), "500 ns/div at 10k points: 2000 MSa/s is above the 500 MSa/s covered"),
-            (h(5 * US, 10_000, 0), "125 MSa/s gives no whole number"),
-            (h(US, 1000, 0), "50 MSa/s gives no whole number"),
-            (h(500_000_000, 1000, 0), "500 ns/div at 1k points: 125 MSa/s gives no whole number"),
             (
                 h(50_000 * US, 10_000, 0),
                 "50 ms/div at 10k points: the record and AUTO's timeout take longer than 1000 ms",
@@ -860,6 +883,56 @@ mod tests {
             (h(1_000_000_000 * US, 1_000_000, 0), "1000 s/div"),
         ] {
             assert!(view(&bad).unwrap_err().contains(why), "{:?}: {}", bad, view(&bad).unwrap_err());
+        }
+        for processing in [Processing::Peak, Processing::HighRes(HighRes::Six), Processing::Average(16)] {
+            let e = view_for_mode(&h(5 * US, 10_000, 0), false, processing).unwrap_err();
+            assert!(
+                e.contains("125 MSa/s gives no whole number of samples per pixel, which this mode requires"),
+                "{e}"
+            );
+        }
+    }
+
+    // Break it catches: a time base whose stock rate gives a fraction of a sample per pixel, or less than one, refused
+    // or given a window that does not cover the screen, is not centred in the record, is longer than the record or not
+    // of the smallest whole number of samples per pixel; a window whose record equals the screen not the whole record;
+    // the trigger's index in the window not the trigger's time from the window's first sample (where the window is
+    // wider than the screen, `(5 * S - T) / dt` is the screen's left edge, not the window's); a layout left out.
+    #[test]
+    fn a_fraction_of_a_sample_per_pixel_takes_the_smallest_whole_window_that_covers_the_screen() {
+        let ns = US / 1000;
+        for layout in [LaneMode::Single, LaneMode::Pair, LaneMode::Quad] {
+            let at = |s: i64, d: u32, t: i64| view_for_lanes(&h(s, d, t), layout, Processing::Normal).unwrap();
+            // stock's rate, the window's start and length, compression, points: the record covers the screen
+            for (s, d, rate, start, length) in [
+                (US, 1000, 50_000_000, 0, 1000),
+                (5 * US, 1000, 10_000_000, 0, 1000),
+                (500 * ns, 1000, 125_000_000, 0, 1000),
+                (5 * US, 10_000, 125_000_000, 1500, 7000),
+                (50 * US, 100_000, 125_000_000, 18_500, 63_000),
+            ] {
+                let v = at(s, d, 0);
+                assert_eq!((v.rate, v.memory_start, v.memory_length), (rate, start, length), "{s} {d} {layout:?}");
+                assert_eq!((v.compression, v.points, v.pre, v.post), (1, length, d / 2, d / 2), "{s} {d}");
+                assert_eq!(tx8(v.points), v.points, "the transmit count is the read's");
+                assert!(i128::from(v.memory_length) * i128::from(v.dt) > i128::from(10 * s), "wider than the screen");
+                let whole = (s / 100 + v.dt - 1) / v.dt;
+                assert_eq!(i64::from(v.memory_length), (1000 * whole).min(i64::from(d)), "{s} {d}");
+                assert_eq!((v.trigger_index(), v.transfer_trigger()), (length / 2, f64::from(length / 2)));
+            }
+            // the same plan as a time base the record of whole samples covers: only the frames of a capture differ
+            for (s, slower, d) in [(US, 2 * US, 1000), (5 * US, 10 * US, 1000)] {
+                let (v, w) = (at(s, d, 0), at(slower, d, 0));
+                assert_eq!(
+                    (v.rate, v.depth, v.memory_start, v.memory_length, v.compression, v.points, v.pre, v.q),
+                    (w.rate, w.depth, w.memory_start, w.memory_length, w.compression, w.points, w.pre, w.q)
+                );
+            }
+            // a position: the trigger's index from the window's first sample, also off the window
+            let v = at(5 * US, 10_000, 3 * US);
+            assert_eq!((v.memory_start, v.transfer_trigger()), (1500, 3125.0));
+            let v = at(5 * US, 10_000, -36 * US);
+            assert_eq!(v.transfer_trigger(), 8000.0, "beyond the window's end");
         }
     }
 
@@ -893,11 +966,10 @@ mod tests {
             v.sort();
             v
         };
-        let without = |v: Vec<i64>, gone: &[i64]| -> Vec<i64> { v.into_iter().filter(|s| !gone.contains(s)).collect() };
-        assert_eq!(covered(1000), without(from(100_000_000), &[500_000_000, US, 5 * US]));
-        assert_eq!(covered(10_000), without(from(US), &[5 * US]));
-        assert_eq!(covered(100_000), without(from(10 * US), &[50 * US]));
-        assert_eq!(covered(1_000_000), without(from(100 * US), &[]));
+        assert_eq!(covered(1000), from(100_000_000));
+        assert_eq!(covered(10_000), from(US));
+        assert_eq!(covered(100_000), from(10 * US));
+        assert_eq!(covered(1_000_000), from(100 * US));
         for d in [1000, 10_000, 100_000, 1_000_000] {
             for s in covered(d) {
                 let v = view(&h(s, d, 0)).unwrap();
@@ -906,7 +978,11 @@ mod tests {
                 assert_eq!(tx8(v.points), v.points, "the transmit count is the read's");
                 assert!(v.run_frames >= 1 && v.run_frames <= v.cap && v.q * (2 * v.cap) <= MEMORY_BUDGET);
                 assert!(v.memory_start + v.memory_length <= d && v.pre + v.post == d);
-                assert_eq!((v.memory_length as i64 * v.dt, v.post_fine), (10 * s, 0), "the screen's ten divisions");
+                // the window covers the screen's ten divisions: exactly, where a pixel holds whole samples
+                let window = v.memory_length as i64 * v.dt;
+                assert!(window >= 10 * s && v.post_fine == 0, "{} {}", s, d);
+                assert_eq!(window == 10 * s, (s / 100) % v.dt == 0, "{} {}", s, d);
+                assert_eq!(2 * v.memory_start + v.memory_length, d, "centred");
                 let limit = v.delay_limit();
                 for p in [limit, -limit] {
                     let w = view(&h(s, d, p)).unwrap();

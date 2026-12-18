@@ -156,16 +156,17 @@ fn the_1_gsas_band_hold_is_answered_at_once() {
 }
 
 // Break it catches: a line of two settings held as one (the step's view of both at once) instead of one command after
-// the other as separate lines are: from 2 us/div and 10k on one input, `:TIMebase:SCALe 1e-6;:ACQuire:MDEPth 1K`
-// takes 1 us/div at 10k (1 GSa/s, covered), then 1k there, which 1 us/div does not cover: held to the nearest covered
-// time base, 2 us/div, with no direction left (the time base held last is 1 us/div). The step's view of both at once
-// came from 2 us/div and went on downward to 200 ns/div. Likewise `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps
+// the other as separate lines are: from 2 us/div and 10k on one input, `:TIMebase:SCALe 1e-7;:ACQuire:MDEPth 1K`
+// takes 100 ns/div at 10k first, which it does not cover (4 GSa/s): held to the nearest time base covered at 10k
+// that is not the 1 GSa/s cell, 2 us/div, then 1k there. The step's view of both at once took 100 ns/div at 1k
+// (1 GSa/s).
+// Likewise `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps
 // Auto, which the mode's entry replaced when the step saw both at once. Also the outcome depending on the line's split.
 #[test]
 fn a_line_of_settings_is_held_one_command_at_a_time() {
     for source in 0..4 {
         let mut outcomes = Vec::new();
-        for lines in [&[":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K"][..], &[":TIM:MAIN:SCAL 1e-6", ":ACQ:MDEP 1K"][..]] {
+        for lines in [&[":TIM:MAIN:SCAL 1e-7;:ACQ:MDEP 1K"][..], &[":TIM:MAIN:SCAL 1e-7", ":ACQ:MDEP 1K"][..]] {
             let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
             for line in lines {
                 s.scpi_line(line);
@@ -405,8 +406,9 @@ fn answers(a: [&str; 3]) -> [String; 3] {
 // set after it, a position against a time base and depth set after it, a time base against a depth set after it, High
 // res's entry depth replacing an Auto set after it; an input, a source or a layout left out where the case applies. On
 // one input alone the limited setting first gives 1.0 V where the step gave 2.0 V (the scale, or the probe of 10, set
-// after; 5.0 V first), 0.225 V for 3 V, 9.998 us for 99999.994 us, 2 us/div for 200 ns/div, and High res's Auto record
-// at 200 us/div (1M) for 1k.
+// after; 5.0 V first), 0.225 V for 3 V, 9.998 us for 99999.994 us, and High res's Auto record at 200 us/div (1M) for
+// 1k. A time base and a depth set after it no longer depend on their order where stock's rate gives the record
+// (`a_time_base_and_a_depth_give_stocks_time_base_in_either_order`).
 #[test]
 fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
     for (mask, source) in layouts().filter(|&(mask, source)| source == mask.trailing_zeros() as usize) {
@@ -432,11 +434,6 @@ fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
         if mask.count_ones() == 1 {
             assert_eq!(level, answers(["2.250000E-01", "3.000000E+00", "3.000000E+00"]), "CH{n} alone");
             assert_eq!(position, answers(["9.998000E-06", "9.9999994E-02", "9.9999994E-02"]), "CH{n} alone");
-            // 1 us/div at 10k is the 1 GSa/s cell of one input alone
-            let line = ":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K";
-            let first = ":ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6";
-            let timebase = both_orders((mask, source), (2e-6, 10_000), (line, first), ":TIM:SCAL?");
-            assert_eq!(timebase, answers(["2.000000E-06", "2.000000E-07", "2.000000E-07"]), "CH{n} alone");
         }
         if own_shape_of(mask, source).supports_processing(ff::Processing::HighRes(ff::HighRes::Six)) {
             let line = ":ACQ:TYPE HRES;:ACQ:MDEP AUTO";
@@ -445,6 +442,25 @@ fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
             if mask.count_ones() == 1 {
                 assert_eq!(depth, answers(["1.000000E+06", "1.000000E+03", "1.000000E+03"]), "CH{n} alone");
             }
+        }
+    }
+}
+
+// Break it catches: a time base and a depth in one line ending at another time base, depth or rate in one order than
+// in the other, or at another time base than stock's. On an MHO984 on 2026-12-18 with CH1 alone, from 2 us/div at
+// 10k, `:TIMebase:MAIN:SCALe 1e-6;:ACQuire:MDEPth 1K` gave 2 us/div (1 us/div at 1k was held: 50 MSa/s is half a
+// sample per pixel) where the stock system keeps 1 us/div at 50 MSa/s, a 20 us record for a 10 us screen. Every input
+// alone, as the remote holds take the line one command at a time and the step after it.
+#[test]
+fn a_time_base_and_a_depth_give_stocks_time_base_in_either_order() {
+    for source in 0..4 {
+        for line in [":TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K", ":ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6"] {
+            let mut s = running(&Default::default(), 1 << source, source, 2e-6, 10_000);
+            let answer = q(&mut s, &format!("{line};:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?"));
+            s.ui.step(0.02);
+            let settled = q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?");
+            assert_eq!(settled, "1.000000E-06;1.000000E+03;5.000000E+07", "CH{} {line}", source + 1);
+            assert_eq!(answer, settled, "CH{} {line}: the line's answer", source + 1);
         }
     }
 }

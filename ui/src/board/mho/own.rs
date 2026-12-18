@@ -1162,8 +1162,8 @@ fn vertical(
 
 /// A frame of CH4 for the screen: volts (`first_frame::volts`), times the probe
 /// ratio (volts at the probe tip), the sample interval, the trigger point at its sample in the frame (the frame is the
-/// view's memory range, the part of the record where the screen is), the rate and the record's depth behind it, the
-/// range of codes 0 to 65535 in those volts.
+/// view's memory range, the part of the record where the screen is: the screen, or wider where a pixel holds a
+/// fraction of a sample), the rate and the record's depth behind it, the range of codes 0 to 65535 in those volts.
 fn empty_frame(v: &ff::View) -> Frame {
     let trigger = v.transfer_trigger();
     Frame {
@@ -1680,6 +1680,7 @@ mod tests {
     mod remote_holds;
     mod requests;
     mod stop;
+    mod window;
 
     const FIXTURE_CHANNEL: usize = 3;
     const FIXTURE_MASK: u32 = 1 << FIXTURE_CHANNEL;

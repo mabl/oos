@@ -886,7 +886,7 @@ fn a_query_in_the_editing_line_states_the_held_request() {
     for (mask, edit, want) in [
         (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (5e6, 10_000)),
         (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e3, 1000)),
-        (PAIR, ":TIM:SCAL 5e-6", (500e6, 10_000)),
+        (PAIR, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 1000)),
         (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (50e3, 10_000)),
     ] {
         crate::board::mho::test_own_hold(mask, 0);

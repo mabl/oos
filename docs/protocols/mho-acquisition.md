@@ -501,11 +501,18 @@ trigger), composed for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisit
 - with Auto depth, compute visible points at the lane maximum and cap at 1,000,000. If the cap binds, derive the rate
   from the capped depth. After a rate substitution, recompute Auto depth from the new rate and the screen span. An
   explicit depth does not change;
-- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with a whole number q of
-  samples per pixel (`S / 100 / dt`), the selected memory range is `1000 q` points from `(D - 1000 q) / 2`
-  whatever the position, with no fraction. Sinc is 1 and linear interpolation is 1:1. Select the smallest exact
-  divisor c of q that leaves `q/c <= 1000`. The 28-bit factor goes in `0x1170`/`0x1174`; bit 31 is set for `c > 1`.
-  The transfer has `1000 q/c` points per lane on a nominal `dt * c` grid, with no further rounding or interpolation.
+- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with q the smallest whole
+  number of samples per pixel whose 1000 pixels cover the screen (`ceil(S / 100 / dt)`), the selected memory range is
+  `L = min(1000 q, D)` points from `(D - L) / 2` whatever the position, with no fraction. Where `S / 100 / dt` is
+  whole, L covers the screen exactly, for a full-screen window. Where it is not (a fraction of a
+  sample per pixel, or less than one: 125 MSa/s at 5 us/div with 10k, 50 MSa/s at 1 us/div with 1k), the window is
+  wider than the screen (7000 points from 1500; the whole record of 1000) and the host draws the screen from it, where
+  FPGA interpolation would otherwise apply (Sinc below one sample per pixel, linear for a fraction), which OOS does not
+  drive; Peak, High res and Average keep the windows of a whole number of samples per pixel. Sinc is 1 and linear
+  interpolation is 1:1. Select the smallest exact divisor c of q that also divides L and leaves `q/c <= 1000`. The
+  28-bit factor goes in `0x1170`/`0x1174`; bit 31 is set for `c > 1`. The transfer has `L/c` points per lane on a
+  nominal `dt * c` grid, with no further rounding or interpolation; the trigger is at `(-T0 - start x dt) / (dt x c)`
+  of it, which is `(5 S - T) / (dt x c)` where the window is the screen.
   `0x11f0`/`0x11f4` take that count rounded up to eight; the windows `0x1100`/`0x1104` take the **memory** length + 721 and + 593
   (K = 0), their starts `0x1108`/`0x110c` its start, the Sinc input lengths its length + 56;
 - the post-trigger points `ceil((D x dt + T0) / dt)` (a span of 0 taken as 1), the pre-trigger points the rest of D
@@ -518,7 +525,8 @@ armed: the acquisition, the horizontal words, the waveform gain, the mask unit o
 timers and the fine-trigger enable (the CPU makes a configuration pass for a horizontal change; the ADC
 channel mode is not applied again, the channel mask being unchanged), keeping the lane filter flags of the bandwidth on
 the board and the lane inversion flags the start set. The next capture starts at bank 0 (the frame cap changes with the
-depth). The nominal trigger index on the transfer grid is `(5 S - T) / (dt * c)`; it can be negative or beyond the
+depth). The nominal trigger index on the transfer grid is `(-T0 - start x dt) / (dt x c)`, the trigger's time from
+the window's first sample (`(5 S - T) / (dt x c)` where the window is the screen); it can be negative or beyond the
 last point. A compressed transfer describes a view, not native sample timing. The physical selection within each
 compression bin is not established.
 
@@ -609,9 +617,11 @@ limiting setting first. On one input alone, with the step's view of the whole li
 holds the offset to 1.0 V at 50 mV/div (2.0 V before), as does `:CHAN1:OFFS 5;:CHAN1:PROB 10`, where
 `:CHAN1:SCAL 1;:CHAN1:OFFS 5` keeps 5 V; `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V before); from
 2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
-record (`9.9999994E-02` before, and with the position last); `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` takes 1 us/div at 10k (1
-GSa/s), then 1k there, which 1 us/div does not cover, so the time base goes to the nearest covered one, 2 us/div, where
-the step's view went on downward to 200 ns/div (as `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` still does);
+record (`9.9999994E-02` before, and with the position last); `:TIM:MAIN:SCAL 1e-7;:ACQ:MDEP 1K` takes 100 ns/div at 10k
+first, which is not covered (4 GSa/s), so the time base goes to the nearest one covered at 10k below 1 GSa/s, 2 us/div,
+then 1k there, where the step's view took 100 ns/div at 1k (1 GSa/s); a time base and a depth whose record stock's rate
+gives no longer depend on their order: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both
+take 1 us/div at 1k and 50 MSa/s, (on an MHO984 on 2026-12-18 the first gave 2 us/div);
 `:ACQ:TYPE HRES;:ACQ:MDEP AUTO` keeps Auto, High res's Auto record (1M at 200 us/div), where the mode's entry took 1k
 before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). Several holds in one line each show their message in turn, the
 last one staying. A Single, its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
@@ -723,14 +733,17 @@ hand-over taken, not released, and ends with the failure cleanup as before.
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the configuration replaces the offset bypass with the interleave correction from the unit's
-stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); a positive whole number of samples per pixel
-(a substituted rate that leaves a fraction, as 125 MSa/s at 5 us/div with 10k, needs linear interpolation; fewer than
-one, Sinc interpolation); the record's span and AUTO's timeout within half the 2 s a capture may wait (so 20 ms/div at
-most; the Roll and Scan modes start at 50 and 200 ms/div); one read of the stream (4 MiB) for a capture's frames;
-the position within `trunc(D/2) * dt - dt` of the record centre. A screen that does not fit the record is refused.
-With 10k points that is 2 us/div
-to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
-20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
+stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); in Normal a window of whole samples per pixel
+that covers the screen, wider than it where the stock rate leaves a fraction of a sample per pixel or less than one
+(the FPGA can interpolate there, Sinc or linear; OOS transfers the samples and the host draws them);
+in Peak, High res and Average a whole number of samples per pixel over the screen; the record's span and AUTO's timeout
+within half the 2 s a capture may wait (so 20 ms/div at most; the Roll and Scan modes start at 50 and 200 ms/div);
+one read of the stream (4 MiB) for a capture's frames; the position within `trunc(D/2) * dt - dt` of the record centre.
+With 10k points that is 2 us/div to 20 ms/div, with 1k 200 ns/div to 20 ms/div, with 100k 20 us/div to 20 ms/div, with
+1M 200 us/div to 20 ms/div (one input also takes the 1 GSa/s cell below these). The windows wider than the screen
+(1k at 500 ns/div, 1 us/div and 5 us/div, 10k at 5 us/div, 100k at 50 us/div) are host-tested only: 1k at 1 us/div and
+5 us/div have the plan of 2 us/div and 10 us/div (no new FPGA words); the three at 125 MSa/s are new on the hardware
+until the unit check. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
 points, for that setting.
 
 The screen holds its position in binary32 seconds, and the owner takes it in whole samples of the view, so the hold of
