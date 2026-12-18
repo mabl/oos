@@ -134,7 +134,7 @@ class CardTargetLifetime(unittest.TestCase):
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
             self.invoke(self.install, "install", "--image", self.source, "--backup-dir", self.backups,
                         "--execute", "--arm")
-        self.assertIn("backup the stock fallback copy", stderr.getvalue())
+        self.assertIn("the start of backup is not a copy of the stock boot image", stderr.getvalue())
         self.assertEqual(str(error.exception), "OOS selection failed (exit 1); recovery is already written and verified")
         expected = first.copy()
         padded = self.bootimg.pad(data, self.install.SECTOR)
@@ -161,7 +161,8 @@ class CardTargetLifetime(unittest.TestCase):
         self.assert_card_result(first, second, mode="rb")
 
     def test_switch_dry_run_and_show_use_read_only_card(self):
-        first = self.fixture(b"A", recovery=b"ANDROID!", fallback=b"KRNL")
+        # backup holds the stock fallback copy: all of boot (switch.py oos refuses less)
+        first = self.fixture(b"A", recovery=b"ANDROID!", fallback=b"KRNL" + b"A" * (self.boot_size - 4))
         second = self.fixture(b"B")
         self.cards(first, second)
         for action, options in (("oos", ()), ("show", ("--execute",))):

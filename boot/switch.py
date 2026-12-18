@@ -10,7 +10,8 @@ It does NOT read the boot command in `misc` on a normal power-on (tested 2026-11
     switch.py show  TARGET
     switch.py oos   TARGET [--execute]     "KRNL" at the start of `boot` (LBA 122880) -> "OOSK"
     switch.py stock TARGET [--execute]     back to "KRNL"; also re-enables a disabled fallback copy in `backup` ("BAKK" -> "KRNL")
-`oos` refuses unless `recovery` holds an ANDROID! image and `backup` starts with a KRNL image (the stock fallback).
+`oos` refuses unless `recovery` holds an ANDROID! image and the start of `backup` holds a copy of the stock `boot` image
+(card-install.py --fallback-stock): without it a rejected OOS image would leave the loader nothing to start.
 """
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -20,11 +21,20 @@ from cardio import open_card, write_checked
 SECTOR = 512
 BOARD = boardconf.load()
 PARM_LBA, BOOT_LBA, RECOVERY_LBA, BACKUP_LBA = (int(BOARD[k]) for k in ("OOS_PARM_LBA", "OOS_BOOT_LBA", "OOS_RECOVERY_LBA", "OOS_BACKUP_LBA"))
+BOOT_SECTORS = int(BOARD["OOS_BOOT_SECTORS"])
 
 
 def rd(f, lba, n=1):
     f.seek(lba * SECTOR)
     return f.read(n * SECTOR)
+
+
+def fallback_is_copy(f):
+    """The start of `backup` holds `boot` as card-install.py --fallback-stock copies it: the whole partition, with
+    `KRNL` where `boot` may already have `OOSK`."""
+    boot, bak = rd(f, BOOT_LBA, BOOT_SECTORS), rd(f, BACKUP_LBA, BOOT_SECTORS)
+    return (len(boot) == len(bak) == BOOT_SECTORS * SECTOR and boot[:4] in (b"KRNL", b"OOSK") and bak[:4] == b"KRNL"
+            and bak[4:] == boot[4:])
 
 
 def select_boot(f, action, execute):
@@ -40,8 +50,14 @@ def select_boot(f, action, execute):
     want = b"OOSK" if action == "oos" else b"KRNL"
     if boot[:4] not in (b"KRNL", b"OOSK"):
         sys.exit("unexpected boot content, refusing")
-    if action == "oos" and (rec[:8] != b"ANDROID!" or bak[:4] != b"KRNL"):
-        sys.exit("refusing: recovery must hold the OOS image and backup the stock fallback copy")
+    if action == "oos" and rec[:8] != b"ANDROID!":
+        sys.exit("refusing: recovery must hold the OOS image")
+    if action == "oos":
+        if not fallback_is_copy(f):
+            sys.exit("refusing: the start of backup is not a copy of the stock boot image (the loader's fallback); "
+                     "inspect it (tools/sdcard-layout.py); card-install.py --fallback-stock makes the copy, "
+                     "into an empty backup only")
+        print("backup: copy of the stock boot image")
     fix_backup = action == "stock" and bak[:4] == b"BAKK"
     if boot[:4] == want and not fix_backup:
         print("already set")
