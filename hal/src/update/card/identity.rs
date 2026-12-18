@@ -24,7 +24,7 @@ fn check_with_images(file: &fs::File, images: bool) -> io::Result<()> {
             let number = meta.rdev();
             return controller(
                 Path::new(&format!("/sys/dev/block/{}:{}", libc::major(number), libc::minor(number))),
-                crate::target::ACTIVE.card_controller,
+                &super::card_controller(),
             );
         }
     }

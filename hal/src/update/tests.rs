@@ -1268,6 +1268,15 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     other.try_lock().expect("the save finished and the caller released the lock");
 }
 
+#[test]
+fn the_board_file_names_the_boot_backend() {
+    assert_eq!(Backend::parse(""), Backend::StockRecovery);
+    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=stock-recovery\n"), Backend::StockRecovery);
+    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=\"uboot\"\n"), Backend::Uboot);
+    // the last line wins: a generated setting appended to the family's file
+    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=stock-recovery\nOOS_BOOT_BACKEND=uboot\n"), Backend::Uboot);
+}
+
 /// What the next power-on starts: on the stock card its boot magic says, a card of our own always starts OOS and has no
 /// `boot` to read. Break it catches: a card of our own judged by the bytes at the stock card's `boot` (the kexec
 /// install that then refused its restart as "OOS is not armed").
@@ -1286,6 +1295,14 @@ fn a_card_of_our_own_always_starts_oos() {
         assert_eq!(c.starts_oos(), Ok(true));
     }
     assert!(Backend::StockRecovery.has_stock() && !Backend::Uboot.has_stock());
+}
+
+#[test]
+fn the_board_file_may_name_another_card_controller() {
+    let family = crate::target::ACTIVE.card_controller;
+    assert_eq!(card_controller_of(""), family);
+    assert_eq!(card_controller_of("OOS_CARD_CONTROLLER=\n"), family);
+    assert_eq!(card_controller_of(&format!("OOS_CARD_CONTROLLER={}\nOOS_CARD_CONTROLLER=pci\n", family)), "pci");
 }
 
 /// A GPT as `sgdisk` writes it for a card of our own (header at LBA 1, 128 entries of 128 bytes from LBA 2, usable

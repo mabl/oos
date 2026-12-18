@@ -146,7 +146,7 @@ fn try_open_card(a: &Args, write: bool) -> Result<Card, String> {
 fn stock_card() -> Option<String> {
     ["mmcblk0", "mmcblk1"].iter().find_map(|n| {
         let dev = std::fs::canonicalize(format!("/sys/block/{}/device", n)).ok()?;
-        dev.to_string_lossy().contains(oos_hal::target::ACTIVE.card_controller).then(|| format!("/dev/block/{}", n))
+        dev.to_string_lossy().contains(&card::card_controller()).then(|| format!("/dev/block/{}", n))
     })
 }
 
@@ -167,7 +167,7 @@ fn gel_install(a: &Args) {
         .val("--card")
         .map(str::to_string)
         .or_else(stock_card)
-        .unwrap_or_else(|| die(&format!("no SD card on {}", oos_hal::target::ACTIVE.card_controller)));
+        .unwrap_or_else(|| die(&format!("no SD card on {}", card::card_controller())));
     out!("card {}", path);
     let vendor = std::fs::read(a.val("--vendor").unwrap_or("/rigol/data/vendor.bin")).ok();
     let mut c = Card::open(Path::new(&path), opt.execute).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
