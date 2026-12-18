@@ -49,6 +49,8 @@ enum Power {
     HandedOver,
     ShutdownRequested,
     ShutdownFailed,
+    /// Retired in order: the supplies stay on for the separate power-off operation.
+    LeftOn,
 }
 
 /// Exclusive owner of an own acquisition. The register snapshot does not confer write access.
@@ -339,6 +341,33 @@ impl Session {
         )
     }
 
+    /// Orderly end without a supply request, with the lock still held: the stop sequence when an acquisition is
+    /// configured, then no further command. The supplies stay on; switching them off is the separate power-off
+    /// operation's. The stop is requested, not a drain or a physical fence. Refused when the session already has a
+    /// power disposition.
+    pub fn retire(&mut self, io: &mut impl Io) -> Result<&'static str, &'static str> {
+        match self.power {
+            Power::CleanupRequired => {}
+            Power::BeforeSupplyRequest => {
+                self.phase = Phase::Invalid;
+                return Ok("nothing was switched on");
+            }
+            Power::HandedOver => return Err("the board's cleanup was handed over"),
+            Power::ShutdownRequested | Power::ShutdownFailed | Power::LeftOn => {
+                return Err("this session already has a power disposition")
+            }
+        }
+        let stopped = if self.view.is_some() {
+            self.stop(io);
+            "the stop sequence was requested"
+        } else {
+            "no acquisition was configured"
+        };
+        self.phase = Phase::Invalid;
+        self.power = Power::LeftOn;
+        Ok(stopped)
+    }
+
     /// Startup releases its I/O handles after the stop and before the power-off delay.
     pub fn shutdown_releasing<I: Io>(
         &mut self,
@@ -366,6 +395,7 @@ impl Session {
             Power::HandedOver => return Err("the board's cleanup was handed over".into()),
             Power::ShutdownRequested => return Err("the supplies already received a shutdown request".into()),
             Power::ShutdownFailed => return Err("an earlier request to shut the supplies down failed".into()),
+            Power::LeftOn => return Err("the session was retired with the supplies left on".into()),
         }
         if self.view.is_some() {
             stop(self);

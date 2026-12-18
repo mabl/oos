@@ -328,15 +328,35 @@ yet known why. Take 10k points or more meanwhile.
 
 **What it covers:** hardware code 3 only, 1 MOhm Normal acquisition at rates up to 500 MSa/s.
 `--channel LIST` accepts one to four comma-separated channels in ascending order, with no
-duplicates. Without it, a manual or enabled boot start uses the saved setup's restored analog
-channel set and edge source. A saved source outside that set is refused. No cold
-power-on selection has been established; without a saved setup, OOS falls back to CH1 alone.
-With an explicit list, the lowest selected input is the initial source. Any selected input
+duplicates. Without it, a manual or enabled boot start uses the saved setup's analog
+channel set and edge source. The screen publishes them beside the setup in
+`/tmp/oos-mho-selection`, with the SHA-256 of the setup it read, whenever it restores or saves the
+setup, and at boot before it starts. The start takes them only for the setup as it then is.
+`oos-mho-live` starts with the selection its `--check` took (the line `SELECTION: LIST SOURCE`).
+Each of these is refused, never replaced by another selection: a source that is off or not analog,
+an input's `on`, the source or a non-analog source line the setup does not give validly, an
+input the model does not have (CH3 or CH4 on a 2-channel model), and a selection not yet
+published or published for another setup. Under the stock system a source that is off still
+triggers: upstream's `oos-mho` branch records this as seen on an MHO934 (commit 2bc3131e of
+2026-12-15, issue #1185, in its docs/protocols/mho-acquisition.md); OOS's own start does not
+take such a source. Other setup lines that this build cannot take do not matter here. No stock
+cold power-on selection has been established; without a saved setup, OOS falls back to CH1 alone.
+With an explicit list, the lowest selected input is the initial source;
+the list must name inputs the model has. Any selected input
 can trigger after startup. All inputs in the frame share the time base but have their own
 scale (1 mV/div to 10 V/div), offset, coupling (DC, AC, GND) and 20 MHz limit. The unextended
 Normal depth caps are 100M with one input, 50M per input with two and 25M per input with
 three or four. Other [time base and read limits](protocols/mho-acquisition.md) also apply.
 Change the mask by starting again: the screen restores live mask changes with a toast.
+The screen first takes the hand-over's inputs and settings. The owner waits for that step before arming
+any input or group, including for Single.
+
+At 1 GSa/s (one input, Normal, an edge trigger) every input acquires with the 20 MHz limit: the channel cards, the
+menu and `:CHANnel<n>:BWLimit?` show 20 MHz. The offset and the trigger level are checked against the 20 MHz limits.
+The limit each input asked for, inactive inputs included, stays its setting: a saved setup keeps it, and it applies
+again below 1 GSa/s. A limit picked at 1 GSa/s, 20 MHz too, is kept for afterwards. A wider request is named when
+1 GSa/s starts, not again after a recall during it; an auto set-up that ends at 1 GSa/s is held before its setting is
+published.
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).
@@ -368,8 +388,29 @@ After an own start dies without a result, `oos-mho-live` calls `oos-fpgad mho-st
 This command requires the board lock but not a saved input selection. It accepts no acquisition options
 and performs no release without `--yes`.
 
+`oos-mho-live off`, like any other orderly exit of oos-ui, stops the own acquisition and releases its hand-over, but
+leaves the ADCs' and front ends' supplies on: System info says so under "released". An oos-ui started again after it
+with `--mho-own` takes nothing and switches nothing. A power-off or restart from the menu
+does the same before the command to the panel's MCU. Switch the supplies off with
+`oos-fpgad mho-start --own --power-off --yes` or a power-off
+([protocols/mho-acquisition.md](protocols/mho-acquisition.md), "An orderly exit"). Not yet verified on hardware.
+
+A start by hand refuses while `/tmp/oos-ui.off` keeps the screen stopped. Before `oos-mho-live` can switch the
+board off or start another acquisition, the screen on the board must let go of it,
+through rcS's supervisor of oos-ui, `oos-ui-loop`. An oos-ui with `--mho-own` must leave a confirmed release: the
+hand-over holds this boot's release record, and the supervisor saw both the launch that the record names and
+the current own screen exit with status 0. An oos-ui with `--hw` alone takes no board and only has to end. Each step
+that waits
+(the supervisor's launch lock, the end of oos-ui) gives up after 30 s with its reason. A release that is not
+confirmed leaves `/tmp/oos-mho-release.unresolved` with the reason, and every later `oos-mho-live` refuses with it
+until the unit starts again; nothing in it switches a supply. An oos-ui that the supervisor did not launch, or
+records that cannot be read, make the state unknown: `oos-mho-live` then changes nothing
+([protocols/mho-acquisition.md](protocols/mho-acquisition.md), "The caller's confirmation"). Not yet verified on
+hardware.
+
 The diagnostic `oos-fpgad bringup --until first-frame` tests one input with the probe compensation signal.
-Use `--channel N` to select it; otherwise it uses the restored trigger input or the CH1 fallback.
+Use `--channel N` to select an input the model has; otherwise it uses the saved setup's trigger input, as the own
+start takes it, or the CH1 fallback.
 
 The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
 FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). If the

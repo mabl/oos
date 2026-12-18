@@ -204,6 +204,8 @@ fn run_start(args: &[String]) -> i32 {
         v.rate
     );
     if args.iter().any(|a| a == "--check") {
+        // the selection this check took, for `oos-mho-live` to start with (`start_inputs::text`)
+        print!("SELECTION: {}", start_inputs::text(shape));
         if v.rate == ff::SINGLE_HIGH_RATE {
             println!("mho-start: 1 GSa/s uses the analogue 20 MHz limit and refuses an invalid Stray file");
         }
@@ -263,7 +265,7 @@ fn selection(args: &[String]) -> Result<ff::AcquisitionShape, String> {
     }
     let trigger = super::opt(args, "--trigger-channel").map(start_inputs::channel).transpose()?;
     if let Some(list) = super::opt(args, "--channel") {
-        start_inputs::explicit(list, trigger)
+        start_inputs::explicit(list, trigger).and_then(start_inputs::on_unit)
     } else if trigger.is_some() {
         Err("--trigger-channel requires --channel".into())
     } else {
@@ -558,10 +560,12 @@ mod tests {
             }
         }
 
+        // every saved selection the start refuses: none the start takes, a stale or missing record, CH3 on a
+        // 2-channel model
         for saved in [
-            start_inputs::restored("none"),
-            start_inputs::restored("2 4"),
+            Err::<(), String>("the saved setup has no supported analog selection".into()),
             Err("the saved setup's selection is not ready".into()),
+            start_inputs::fitted(start_inputs::explicit("3", None).unwrap(), 2).map(drop),
         ] {
             let trace = RefCell::new(Vec::new());
             let run = |argv: Vec<String>, lock: bool| {

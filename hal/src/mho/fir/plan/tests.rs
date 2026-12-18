@@ -63,12 +63,30 @@ fn all_masks_and_sources_keep_settings_and_use_physical_order() {
             };
             assert_eq!(plan.bank_owners(), expected.map(Some));
             check_trace(&plan, TapBasis::OosCandidate);
+
+            // Wider rates have no OOS candidates yet: the first upload refuses the whole trace.
+            for rate in [2 * G1, 4 * G1] {
+                let fast = settings(mask, ch, rate, [Limit250, Full, Limit250, Full]);
+                if rate > fast.shape.lane_mode().max_rate() {
+                    assert_eq!(NormalPlan::new(fast, PairPhase::First), Err(Error::Reference(Ch1, Hold::LaneLayout)));
+                    continue;
+                }
+                let plan = NormalPlan::new(fast, PairPhase::First).unwrap();
+                let first = plan.input(ordered[0]).second_pass.unwrap();
+                assert_eq!(
+                    plan.simulate(TapBasis::OosCandidate),
+                    Err(Error::MissingTaps(first, TapBasis::OosCandidate))
+                );
+            }
         }
     }
 }
 
 fn check_trace(plan: &NormalPlan, basis: TapBasis) {
     let trace = plan.simulate(basis).unwrap();
+    if basis == TapBasis::OosCandidate {
+        crate::mho::first_frame::fir::check_writes(&trace);
+    }
     let mut trace = trace.into_iter();
     for (input, action) in CHANNELS.into_iter().zip(plan.actions()) {
         match action {

@@ -539,8 +539,9 @@ impl Ui {
     pub(super) fn card_sub(&self, c: usize) -> String {
         let ch = &self.m.ch[c];
         let mut sub = vec![ch.coupling.name().to_string(), format!("{}\u{d7}", ch.probe)];
-        if ch.bw != 0 && ch.bw != BW_FULL {
-            sub.push(format!("BW {}", BWS[ch.bw].0));
+        let bw = self.m.effective_bw(c);
+        if bw != 0 && bw != BW_FULL {
+            sub.push(format!("BW {}", BWS[bw].0));
         }
         if ch.invert {
             sub.push("Inv".into());

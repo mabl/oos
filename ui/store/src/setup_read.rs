@@ -754,26 +754,34 @@ fn set_more(m: &mut Model, k: &str, v: &str) -> Result<bool, String> {
 /// this one, a value out of range) is left out and named in the list, the rest of the setup stands. A decoder whose
 /// protocol is not in this build is switched off, its other settings kept. For recalling a setup and the restart.
 pub fn parse_setup_lenient(text: &str, r: &dyn Registries) -> (Model, Vec<String>) {
+    let (m, bad) = parse_setup_keyed(text, r);
+    (m, bad.into_iter().map(|(_, e)| e).collect())
+}
+
+/// `parse_setup_lenient` with the key of each line left out beside its reason; a line without `=` is named by its
+/// first word, so that a caller can tell which settings the file did not give.
+pub fn parse_setup_keyed(text: &str, r: &dyn Registries) -> (Model, Vec<(String, String)>) {
     let mut bad = Vec::new();
     let m = parse_lines(text, &mut bad, r);
     (m, bad)
 }
 
-fn parse_lines(text: &str, bad: &mut Vec<String>, r: &dyn Registries) -> Model {
+fn parse_lines(text: &str, bad: &mut Vec<(String, String)>, r: &dyn Registries) -> Model {
     let mut m = Model::default();
     let mut proto_missing = false;
     for (ln, line) in text.lines().enumerate() {
         let (k, v) = match key_value(line) {
             None => continue,
             Some(Ok(kv)) => kv,
-            Some(Err(_)) => {
-                bad.push(format!("line {}: no '='", ln + 1));
+            Some(Err(line)) => {
+                let word = line.split_whitespace().next().unwrap_or_default();
+                bad.push((word.to_string(), format!("line {}: no '='", ln + 1)));
                 continue;
             }
         };
         if let Err(e) = set(&mut m, k, v, r) {
             proto_missing |= k == "dec_proto";
-            bad.push(format!("line {}: {}: {}", ln + 1, k, e));
+            bad.push((k.to_string(), format!("line {}: {}: {}", ln + 1, k, e)));
         }
     }
     if proto_missing {

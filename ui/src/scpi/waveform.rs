@@ -34,7 +34,7 @@ impl Scpi {
     pub(super) fn wave_len(&self, ui: &Ui) -> u64 {
         #[cfg(oos_board = "mho")]
         if let Some((_, record)) = self.mho_raw(ui) {
-            return record.map_or(0, |r| u64::from(r.depth));
+            return record.map_or(0, |r| u64::from(r.depth()));
         }
         match self.wav_src {
             WaveId::Ch(c) => ui.channel_points(c, self.wave_memory(ui)) as u64,
@@ -61,7 +61,7 @@ impl Scpi {
         match self.wav_src {
             WaveId::Ch(c) => {
                 #[cfg(oos_board = "mho")]
-                if let Some(scale) = self.mho_raw(ui).and_then(|(_, r)| r?.scale[c]) {
+                if let Some(scale) = ui.mho_raw_scale(c).filter(|_| self.wave_memory(ui)) {
                     return scale;
                 }
                 let ch = &ui.m.ch[c];
@@ -115,7 +115,7 @@ impl Scpi {
     fn channel_origin(&self, ui: &Ui, c: usize) -> (f64, f64) {
         #[cfg(oos_board = "mho")]
         if let Some((_, record)) = self.mho_raw(ui) {
-            return record.map_or((0.0, 0.0), |r| (r.dt, r.t0));
+            return record.map_or((0.0, 0.0), |r| (r.dt(), ui.mho_raw_t0(&r)));
         }
         ui.channel_origin(c, self.wave_memory(ui)).unwrap_or((0.0, 0.0))
     }
@@ -127,11 +127,11 @@ impl Scpi {
         let r = record.ok_or("no stopped deep record for the selected channel")?;
         let first = u32::try_from(self.wav_start.max(1) - 1).map_err(|_| "waveform start is outside the record")?;
         let end = if self.wav_stop == 0 {
-            r.depth
+            r.depth()
         } else {
             u32::try_from(self.wav_stop).map_err(|_| "waveform stop is outside the record")?
         };
-        oos_hal::mho::first_frame::check_retained_page_for(r.depth, r.shape, &(first..end))?;
+        oos_hal::mho::first_frame::check_retained_page_for(r.depth(), r.shape, &(first..end))?;
         crate::board::mho::retained::read(shared, r.seq, c, first..end)
     }
 

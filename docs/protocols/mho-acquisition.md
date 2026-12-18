@@ -540,6 +540,125 @@ The startup session owes cleanup from the first supply attempt until it publishe
 front-end or gear write retires the session. Failure cleanup requests a stop when the configured mapping is
 available, attempts both ADC and front-end supply requests and reports failures along with the original error.
 
+**The request and its generation.** The screen publishes its request after the settings are held to what the own
+path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A
+stored-reference or SIM session takes no live record and keeps the own path held. The screen and the owner derive
+the effective request from it with one function: the settings the owner would apply (the edge slope not for a pulse
+trigger), the sweep, the Single stamp, the Average clear and the position in whole samples of the requested view. At
+2 us/div and 1k points (20 ns a sample), -4.009 us is the same request as -4 us, so a waiting capture keeps waiting,
+and -4.02 us is a new one. A settings edit (from the menu or the remote session) during a Single is compared the same
+way, against the request published for that Single: one that leaves the effective request as it is (such a position,
+or 20 MHz or Full picked while the 1 GSa/s hold acquires every input at 20 MHz) keeps the Single, its stamp, its
+generation and its `*OPC?`, and a capture waiting, in its read or queued completes it; a claimed counted Average
+Single keeps its shot. A real change starts the Single again with a new receipt, as does a new trigger source (also
+one the step puts back to the own path's input) or a change of the segments or of a zone (below), whatever the owner
+is asked; a command's change of these is compared at the command, so an `*OPC?` after it waits for the new Single,
+and a change back before the next step leaves the old capture out too. A claimed counted Average Single is cancelled
+by a real change. Only the Single the last step armed is kept: a Single given again (also in the same line as the
+edit), one left and entered again before the next step (`:RUN` and a setup key that sets Single), and a running Single
+the live screen gets back from a reference or SIM session are new Singles with their own receipts. An edit while such
+an arm waits for its step, also the step's own correction of a setting the own path does not take, is part of that
+arm: no second receipt or stamp.
+Each change of the effective request, each release of STOP (also with the settings
+unchanged) and CLEAR advance a generation and remove the queued frames of the old one. The owner arms with the
+generation of its request and checks it again in the lock that publishes each frame of a capture, including each
+frame of a batch and the stopped record behind the last; a frame of an older generation is not published, the rest
+of its batch neither, and the owner stops the capture and arms anew. A Single counts as taken only in the generation
+of its frame. The rate and depth of the latest frame count only while its generation is current; the frame itself
+stays, as does the trace drawn last. STOP itself is no new generation: an edge capture read while STOP stays held is
+published for its final request, while a pulse or Average capture read across it is not, as before. A held owner
+answers a final-frame request and withdraws the request only if the hold and the final request it saw before a
+stopped page read are still current after it.
+
+**An explicit STOP with nothing shown.** A screen started in STOP takes its first record. An explicit STOP (the
+RUN/STOP key or `:STOP`) given while the own path shows no record is a different case: at the command the screen
+holds the owner, raises the final request and advances the generation. A capture waiting for its trigger is stopped.
+A capture in its read is not published, and frames already queued are dropped. No stopped record is kept. A FORCE
+still queued is withdrawn, also one given from STOP just before (`:TFORce;:STOP`). An auto set-up under way is
+cancelled: the set-up from before it comes back, stopped, and its receipt is cancelled. The screen takes no first
+record until a live RUN, SINGLE or FORCE; a reference or SIM session played meanwhile does not end it, so the live
+screen it returns to is still held. The STOP is complete only when a held pass of the owner has answered that final
+request. Unlike the edge capture above, a capture read across this STOP is never published. Without that answer
+within 3 s the STOP's `*OPC?` is cancelled, not completed, and a late answer does not complete it. A STOP repeated
+while one waits keeps its request and its deadline; a STOP after the wait ended, answered or not, is a new request with
+a new receipt. The RUN that ends the STOP raises the final request again, also when the screen took STOP and RUN
+between two of its steps, so that the next STOP is never answered by the acknowledgement of this one. A counted
+Average Single claimed by the owner keeps its own cancellation. A STOP with a record on the screen is unchanged.
+
+**A Single's candidates.** An ordinary Single (Edge, Pulse, uncounted Average) takes one frame per capture, a
+candidate; the screen accepts it, or rejects it on a software zone trigger, or keeps it as one segment of several.
+The owner publishes one candidate and then holds. Only when the screen has consumed that candidate and the Single
+goes on does the screen ask for the next trial of the same stamp; a trial is no new request, so the generation, the
+stamp and the remote receipt stay those of the Single. The Single ends at the accepted candidate (or the last
+segment); nothing is captured after it, and the stopped record is the final candidate's. A STOP the screen has seen
+withdraws an asked-for trial. The owner checks the hold and the trial again in the lock in which it arms, after its
+look at the request: a STOP that came in between arms nothing and leaves the stopped record of the accepted candidate
+in place. A new Single (pressed while running or after a STOP the screen did not see) has a new stamp and receipt,
+cancels the old receipt, and starts a fresh set of segments: no record of the old Single counts. A change of the
+segments or of a zone while the Single runs, also from the panel (the segment picker, a zone drawn or cleared), is a
+settings edit of the Single, with the same effect. A counted Average Single is never repeated by a trial; it claims no
+zone trigger and takes no segments.
+
+**The owner's lifecycle.** oos-ui knows from its launch with `--mho-own` that the own path drives the board, but the
+owner is *starting* until it holds the board lock, has taken and checked the hand-over and has opened its I/O; only
+then is it *ready*. A refused lock ends it without board I/O, without removing the hand-over and without a supply
+request: those belong to the lock's holder. A failure ends it too, startup or runtime. In both cases one lock of the
+shared state withdraws everything the screen could still take: the queued frames, the rate and depth of the latest
+frame, the stopped record, a page waiting for it, the Average progress and the request; the generation advances. A
+capture or page read in flight is then not published: a page answers that the acquisition has ended. The final-frame
+request of a STOP is not answered. The screen checks the owner again where it accepts a frame it took out before:
+on the record path before it keeps a record, on the fast path before it draws, so a frame converted while the owner
+ended is neither kept nor drawn and completes nothing. The live screen goes to STOP and confirms nothing asked of the
+owner: a pending Single, including a counted Average Single, and a STOP waiting for its final frame are reported
+cancelled to `*OPC?`, an auto set-up ends cancelled with the set-up from before it, and a later live RUN or Single
+arms nothing. The records the screen accepted before stay; a stored-reference or SIM session runs on.
+
+**An orderly exit.** oos-ui takes SIGTERM (as `oos-mho-live off` sends it) and SIGINT before it starts the owner's
+thread, and every loop of it ends on them. Before oos-ui exits (such a signal, a quit, the memory recovery's exit, the
+end of a script or of `--serve`, a display or GPU error) and before it sends the panel's MCU a power-off or restart,
+it ends the owner in order: under the shared lock it withdraws as above and asks the owner to end, which also ends a
+wait at the gate. With no shared lock held it joins the owner's thread, and only then reads the owner's
+acknowledgement. The owner, still holding the board lock, requests the stop sequence when an acquisition is configured
+and replaces the hand-over with the record of its release. It makes no supply request: the ADCs' and front ends'
+supplies stay on until `oos-fpgad mho-start --own --power-off --yes` or a power-off, both of which remove the record,
+as a new start does. The board lock goes with the thread. The stop is requested; nothing here shows that the board
+has drained. The outcome is the RESULT line in `/tmp/oos-mho-start.result`, which System info shows as released, not
+failed, and oos-ui's log line. A release is reported, and oos-ui exits with success, only when the stop, the record
+and the RESULT line succeeded. An owner that failed before reports that failure; a refused stop, a record or RESULT
+line not written, and a thread that ended without acknowledging or that panicked are reported as not confirmed, and
+oos-ui then never exits with status 0. A failure the owner meets before it sees the request keeps the failure cleanup
+with both supply requests.
+
+**The caller's confirmation.** rcS runs oos-ui under `oos-ui-loop`, its parent, which alone knows which oos-ui it
+launched and how that one ended. Under its launch lock (`/tmp/oos-ui.launch.lock`) it reads `/tmp/oos-ui.args`,
+launches oos-ui with the launch's generation (a count of the boot) in `OOS_UI_GENERATION`, and publishes
+`GENERATION PID ARGS` in `/tmp/oos-ui.launch`; it then lets the lock go and waits. It holds `/tmp/oos-ui.run.lock`
+from the launch until it has appended `GENERATION PID STATUS`, the status from its wait, to `/tmp/oos-ui.ended`.
+The crash ledger can use `/tmp/oos-ui.exits` when `/oos` is not writable. Its entries cannot confirm a release.
+oos-ui inherits neither lock. The release record names the generation as well as the process
+(`handover::release`). `oos-mho-live` takes the launch lock (at most 30 s), so nothing launches while it changes the
+screen, and reads who runs: a record that is not a small regular file, or an oos-ui process other than the running
+launch, is an unknown state, and nothing changes. With the launch of an own screen it first writes
+`/tmp/oos-mho-release.unresolved`, then the demo's arguments, sends SIGTERM to that launch's process and waits for
+the run lock (at most 30 s). The release is confirmed only when the hand-over is this boot's release record and the
+supervisor saw both the launch the record names and the current own screen exit with status 0. Only then is the
+marker removed. An oos-ui started again
+after an earlier release takes nothing and never confirms anything itself: the record still names the launch that
+released. A record and then another status or a kill, no end, a failed wait, a signal that cannot be sent or no
+such record leave the marker with the reason; every later `oos-mho-live` refuses with it until the unit starts
+again. An oos-ui with `--hw` alone takes no board (it starts no acquisition without `--mho-own`); it only has to end
+the same way. To put a screen on
+the board, `oos-mho-live` writes the arguments under the launch lock and ends only a running launch that is not on
+the board. A start by hand checks `/tmp/oos-ui.off` before starting and again under the launch lock before
+hand-over. A stop after that check can leave the arguments in place without a launch. A stop after the launch's
+last check, just before `exec`, can still let that one screen start.
+
+**Started again after an orderly exit.** rcS starts oos-ui again with the same arguments, also `--mho-own` after a
+quit, the memory recovery's exit or a SIGTERM sent to oos-ui itself. That owner takes the board lock, finds the record
+of this boot's release and ends at once: nothing taken, no board I/O, the record left as it is, no supply request.
+The board is not reused automatically; the live screen stays in STOP. An oos-ui started again after a crash finds the
+hand-over taken, not released, and ends with the failure cleanup as before.
+
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to
 500 MSa/s (above, the configuration replaces the offset bypass with the interleave correction from the unit's
@@ -554,6 +673,12 @@ to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us
 points, for that setting.
 
 **Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.
+A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the
+depth, compression 1) and holds samples, not Peak pairs. Each frame carries its capture scale and offset at the probe
+tip, so a whole record stays readable after another arm reuses its slot. For every other Normal view and every Peak
+view the owner keeps the accepted slot, view and input settings (G-ACQ-56). Average and HighRes keep no slot:
+playback of their windows is not covered. The session checks the capture's view before playback. The owner converts
+the codes with the capture's settings and clears the busy flag before replying, so the next page can follow at once.
 The acquisition thread replays only the accepted slot and only when it still backs the stopped picture. It sets an
 eight-point-aligned main window inside the record, disables compression and requests exactly one framed read with at
 most one million aggregate words (2,000,016 bytes including the prefix). It then stops playback and restores the
@@ -1027,7 +1152,10 @@ simulation. The 20 MHz companion uses the same adjacent mean for either
 basis. The FIR envelope check accepts neither filtered output nor 50 Ω
 operation; it allows only current 1 MΩ bypass requests, with all four
 explicitly at 20 MHz above 500 MSa/s and only one sampled input at 1 GSa/s.
-Neither the plan nor the envelope check is called by the acquisition path.
+The acquisition path calls neither the plan nor the envelope check. Its
+HighRes and bypass writer runs the plan's loader and request order, one
+profile for every input from the first pair phase. Host tests write the
+plan's candidate traces through that writer onto a mock bus.
 
 ## 6. Measurements
 

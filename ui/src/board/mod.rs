@@ -221,6 +221,11 @@ pub trait Board: Sync + 'static {
     fn start_failure(&self) -> Option<String> {
         None
     }
+    /// what the last orderly release of the acquisition board left (System info): not a failure; None when the last
+    /// result is no such release
+    fn start_release(&self) -> Option<String> {
+        None
+    }
     /// the warnings of the last start of the acquisition board (System info), whether or not it failed
     fn start_warnings(&self) -> Vec<String> {
         Vec::new()
@@ -361,6 +366,10 @@ pub struct Frame {
     /// (trigger.md 7), so the software edge trigger looks only near it (`wave::trig_near_only`). False on a decimated
     /// read and wherever no record of the ADC stands behind the frame (roll, scan, demo, replay, capture memory)
     pub full_rate: bool,
+    /// Scale and offset at the probe tip when the own path converted each input to volts. A frame can outlive
+    /// both its capture slot and the settings it was taken with.
+    #[cfg(oos_board = "mho")]
+    pub own_scale: [Option<(f64, f64)>; NCH],
 }
 
 impl Frame {

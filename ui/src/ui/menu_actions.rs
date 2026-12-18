@@ -776,7 +776,7 @@ impl Ui {
         self.m.order_trigger_levels();
         self.cancel_bus_candidate(true);
         if !explicit_single && self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
-            self.single_settings_edited();
+            self.single_request_edited(true);
         }
         if self.m.run == RunState::Run {
             self.dirty_map = true;
@@ -786,9 +786,25 @@ impl Ui {
         }
     }
 
+    /// A settings edit of the running Single that also changes what qualifies its candidates (the trigger source, the
+    /// segments, the zones): a new Single whatever the owner is asked.
     pub(super) fn single_settings_edited(&mut self) {
+        self.single_request_edited(false);
+    }
+
+    /// A settings edit of the running Single. On the MHO's own path an arm whose receipt waits for the next step takes
+    /// the edit with it (also a correction of `Board::hold_to` in that step), and an edit that leaves the owner's
+    /// effective request of the current Single as it is (`effective`, `mho_single_current`,
+    /// `Source::mho_single_edit`) keeps the Single and its receipt.
+    fn single_request_edited(&mut self, effective: bool) {
+        #[cfg(not(oos_board = "mho"))]
+        let _ = effective;
         #[cfg(oos_board = "mho")]
-        match self.src.mho_single_edit(&self.m, self.ops.single_before_step) {
+        if self.ops.single_before_step && self.src.mho_own() {
+            return;
+        }
+        #[cfg(oos_board = "mho")]
+        match self.src.mho_single_edit(&self.m, effective && self.mho_single_current()) {
             crate::wave::SingleEdit::Ordinary => {}
             crate::wave::SingleEdit::Keep => return,
             crate::wave::SingleEdit::Cancelled => {

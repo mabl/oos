@@ -78,9 +78,15 @@ impl Scpi {
         }
         // a value `model_cmd` refused queued its error and set nothing, so nothing is marked changed
         let errors = self.error_serial;
+        #[cfg(oos_board = "mho")]
+        let was_running = ui.m.run == RunState::Run;
         let r = self.model_cmd(&mut ui.m, &ui.src, &nodes, query, arg);
         if let Some(resp) = r {
             if !query && self.error_serial == errors {
+                #[cfg(oos_board = "mho")]
+                if nodes.len() == 1 && kw(nodes[0], "STOP") {
+                    ui.own_stop(was_running);
+                }
                 #[cfg(any(target_os = "linux", test))]
                 if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) && ui.m.run == RunState::Run {
                     ui.memory_run_requested();

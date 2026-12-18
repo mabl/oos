@@ -59,7 +59,7 @@ Stored Run searches successive qualifying windows through the immutable record a
 
 ### Operation completion
 
-`*OPC?` fences the finite operation current at the barrier: Autoset, a submitted SIM generation, an armed Single, and a STOP of the hardware until its record is in place (the thread holds and its last record is taken; at most 3 s). After `:STOP` and `*OPC?` the preamble and the data describe the same record (#24). Continuous Run and background measurement/Math/decode/Eye calculations are not drained by OPC. Use their readiness/value interfaces separately. Operation completion is not a statement that a result is valid; inspect the error queue and trigger status.
+`*OPC?` fences the finite operation current at the barrier: Autoset, a submitted SIM generation, an armed Single, and a STOP of the hardware until its record is in place (the thread holds and its last record is taken; at most 3 s). After `:STOP` and `*OPC?` the preamble and the data describe the same record (#24). On the MHO900 own path a STOP with nothing on the screen takes no record: `*OPC?` answers once the acquisition thread has confirmed that it holds, and is cancelled (-410) when it has not within 3 s. Such a STOP also cancels an Autoset under way (its own `*OPC?` is cancelled), and a STOP after the 3 s is a new operation. On the same path a settings command during a Single that leaves what the acquisition thread takes as it is (a position within the same sample, a bandwidth limit the 1 GSa/s hold keeps at 20 MHz) keeps the Single and its `*OPC?`; a real change arms it again and cancels the `*OPC?` taken before ([MHO900 acquisition](protocols/mho-acquisition.md)). Continuous Run and background measurement/Math/decode/Eye calculations are not drained by OPC. Use their readiness/value interfaces separately. Operation completion is not a statement that a result is valid; inspect the error queue and trigger status.
 
 Raw TCP and HiSLIP retain a bounded per-client continuation while waiting, allowing UI progress and other clients. Commands after the barrier execute after it completes; earlier writes are not repeated. A Single with no matching event can wait indefinitely, so choose a client timeout appropriate to the test. Cancellation/rearming invalidates the old operation rather than silently waiting on a newer arm. See the interpreter's cancellation errors in `:SYST:ERR?`.
 
@@ -125,7 +125,7 @@ written by hand.
 | Command | Takes | Setup key | Channel menu | What it does |
 | --- | --- | --- | --- | --- |
 | `:CHANnel<n>:DISPlay[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `ch<n>.on` | Display | Shows the channel. The menu switches on only the inputs the model has. |
-| `:CHANnel<n>:BWLimit[?]` | `OFF|20M|AUTO` or a supported filter name | `ch<n>.bw` | Bandwidth | The channel's bandwidth limit. OOS filtering extends stock choices. |
+| `:CHANnel<n>:BWLimit[?]` | `OFF|20M|AUTO` or a supported filter name | `ch<n>.bw` | Bandwidth | The channel's bandwidth limit. OOS filtering extends stock choices. While the board holds every input at 20 MHz (MHO900 at 1 GSa/s) the query answers 20M and a setting is kept for afterwards. |
 | `:CHANnel<n>:INVert[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `ch<n>.invert` | Invert | Inverts the channel. |
 | `:CHANnel<n>:VERNier[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `fine_v` | Fine scale | Fine vertical control, one switch for every channel: the scale steps through the rows of the calibration instead of 1-2-5. Off keeps a fine scale until the next coarse step. |
 | `:CHANnel<n>:UNITs[?]` | `VOLTage`, `AMPere`, `WATT`, `UNKNown` | `ch<n>.unit` | Unit | Supported channel unit. Use the configured unit when interpreting cursor/readout values. |
@@ -233,10 +233,23 @@ BYTE uses unsigned 8-bit samples. WORD uses unsigned **little-endian** 16-bit sa
 
 A block is `#<N><N decimal length digits><payload>`, followed by the response newline. Read the announced byte length; never use newline splitting inside a binary payload. Use `:WAV:STARt`/`:WAV:STOP` for smaller pages; preamble origin is the time of the page's first point. Metadata borrows the record without copying samples. Before copying DATA, the server rejects pages whose worst-case encoded size exceeds 64 MiB with -223; ASCII uses a conservative 14 bytes per sample bound. Long pages still encode on the main-loop path and slow receivers can stall it within existing send timeouts. WORD generally uses less memory than ASCII.
 
-On the MHO900 own path, RAW pages of a deep record require STOP and a still-retained frame matching the stopped
-picture. Send explicit page bounds; use up to 1,000,000 points for one channel or 500,000 per source for the pair
-when the page is already eight-point-aligned. The page origin includes the requested start. An unavailable or
-out-of-record page is refused instead of returning part of the screen trace. Keep the scope stopped between pages.
+On the MHO900 own path, RAW (and MAX while stopped) of a channel reads the native record behind the record shown,
+decided by what the acquisition transferred, not by the depth or the current menu. A frame that is the whole record
+(its window starts at the first sample, spans the depth and is uncompressed, Normal, Average or HighRes) is read as it
+is, also while running. Its preamble and BYTE or WORD codes use the capture's scale, probe ratio and offset even
+after a setting changes in STOP or another arm reuses the slot. Any other Normal frame (a centred
+window, as 5k of a 10k record at 10 us/div, or a compressed transfer, as four inputs of 1M at 200 us/div) and every
+Peak frame is read from the stopped capture's retained record: this requires STOP and a still-retained frame matching
+the stopped picture, and the preamble gives the record's depth, sample interval and the capture's scale, also after a
+setting is changed in STOP. Its origin places the trigger where the screen accepted it in the frame shown (the software
+trigger's sub-sample position, carried from the window's start to the record's), else at the capture's nominal
+position. After `:SINGle`, wait for `*OPC?` to answer `1`. You can then query `:WAVeform:POINts?` for the
+page length immediately. Average and HighRes have no native playback of a window or a compressed transfer,
+so RAW reports 0 points and `DATA?` is refused with -230.
+Send explicit page bounds; use up to 1,000,000 points for one channel, 500,000 per source for two inputs or 250,000
+for four when the page is already eight-point-aligned. The page origin includes the requested start. An unavailable,
+stale (dropped, of another frame, the acquisition stopped, RUN) or out-of-record page is refused instead of returning
+part of the screen trace. Keep the scope stopped between pages.
 
 Minimal standard-library Python reader for a host build started as above:
 

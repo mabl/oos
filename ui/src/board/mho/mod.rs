@@ -49,7 +49,7 @@ pub struct Want {
     /// take it (`hz::prep`): positive shows more after the trigger
     pub delay: f64,
     /// the screen holds the own start's scale, offset and trigger level (`own::seed`): only then does the own start's
-    /// thread take the screen's
+    /// thread arm anything, and with the screen's settings
     pub own_seeded: bool,
 }
 
@@ -128,7 +128,7 @@ impl Board for Mho {
                     vertical: oos_hal::mho::vertical::Vertical {
                         offset: k.offset as f64 / probe,
                         ac: k.coupling == Coupling::Ac,
-                        bw_mhz: crate::model::BWS.get(k.bw).map_or(0, |b| b.1),
+                        bw_mhz: crate::model::BWS.get(m.effective_bw(c)).map_or(0, |b| b.1),
                     },
                     gnd: k.coupling == Coupling::Gnd,
                     fifty: k.coupling == Coupling::Dc50,
@@ -218,11 +218,13 @@ impl Board for Mho {
         let active = own::ACTIVE.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(target_os = "linux"))]
         let active = false;
-        if !active {
+        let test = test_own_hold_get();
+        if !active && test.is_none() {
+            m.bw_held = false;
             return None;
         }
         #[cfg(target_os = "linux")]
-        if own::seed(&own::START, m) {
+        if test.is_none() && own::seed(&own::START, m) {
             HELD_HOLDOFF.store(0, std::sync::atomic::Ordering::Relaxed);
             HELD_ACQ.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -236,6 +238,7 @@ impl Board for Mho {
         let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
         #[cfg(not(target_os = "linux"))]
         let mask = 1;
+        let (mask, channel) = test.unwrap_or((mask, channel));
         let shape = own_shape(mask, channel);
         if m.acq as u8 != HELD_ACQ.load(std::sync::atomic::Ordering::Relaxed)
             && shape.supports_processing(own_processing(m))
@@ -243,15 +246,19 @@ impl Board for Mho {
             own_mode_entry(m, shape.is_pair());
         }
         #[cfg(target_os = "linux")]
-        let mut back = own_target_with_stray(
-            m,
-            crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
-            last,
-            shape,
-            own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let mut back = if test.is_some() {
+            own_target_with_stray(m, [None; 4], last, shape, true)
+        } else {
+            own_target_with_stray(
+                m,
+                crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
+                last,
+                shape,
+                own::STRAY_READY.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
         #[cfg(not(target_os = "linux"))]
-        let mut back = own_target_with_stray(m, [None; 4], last, shape, false);
+        let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
         match own_holdoff(m.holdoff as f64) {
             Ok(_) => HELD_HOLDOFF.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed),
             Err(why) => {
@@ -277,6 +284,14 @@ impl Board for Mho {
         })
     }
 
+    /// The own path's owner, asked to end in order and joined (`own::retire`).
+    #[cfg(target_os = "linux")]
+    fn retire(&self, shared: &super::HwShared) -> Option<Result<String, String>> {
+        let own = crate::board::lock(shared).mho_raw.own;
+        own.then(|| own::retire(shared))
+    }
+
+    /// no read-out-only debug source (`--fpga-live`) on this board
     #[cfg(target_os = "linux")]
     fn live(&self, _: &[String]) -> Option<super::LiveShared> {
         None
@@ -410,6 +425,12 @@ impl Board for Mho {
         oos_hal::mho::acq::start_failure(&text)
     }
 
+    /// What oos-ui's orderly release of the own start's board left (`acq::start_release`).
+    fn start_release(&self) -> Option<String> {
+        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).ok()?;
+        oos_hal::mho::acq::start_release(&text)
+    }
+
     /// The warnings `oos-mho-live` left beside the start's result line (`acq::start_warnings`).
     fn start_warnings(&self) -> Vec<String> {
         let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).unwrap_or_default();
@@ -474,6 +495,38 @@ impl Board for Mho {
     }
 }
 
+/// The own path's generation after the screen wrote its request under the shared lock (`own::sync`); nothing where
+/// no own path runs.
+pub(crate) fn sync_own(g: &mut super::Shared) {
+    #[cfg(target_os = "linux")]
+    own::sync(g);
+    #[cfg(not(target_os = "linux"))]
+    let _ = g;
+}
+
+/// A new generation of the own path's request whatever it asks (`own::advance`): the release of STOP, CLEAR and an
+/// explicit STOP with nothing shown.
+pub(crate) fn advance_own(g: &mut super::Shared) {
+    #[cfg(target_os = "linux")]
+    own::advance(g);
+    #[cfg(not(target_os = "linux"))]
+    let _ = g;
+}
+
+/// Whether `want`, with the software trigger flag `software_trigger`, asks the running own path for the same
+/// effective request as the one it has (`own::same_request`); false where no own path runs.
+pub(crate) fn same_own_request(g: &super::Shared, want: &super::Want, software_trigger: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        own::same_request(g, want, software_trigger)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (g, want, software_trigger);
+        false
+    }
+}
+
 /// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
 pub(crate) fn own_seeded() -> bool {
     #[cfg(test)]
@@ -497,6 +550,26 @@ pub(crate) fn test_own_seeded() {
     TEST_OWN_SEEDED.set(true);
 }
 
+#[cfg(test)]
+thread_local! {
+    // An own start acquiring on this test thread for `Mho::hold_to`: its mask and first source, 1 GSa/s prepared,
+    // the nominal offset limits.
+    static TEST_OWN_HOLD: std::cell::Cell<Option<(u32, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_own_hold(mask: u32, channel: usize) {
+    TEST_OWN_HOLD.set(Some((mask, channel)));
+}
+
+/// The own start of this test thread (`test_own_hold`): its mask and first source; never outside the tests.
+fn test_own_hold_get() -> Option<(u32, usize)> {
+    #[cfg(test)]
+    return TEST_OWN_HOLD.get();
+    #[cfg(not(test))]
+    None
+}
+
 pub(crate) const OWN_AVERAGES: [u32; 16] =
     [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
 
@@ -507,14 +580,13 @@ pub(super) fn screen_nv(v: f64) -> i64 {
     ((v * 1e6).round() as i64).saturating_mul(1000)
 }
 
-/// The board's lock for an acquisition thread (`oos_hal::mho::lock`: one driver of the board at a time), held for the
-/// thread's life; None after the refusal went to its status line.
+/// The board's lock for the acquisition thread (`oos_hal::mho::lock`: one driver of the board at a time), held for the
+/// thread's life, or the refusal for the status line.
 #[cfg(target_os = "linux")]
-fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
+fn take_board_lock() -> Result<oos_hal::mho::lock::Lock, String> {
     use oos_hal::mho::lock;
     lock::take(std::path::Path::new(lock::LOCK), "oos-ui")
-        .map_err(|e| status(format!("MHO900: {}: `oos-mho-live` again when it has ended", e)))
-        .ok()
+        .map_err(|e| format!("MHO900: {}: `oos-mho-live` again when it has ended", e))
 }
 
 /// The offset limits of the grid's scales at full bandwidth and with the 20 MHz limit
@@ -635,28 +707,12 @@ fn own_target_with_stray(
             (m.trig_src, m.trig_ref, m.trig_la) = (channel, None, None);
         }
     }
-    let trig_coup = m.trig_coupling();
     for (c, k) in m.ch.iter_mut().enumerate() {
         let selected = active(c);
         let setting =
             if selected { ["CH1 off", "CH2 off", "CH3 off", "CH4 off"][c] } else { ["CH1", "CH2", "CH3", "CH4"][c] };
         if pin(k.on != selected, setting) {
             k.on = selected;
-        }
-        if selected {
-            let (offset, scale, probe) = hold_vertical(k, limits[c], &mut pin);
-            if c == m.trig_src {
-                let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
-                let level = screen_nv(m.trig_level as f64 / probe);
-                let why = if trig_coup == crate::model::TrigCoup::Ac {
-                    "the AC trigger level beyond 4.5 divisions of zero"
-                } else {
-                    "the trigger level beyond 4.5 divisions of the screen's centre"
-                };
-                if pin(!(lo..=hi).contains(&level), why) {
-                    m.trig_level = (level.clamp(lo, hi) as f64 / 1e9 * probe) as f32;
-                }
-            }
         }
     }
     if pin(!shape.supports_processing(own_processing(m)), "the acquisition mode") {
@@ -711,15 +767,10 @@ fn own_target_with_stray(
             m.tscale = i;
         }
     }
+    // The effective band follows the time base; the offset and level limits follow the band.
+    let high = at(m.tscale).is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
+    hold_inputs(m, limits, active, high, &mut pin);
     if let Some(v) = at(m.tscale) {
-        if v.rate == ff::SINGLE_HIGH_RATE {
-            let limit20 = crate::model::BWS.iter().position(|&(_, mhz)| mhz == 20).expect("20 MHz menu setting");
-            let changed = m.ch.iter().any(|k| k.bw != limit20);
-            pin(changed, "wider bandwidth at 1 GSa/s (20 MHz only)");
-            for k in &mut m.ch {
-                k.bw = limit20;
-            }
-        }
         let limit = v.delay_limit();
         let delay = whole_samples((m.delay as f64 * 1e15).round() as i64, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
@@ -827,9 +878,41 @@ fn own_holdoff(seconds: f64) -> Result<i64, &'static str> {
     Ok(fs / ff::CLOCK_CYCLE_FS * ff::CLOCK_CYCLE_FS)
 }
 
+/// The vertical settings of the active inputs and the trigger level within the limits of the band each input acquires
+/// with: 20 MHz on every input at 1 GSa/s (`high`), else its own. The requested limits stay in `ch[n].bw`, of inactive
+/// inputs too; the hold is `bw_held`, which names a request wider than 20 MHz when it starts.
+fn hold_inputs(
+    m: &mut Model,
+    limits: [Option<&OffsetLimits>; 4],
+    active: impl Fn(usize) -> bool,
+    high: bool,
+    pin: &mut impl FnMut(bool, &'static str) -> bool,
+) {
+    let trig_coup = m.trig_coupling();
+    for (c, k) in m.ch.iter_mut().enumerate().filter(|(c, _)| active(*c)) {
+        let (offset, scale, probe) = hold_vertical(k, limits[c], high, pin);
+        if c == m.trig_src {
+            let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
+            let level = screen_nv(m.trig_level as f64 / probe);
+            let why = if trig_coup == crate::model::TrigCoup::Ac {
+                "the AC trigger level beyond 4.5 divisions of zero"
+            } else {
+                "the trigger level beyond 4.5 divisions of the screen's centre"
+            };
+            if pin(!(lo..=hi).contains(&level), why) {
+                m.trig_level = (level.clamp(lo, hi) as f64 / 1e9 * probe) as f32;
+            }
+        }
+    }
+    let wider = m.ch.iter().any(|k| k.bw != crate::model::BW_20M);
+    pin(high && !m.bw_held && wider, "wider bandwidth at 1 GSa/s (20 MHz only)");
+    m.bw_held = high;
+}
+
 fn hold_vertical(
     k: &mut crate::model::Channel,
     limits: Option<&OffsetLimits>,
+    high: bool,
     pin: &mut impl FnMut(bool, &'static str) -> bool,
 ) -> (i64, i64, f64) {
     use crate::model::VSCALES;
@@ -857,7 +940,7 @@ fn hold_vertical(
         k.bw = crate::model::BW_AUTO;
     }
     let probe = (k.probe as f64).max(1e-9);
-    let band = usize::from(bw == 20);
+    let band = usize::from(high || bw == 20);
     let limit = match limits {
         Some(l) => l[band].iter().find(|x| x.0 == scale).and_then(|x| x.1),
         None => Some(ff::nominal_offset_limit_nv(scale)),
@@ -963,7 +1046,8 @@ mod tests {
                 if ready && shape.lanes() == 1 {
                     assert_eq!(m.tscale, fast);
                     assert!(held.contains(&"wider bandwidth at 1 GSa/s (20 MHz only)"));
-                    assert!(m.ch.iter().all(|k| crate::model::BWS[k.bw].1 == 20));
+                    assert!((0..4).all(|c| m.effective_bw(c) == crate::model::BW_20M));
+                    assert!(m.ch.iter().all(|k| k.bw == crate::model::BW_AUTO), "the requests stay");
                     m.tscale = faster;
                     own_target_with_stray(&mut m, [None; 4], None, shape, ready);
                     assert_eq!(m.tscale, timebase(2e-6), "unsupported settings do not fall back into 1 GSa/s");
@@ -1228,5 +1312,142 @@ mod tests {
         let mut m = Model::default();
         assert_eq!(Mho.hold_to(&mut m), None);
         assert_eq!(m, Model::default());
+        m.bw_held = true;
+        assert_eq!(Mho.hold_to(&mut m), None);
+        assert_eq!(m, Model::default(), "no 20 MHz hold outlasts the own start");
+    }
+
+    const WIDER: &str = "wider bandwidth at 1 GSa/s (20 MHz only)";
+
+    fn timebase(seconds: f32) -> usize {
+        crate::model::tscales().iter().position(|&t| t == seconds).unwrap()
+    }
+
+    /// CH`i + 1` alone at 1 us/div and 10k points (1 GSa/s), the triggering input, each input at its `requests`.
+    fn gigasample(i: usize, requests: [usize; 4]) -> (Model, oos_hal::mho::first_frame::AcquisitionShape) {
+        let mut m = Model {
+            mdepth: crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap(),
+            tscale: timebase(1e-6),
+            trig_src: i,
+            ..Model::default()
+        };
+        for (c, k) in m.ch.iter_mut().enumerate() {
+            (k.on, k.bw) = (c == i, requests[c]);
+        }
+        (m, own_shape(1 << i, i))
+    }
+
+    fn hold(m: &mut Model, shape: oos_hal::mho::first_frame::AcquisitionShape) -> Vec<&'static str> {
+        own_target_with_stray(m, [None; 4], None, shape, true)
+    }
+
+    fn requests(m: &Model) -> [usize; 4] {
+        m.ch.each_ref().map(|k| k.bw)
+    }
+
+    // Break it catches (G-ACQ-59): the offset or the level checked against the full band's limits at 1 GSa/s, which
+    // clips a valid offset where 20 MHz allows more and keeps an invalid one until the next step where it allows less.
+    #[test]
+    fn the_offset_and_level_take_the_limits_of_the_band_acquired_at_1_gsas() {
+        for (full, narrow, kept) in [(1, 10, (-2.0, 2.0)), (10, 1, (-1.0, 1.45))] {
+            let bands: OffsetLimits =
+                [vec![(100_000_000, Some(full * 1_000_000_000))], vec![(100_000_000, Some(narrow * 1_000_000_000))]];
+            for i in 0..4 {
+                let (mut m, shape) = gigasample(i, [crate::model::BW_AUTO; 4]);
+                set_scale(&mut m.ch[i], 100_000_000);
+                (m.ch[i].offset, m.trig_level) = (-2.0, 2.0);
+                let mut limits = [None; 4];
+                limits[i] = Some(&bands);
+                let first = own_target_with_stray(&mut m, limits, None, shape, true);
+                assert!(first.contains(&WIDER), "CH{}: {first:?}", i + 1);
+                assert_eq!(m.ch[i].offset, kept.0, "CH{} {full} V full, {narrow} V at 20 MHz", i + 1);
+                assert!((m.trig_level - kept.1).abs() < 1e-6, "CH{}: {}", i + 1, m.trig_level);
+                let settled = m.clone();
+                assert!(own_target_with_stray(&mut m, limits, None, shape, true).is_empty(), "the first step is final");
+                assert_eq!(m, settled);
+                m.tscale = timebase(2e-6);
+                own_target_with_stray(&mut m, limits, None, shape, true);
+                assert_eq!((m.bw_held, requests(&m)), (false, [crate::model::BW_AUTO; 4]));
+                assert_eq!(m.ch[i].offset, -1.0, "500 MSa/s: the full band's limit");
+            }
+        }
+    }
+
+    // Break it catches: a request lost to the 1 GSa/s hold (on an inactive input too), an explicit 20 MHz confused with
+    // the hold, the hold not shown or not asked of the owner on every input, a hold named again on every step or after
+    // a recall during it, a setup that keeps the hold instead of the request, a request that changes what the owner
+    // is asked at 1 GSa/s.
+    #[test]
+    fn the_requested_bands_outlast_the_1_gsas_hold() {
+        use crate::model::{BWS, BW_20M, BW_AUTO, BW_FULL};
+        use crate::settings::channel::BW;
+        let mhz100 = BWS.iter().position(|b| b.1 == 100).unwrap();
+        for i in 0..4 {
+            for own in [BW_AUTO, BW_FULL, BW_20M] {
+                let mut others = [BW_FULL, BW_20M, mhz100].into_iter();
+                let asked: [usize; 4] = std::array::from_fn(|c| if c == i { own } else { others.next().unwrap() });
+                let (mut m, shape) = gigasample(i, asked);
+                assert!(hold(&mut m, shape).contains(&WIDER));
+                assert_eq!(requests(&m), asked);
+                for c in 0..4 {
+                    assert_eq!((m.effective_bw(c), BW[0].query(&m, c).as_str()), (BW_20M, "20M"), "CH{}", c + 1);
+                }
+                let want = Mho.want(&m);
+                assert!(want.chans.len() == 1 && want.chans[0].vertical.bw_mhz == 20);
+                let settled = m.clone();
+                assert!(hold(&mut m, shape).is_empty(), "named once");
+                assert_eq!(m, settled);
+                let (mut recalled, bad) = crate::store::parse_setup_lenient(&crate::store::setup_text(&m));
+                assert!(bad.is_empty(), "{bad:?}");
+                assert_eq!((requests(&recalled), recalled.bw_held), (asked, false), "a setup keeps the requests");
+                let mut replaced = recalled.clone();
+                replaced.keep_session(&m);
+                assert!(hold(&mut replaced, shape).is_empty(), "a recall during the hold starts none");
+                assert_eq!(Mho.want(&replaced), want);
+                assert!(hold(&mut recalled, shape).contains(&WIDER));
+                assert_eq!((recalled.tscale, recalled.effective_bw(i)), (timebase(1e-6), BW_20M));
+                let mut explicit = m.clone();
+                explicit.ch[i].bw = BW_20M;
+                assert!(hold(&mut explicit, shape).is_empty());
+                assert_eq!(Mho.want(&explicit), want, "the same request of the owner");
+                let edited = if own == BW_FULL { BW_AUTO } else { BW_FULL };
+                assert!(BW[0].take(&mut m, i, BWS[edited].0.split(' ').next().unwrap()));
+                assert!(hold(&mut m, shape).is_empty(), "kept for later, the hold already named");
+                assert_eq!((Mho.want(&m), BW[0].query(&m, i)), (want.clone(), "20M".to_string()));
+                m.tscale = timebase(2e-6);
+                assert!(hold(&mut m, shape).is_empty());
+                let mut now = asked;
+                now[i] = edited;
+                assert_eq!((requests(&m), m.bw_held), (now, false));
+                assert!((0..4).all(|c| m.effective_bw(c) == now[c]));
+                assert_eq!(Mho.want(&m).chans[0].vertical.bw_mhz, 0);
+                (explicit.tscale, explicit.ch[(i + 1) % 4].bw) = (timebase(2e-6), BW_20M);
+                hold(&mut explicit, shape);
+                let mut kept = asked;
+                (kept[i], kept[(i + 1) % 4]) = (BW_20M, BW_20M);
+                assert_eq!(requests(&explicit), kept, "an explicit 20 MHz stays after the hold");
+            }
+        }
+    }
+
+    // Break it catches: an edit the 1 GSa/s cell refuses (a pulse trigger, Average, a faster time base) leaving every
+    // input at 20 MHz instead of its request.
+    #[test]
+    fn a_refused_1_gsas_edit_returns_every_input_to_its_request() {
+        use crate::model::{TrigType, BW_20M, BW_AUTO, BW_FULL};
+        let edits: [fn(&mut Model); 3] =
+            [|m| m.trig_type = TrigType::Pulse, |m| m.acq = AcqMode::Average, |m| m.tscale = timebase(5e-7)];
+        for i in 0..4 {
+            for edit in edits {
+                let asked = [BW_FULL, BW_AUTO, BW_20M, BW_FULL];
+                let (mut m, shape) = gigasample(i, asked);
+                hold(&mut m, shape);
+                assert!(m.bw_held);
+                edit(&mut m);
+                hold(&mut m, shape);
+                assert_eq!((requests(&m), m.bw_held), (asked, false), "CH{}", i + 1);
+                assert!((0..4).all(|c| m.effective_bw(c) == asked[c]));
+            }
+        }
     }
 }

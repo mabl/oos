@@ -694,7 +694,20 @@ impl Ui {
         self.cleared = false;
         self.ph.clear();
         self.phz.clear();
+        #[cfg(oos_board = "mho")]
+        self.arm_restored_single();
         restored
+    }
+
+    /// On the MHO's own path a running Single the live screen gets back from a session is a new Single, with a receipt
+    /// of its own: the session's playback may have completed the one it had, and the owner's request from before the
+    /// session would otherwise keep it.
+    #[cfg(oos_board = "mho")]
+    fn arm_restored_single(&mut self) {
+        let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
+        if single && self.src.mho_own() && !self.ops.single_before_step {
+            self.scpi_arm_operation();
+        }
     }
 
     pub fn return_to_live(&mut self) {
@@ -710,6 +723,8 @@ impl Ui {
             self.m.run = RunState::Run;
             self.m.zoom = false;
             self.m.floor_live_tdiv();
+            #[cfg(oos_board = "mho")]
+            self.arm_restored_single();
         }
         self.select_workspace_source(WaveId::Ch(self.m.active));
         self.close_menu();

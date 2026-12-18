@@ -4,7 +4,8 @@
 //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself
 //! but `oos-mho-live` at boot in an image that starts acquisition (`mho-start --own`, the image's binary; docs/mho.md,
 //! "OOS's own start"); otherwise the commands below are run by hand by owners who test them, the last two only read
-//! files.
+//! files. Where `--limits FILE` or `--model NAME` selects the unit's profile, a missing value or an unreadable
+//! explicit limits file is refused before starting.
 //!
 //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
 //!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
@@ -40,7 +41,9 @@
 //!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
 //!       with the sweep AUTO and one frame, CH4's offset and the trigger level `--offset-mv` and `--level-mv` (whole
 //!       mV, default 0, each once, within the first target's limits or refused before the lock is taken; `--check`
-//!       does only that), a check of the FPGA's thermal zone after PCIe, no census 4; then the
+//!       does only that and names the input selection it took in a line `SELECTION: LIST SOURCE`), the inputs of
+//!       `--channel` or else the saved setup's (`oos_hal::mho::start_inputs`), each one this model has, a check of the
+//!       FPGA's thermal zone after PCIe, no census 4; then the
 //!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
 //!       hardware code from the straps, 3 only; the clock from OOS's own table alone. A failure after the supplies are
 //!       on switches the ADCs' and front ends'
@@ -102,7 +105,7 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
 }
 
 /// The options of the commands here that take a value.
-const VALUED: [&str; 17] = [
+const VALUED: [&str; 18] = [
     "--hw-code",
     "--repeat",
     "--line-check-seconds",
@@ -120,6 +123,7 @@ const VALUED: [&str; 17] = [
     "--compare",
     "--dir",
     "--model",
+    "--limits",
 ];
 
 /// The first option of `VALUED` in `args` without its value (last, or followed by another option): such a command
@@ -129,6 +133,15 @@ fn missing_value(args: &[String]) -> Option<&str> {
         let next = args.get(i + 1).map(|s| s.as_str());
         (VALUED.contains(&a.as_str()) && next.is_none_or(|n| n.starts_with("--"))).then_some(a.as_str())
     })
+}
+
+/// Read an explicit profile once: the own start fits the inputs to exactly this file (`start_inputs::on_unit`).
+pub(crate) fn with_limits(path: &str, force: Option<&str>) -> Result<oos_hal::model::Platform, String> {
+    if path.starts_with("--") {
+        return Err("--limits needs a value".into());
+    }
+    let conf = std::fs::read_to_string(path).map_err(|e| format!("--limits {}: {}", path, e))?;
+    Ok(oos_hal::model::Platform::detect_with_limits(&crate::cal_dir(), Some(&conf), force))
 }
 
 /// The channel options select the own start, or a single input for first-frame bringup.
@@ -219,6 +232,14 @@ mod tests {
         assert_eq!(super::missing_value(&a(&["--own", "--scale-mv", "--offset-mv", "5"])), Some("--scale-mv"));
         assert_eq!(super::missing_value(&a(&["--own", "--timebase-ns"])), Some("--timebase-ns"));
         assert_eq!(super::missing_value(&a(&["--own", "--depth", "--yes"])), Some("--depth"));
+        // the model profile the start's selection is fitted to (`main`'s platform): not dropped for a missing file
+        assert_eq!(super::missing_value(&a(&["--own", "--limits", "--check"])), Some("--limits"));
+        assert_eq!(super::missing_value(&a(&["--own", "--model", "--check"])), Some("--model"));
+        assert_eq!(super::missing_value(&a(&["--own", "--limits", "/oos/limits.conf", "--check"])), None);
+        assert_eq!(super::missing_value(&a(&["--own", "--power-off", "--yes"])), None, "the release as it is");
+        let missing = std::env::temp_dir().join(format!("oos-fpgad-no-limits-{}", std::process::id()));
+        assert!(super::with_limits(missing.to_str().unwrap(), None).is_err());
+        assert!(super::with_limits("--check", None).is_err());
     }
 
     // Break it catches: a clock table from a file reaching the own start (or its check or plan), or the bench A/B of

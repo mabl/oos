@@ -73,13 +73,19 @@ pub const BW: [Setting; 1] = [Setting {
     ty: Ty::Custom(&BW_IO),
     label: "Bandwidth",
     #[cfg(test)]
-    doc: "The channel's bandwidth limit. OOS filtering extends stock choices.",
+    doc: "The channel's bandwidth limit. OOS filtering extends stock choices. While the board holds every input at \
+          20 MHz (MHO900 at 1 GSa/s) the query answers 20M and a setting is kept for afterwards.",
     resets: RESETS,
     accept: None,
     step: None,
-    get: |m, n| Val::Index(m.ch[n].bw),
+    get: |m, n| Val::Index(m.effective_bw(n)),
     put: |m, n, v| m.ch[n].bw = v.index(),
 }];
+
+/// The `ch<n>.bw` line of a setup: the requested limit, not the one a board holds the input at (`Model::bw_held`).
+pub fn bw_line(m: &crate::model::Model, n: usize) -> (String, String) {
+    (BW[0].key_at(n), (BW_IO.store)(Val::Index(m.ch[n].bw)))
+}
 
 /// Written last of a channel.
 pub const INVERT: [Setting; 1] = [Setting {

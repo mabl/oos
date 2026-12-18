@@ -634,6 +634,9 @@ pub struct Model {
     pub hw_avg_clear: u64,
     /// AUTO sweep with the shortest auto-trigger time, set by the auto set-up while it reads levels; not stored
     pub auto_fast: bool,
+    /// hardware source: every input held at 20 MHz by the board (`Board::hold_to`, the MHO900 at 1 GSa/s);
+    /// `ch[n].bw` keeps the request (`effective_bw`); not stored, a replacing set-up keeps it (`keep_session`)
+    pub bw_held: bool,
     /// built-in generator: output on, frequency (Hz), amplitude (Vpp), offset (V); sine
     /// bandwidth test (Analysers > Bandwidth): source, signal frequency hint (0 = Auto), bins per period
     pub bw_src: usize,

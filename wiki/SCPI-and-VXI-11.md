@@ -134,7 +134,7 @@ print(scope.query('*IDN?'))
 | `:CHANnel<n>:OFFSet[?]` | volts, within the range of the scale |
 | `:CHANnel<n>:POSition[?]` | divisions |
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |
-| `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu |
+| `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu; the MHO900 at 1 GSa/s answers `20M` and keeps a setting for afterwards |
 | `:CHANnel<n>:PROBe[?]` | attenuation factor |
 | `:CHANnel<n>:CLIPping?` | `1` while the channel is on and its record reaches an end of the converter's range, else `0`; `0` in record mode and without a range (demo, replay); query only |
 | `:CHANnel<n>:INVert[?]`, `:VERNier[?]` | on/off |
@@ -198,8 +198,11 @@ Example, a single acquisition on a rising edge at 1.5 V:
 | `:WAVeform:PREamble?` | 10 values, below |
 | `:WAVeform:DATA?` | the samples as an IEEE block |
 
-On the MHO900 own path, stop on a retained deep record before requesting RAW pages. Use consecutive aligned pages
-of at most 1,000,000 points with one input or 500,000 with CH1+CH4. A page outside the record is refused.
+On the MHO900 own path, RAW reads the whole record the scope took, never the screen. Where the screen shows only a
+part of the record, a compressed record or Peak, stop first: the pages then come from the stopped record. Use
+consecutive aligned pages of at most 1,000,000 points with one input, 500,000 with two or 250,000 with four. With
+Average or High Res such a record cannot be read back: RAW then reports 0 points. A page outside the record is
+refused.
 
 **Modes.** NORM reads the record on screen, also after a STOP of a deep record zoomed out, when the measurements keep the window of the STOP. RAW reads the samples in memory, also outside the screen; OOS allows RAW while running (the stock firmware only when stopped). MAX is the screen record while running and the memory when stopped. A reference gives its own samples in every mode. While running, two queries can see two different acquisitions: send `:STOP` first when preamble and data must belong together.
 
@@ -441,7 +444,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 
 ## Synchronisation: *OPC, *ESR?
 
-- `*OPC?` waits until the operation in progress is finished, then answers `1`. It waits for Auto, a SIM generation, an armed `:SINGle`, and a `:STOP` until the record of the stop is in place (a moment, at most 3 s): after `:STOP;*OPC?` the preamble and the data belong to the same record. It does **not** wait for continuous Run, measurements, Math, decoding or the eye: poll their values instead.
+- `*OPC?` waits until the operation in progress is finished, then answers `1`. It waits for Auto, a SIM generation, an armed `:SINGle`, and a `:STOP` until the record of the stop is in place (a moment, at most 3 s): after `:STOP;*OPC?` the preamble and the data belong to the same record. On the MHO900's own acquisition a `:STOP` with an empty screen takes no record and cancels an Autoset under way; `*OPC?` answers once the acquisition has stopped, and is cancelled (-410) if that is not confirmed within 3 s. It does **not** wait for continuous Run, measurements, Math, decoding or the eye: poll their values instead.
 - `*OPC` sets bit 0 of the event register when they are finished; `*ESR?` reads and clears it. Bits: 0 operation complete, 2 query error, 3 device error, 4 execution error, 5 command error.
 - A `:SINGle` that never triggers makes `*OPC?` wait forever: set a timeout in the client, or `:TFORce`.
 - While a client waits, the scope keeps running and serves other clients.

@@ -4,27 +4,24 @@
 //! What the MHO900's acquisition thread (`own`) does with a frame it made: hand it to the screen.
 
 use crate::board::pipe::{Cause, Counters};
-use crate::board::{lock, Frame, HwShared};
+use crate::board::Frame;
 
 /// Frames the queue holds at most: the screen takes the newest.
 pub(super) const QUEUE_MAX: usize = 4;
 
-/// Hands a frame to the screen with the screen's stamp `stamp` (`Shared::stamp`) of the request the frame was armed
-/// for, counted in the process's pipeline counters (`publish_counted`).
-pub(super) fn publish_as(out: &HwShared, f: Frame, seq: u64, stamp: u64) {
-    publish_locked(&mut lock(out), f, seq, stamp);
-}
-
-/// The same publication under the lock in which the caller accepted the frame.
+/// Hands a frame to the screen, under the lock in which the caller accepted it, with the screen's stamp `stamp`
+/// (`Shared::stamp`) of the request the frame was armed for, counted in the process's pipeline counters
+/// (`publish_counted`).
 pub(super) fn publish_locked(g: &mut crate::board::Shared, f: Frame, seq: u64, stamp: u64) {
     publish_counted(g, f, seq, stamp, crate::board::pipe::counters());
 }
 
-/// `publish_as` with the pipeline's counters `c` (ADR 0088): the frame acquired into the thread's intake,
+/// `publish_locked` with the pipeline's counters `c` (ADR 0088): the frame acquired into the thread's intake,
 /// queued as the newest (charged by the queue, which counts a frame the ledger refuses itself: `Queue::full`, not in
 /// `dropped`), the oldest beyond `QUEUE_MAX` left out under `QueueFull` and in `dropped` where the queue counts them
 /// (`Frame::queue_counts`), then the frame out of the intake: the queue holds it or a cause counts it.
 fn publish_counted(g: &mut crate::board::Shared, mut f: Frame, seq: u64, stamp: u64, c: &Counters) {
+    g.mho_raw.frame_revision = Some(g.mho_raw.revision);
     (f.seq, f.stamp) = (seq, stamp);
     c.acquire(1);
     g.decoded += 1;
@@ -42,7 +39,7 @@ fn publish_counted(g: &mut crate::board::Shared, mut f: Frame, seq: u64, stamp: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::pipe;
+    use crate::board::{lock, pipe, HwShared};
     use std::sync::atomic::Ordering::Relaxed;
 
     /// The pipeline's counters as `:SYSTem:PIPeline:COUNt?` reads them: acquired, dropped (by cause and in total), in

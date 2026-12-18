@@ -260,10 +260,15 @@ impl Platform {
 
     /// Reads `<cal_dir>/vendor.bin`, the unit defaults of the image (`UNIT_CONF`) and the limits file (all optional).
     pub fn detect(cal_dir: &str, limits_path: &str, force: Option<&str>) -> Platform {
+        let conf = std::fs::read_to_string(limits_path).ok();
+        Self::detect_with_limits(cal_dir, conf.as_deref(), force)
+    }
+
+    /// Like `detect`, with the exact limits text already read by a caller that requires an explicit file.
+    pub fn detect_with_limits(cal_dir: &str, conf: Option<&str>, force: Option<&str>) -> Platform {
         let vendor = std::fs::read(format!("{}/vendor.bin", cal_dir)).ok();
         let unit = std::fs::read_to_string(UNIT_CONF).ok();
-        let conf = std::fs::read_to_string(limits_path).ok();
-        Platform::build_unit(vendor.as_deref(), unit.as_deref(), conf.as_deref(), force)
+        Platform::build_unit(vendor.as_deref(), unit.as_deref(), conf, force)
     }
 
     /// One override `key = value`.

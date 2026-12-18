@@ -418,15 +418,40 @@ impl Source {
         }
     }
 
-    /// Invalidate work already in flight when CLEAR discards the accepted capture.
+    /// Invalidate work already in flight when CLEAR discards the accepted capture. On the MHO's own path also a new
+    /// generation of the request, so that no capture queued or in flight before it comes back, and no stopped record
+    /// behind the cleared trace. The generation advances under the stamp before, so that a counted Average result of it
+    /// still queued ends its shot (`board::mho::advance_own`); a counted shot of that stamp, claimed or so ended, ends
+    /// under the stamp CLEAR moved to as well, which is the one the screen checks (`mho_average_aborted`). Under the
+    /// same lock the own request is withdrawn (`Publish::Withdraw`): the owner arms nothing, and claims no counted
+    /// shot, until the next step publishes the request of the new stamp; a running Single is then armed again under
+    /// it.
     pub fn hw_clear(&self, m: &mut Model) {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
+            #[cfg(oos_board = "mho")]
+            let before = m.hw_stamp;
+            #[cfg(oos_board = "mho")]
+            if g.mho_raw.own {
+                crate::board::mho::advance_own(&mut g);
+            }
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
             publish_hw(&mut g, Publish::Stamp(&*m));
+            #[cfg(oos_board = "mho")]
+            if g.mho_raw.own {
+                publish_hw(&mut g, Publish::Withdraw);
+            }
             g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             g.stop_view = None;
             g.replay = None;
+            #[cfg(oos_board = "mho")]
+            if g.mho_raw.own {
+                g.mho_raw.record = None;
+                let claimed = g.mho_raw.average_generation == Some(before) && g.mho_raw.average_stop != Some(before);
+                if claimed || g.mho_raw.average_abort == Some(before) {
+                    (g.mho_raw.average_stop, g.mho_raw.average_abort) = (Some(m.hw_stamp), Some(m.hw_stamp));
+                }
+            }
         }
     }
 
@@ -434,6 +459,12 @@ impl Source {
     /// A changed request invalidates records already queued for the preceding settings. A release (RUN or SINGLE after
     /// a STOP) is a new acquisition even with the settings unchanged: it moves the stamp too, so a record of the run
     /// before that reaches the queue after it (the STOP's final read, a batch in flight) is not taken as one of it.
+    /// On the MHO's own path this publication, after `Board::hold_to` and before either display path takes a frame,
+    /// also brings the owner's generation up to date (`publish_hw`, `board::mho::sync_own`), so that the frames of a
+    /// request it changed are gone; a moved stamp of a running request is a new generation. Neither the raw read for the
+    /// screen's readers, the cores nor the generator are part of the own request: they move no stamp there. STOP
+    /// holds the own request as armed, including the stamp of the final capture. Once the owner answers the final
+    /// request and withdraws it (`withdraw_hw`), only a release publishes again.
     pub fn hw_hold(
         &self,
         m: &mut Model,
@@ -445,6 +476,12 @@ impl Source {
     ) -> bool {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
+            // an owner that ended confirms no final frame and takes no request (G-ACQ-57)
+            #[cfg(oos_board = "mho")]
+            if g.mho_raw.own && g.mho_raw.owner.ended() {
+                (g.hold, g.final_req) = (hold, req);
+                return false;
+            }
             // The memory latch can hold a fresh source before its first acquisition request.
             if memory_hold {
                 // the latch withdraws a pending FORCE as STOP does, also one given from STOP that it holds already
@@ -456,15 +493,27 @@ impl Source {
                 (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
                 return g.final_ack >= req && g.queue.is_empty();
             }
-            let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
+            let own = own_path(&g);
+            let held = own && hold;
+            let changed = !held
+                && (request_moved(&g, m, &board().want(m)) || (!own && g.want.is_some() && g.needs_raw != needs_raw));
             let released = g.hold && !hold;
             if (changed || released) && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
             if released || (!hold && g.stamp != m.hw_stamp) {
+                // on the MHO's own path a new identity of a running request is a new generation too, the release also
+                // with the settings unchanged: a capture armed under the stamp before publishes nothing, and the owner
+                // arms again under the new one (`board::mho::advance_own`)
+                #[cfg(oos_board = "mho")]
+                if g.mho_raw.own {
+                    crate::board::mho::advance_own(&mut g);
+                }
                 g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
-            publish_hw(&mut g, Publish::Request(&*m));
+            if !held {
+                publish_hw(&mut g, Publish::Request(&*m));
+            }
             if !hold {
                 (g.stop_view, g.replay) = (None, None);
                 publish(m);
@@ -473,15 +522,16 @@ impl Source {
             // STOP cancels an unconsumed own-edge request. A FORCE pressed from STOP queues a new request and
             // releases the hold; do not clear it when STOP is published again before that release is visible.
             #[cfg(oos_board = "mho")]
-            {
-                if hold && !g.hold {
-                    g.force = false;
-                }
-                if hold != g.hold && g.mho_raw.own {
-                    g.mho_raw.revision += 1;
-                }
+            if hold && !g.hold {
+                g.force = false;
             }
             (g.hold, g.final_req) = (hold, req);
+            // the request just published, compared with the owner's under the same lock: `publish_hw` saw a release
+            // still held
+            #[cfg(oos_board = "mho")]
+            if !hold && g.mho_raw.own {
+                crate::board::mho::sync_own(&mut g);
+            }
             return g.final_ack >= req && g.queue.is_empty();
         }
         true
@@ -494,7 +544,10 @@ impl Source {
         match self {
             Source::Hw { shared, .. } => {
                 let g = hw(shared);
-                request_moved(&g, m) || (g.want.is_some() && g.hold && m.run == RunState::Run)
+                // a RUN of the held own path also after its owner withdrew the request in STOP, once it published a
+                // frame; a fresh source has neither
+                let published = g.want.is_some() || (own_path(&g) && g.frame.seq > 0);
+                request_moved(&g, m, &board().want(m)) || (published && g.hold && m.run == RunState::Run)
             }
             _ => false,
         }
@@ -662,28 +715,30 @@ impl Source {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.average_generation == Some(stamp))
     }
 
-    /// Settings edits withdraw a cancelled or outdated shot under the same lock as its admission and publication.
+    /// Settings edits and the owner's counted admission/publication share the request lock. With `effective` an edit
+    /// that leaves the owner's effective request of the waiting Single as it is (`board::mho::same_own_request`)
+    /// keeps that Single, its receipt and a claimed counted shot; without it (a new trigger source, the segments or
+    /// zones that qualify its candidates) only an unchanged published request does. A kept Single keeps its stamp too:
+    /// the step's `hw_hold` compares the edit as the owner does (`want_moved`).
+    /// A cancelled or outdated shot is withdrawn immediately (`Publish::Withdraw`).
     #[cfg(oos_board = "mho")]
-    pub(crate) fn mho_single_edit(&self, m: &Model, explicit_pending: bool) -> SingleEdit {
+    pub(crate) fn mho_single_edit(&self, m: &Model, effective: bool) -> SingleEdit {
         let Source::Hw { shared, .. } = self else { return SingleEdit::Ordinary };
         let want = board().want(m);
         let mut g = hw(shared);
         if !g.mho_raw.own {
             return SingleEdit::Ordinary;
         }
-        // An explicit arm awaiting the next step already owns a new receipt, but the shared request is still old.
-        if explicit_pending {
-            return if want.processing.average_count().is_some() { SingleEdit::Keep } else { SingleEdit::Ordinary };
-        }
         let single = !g.hold && g.stamp == m.hw_stamp && g.want.as_ref().is_some_and(|w| w.single);
         let counted =
             single && g.mho_raw.average_generation == Some(m.hw_stamp) && g.mho_raw.average_stop != Some(m.hw_stamp);
-        let changed =
-            g.want.as_ref() != Some(&want) || g.mho_raw.average_software_trigger != mho_average_software_trigger(m);
+        let software_trigger = mho_average_software_trigger(m);
+        let published = g.want.as_ref() == Some(&want) && g.mho_raw.average_software_trigger == software_trigger;
+        let same = single && effective && crate::board::mho::same_own_request(&g, &want, software_trigger);
+        if (counted && published) || same {
+            return SingleEdit::Keep;
+        }
         if counted {
-            if !changed {
-                return SingleEdit::Keep;
-            }
             g.hold = true;
             g.force = false;
             publish_hw(&mut g, Publish::Withdraw);
@@ -708,12 +763,17 @@ impl Source {
         }
     }
 
+    /// `Some(stamp)`: the screen consumed a candidate of the ordinary Single `stamp` and the Single goes on (a zone
+    /// miss, a segment of several), so the own path may take the next candidate of the same stamp, one at a time
+    /// (`Retained::single_trials`). None: the Single ended, and no further candidate is asked for.
     #[cfg(oos_board = "mho")]
-    pub(crate) fn mho_stop_counted(&self, stamp: u64) {
+    pub(crate) fn mho_single_trials(&self, next: Option<u64>) {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
-            if g.mho_raw.own {
-                g.mho_raw.average_stop = Some(stamp);
+            if g.mho_raw.own && !g.mho_raw.owner.ended() {
+                g.mho_raw.single_trials = next.map(|stamp| {
+                    (stamp, g.mho_raw.single_trials.filter(|&(s, _)| s == stamp).map_or(0, |(_, n)| n) + 1)
+                });
             }
         }
     }
@@ -724,14 +784,50 @@ impl Source {
         matches!(self, Source::Hw { shared, .. } if hw(shared).mho_raw.own)
     }
 
-    /// `n` frames the screen took out of the queue and then left out: counted as an obsolete view, as the queue's own
-    /// drops are (`Shared::discard_queue`). The caller counts only frames that count in the queue
-    /// (`Frame::queue_counts`).
+    /// The MHO's own owner ended or is ending (`board::mho::retained::Owner`): nothing more comes from it, and
+    /// nothing asked of it completes.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_owner_ended(&self) -> bool {
+        matches!(self, Source::Hw { shared, .. } if { let g = hw(shared); g.mho_raw.own && g.mho_raw.owner.ended() })
+    }
+
+    /// `n` frames the screen took out of the queue and then refused (an owner that ended meanwhile, `after_take`):
+    /// left out as an obsolete view, as the queue's own drops are (`Shared::discard_queue`). The caller counts only
+    /// frames that count in the queue (`Frame::queue_counts`).
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_exclude(&self, n: u64) {
         if let Source::Hw { shared, .. } = self {
             hw(shared).dropped += n;
             crate::board::pipe::counters().exclude(crate::board::pipe::Cause::ObsoleteView, n);
+        }
+    }
+
+    /// An explicit STOP of the MHO's own path with nothing shown (`Ui::own_stop`), at the command: held at once with its
+    /// final request `req`, which only a held pass of the owner answers, and a new generation, so that a capture
+    /// armed, in its read or queued before it is neither published nor taken; no stopped record stays behind the
+    /// empty screen. A FORCE queued before it is withdrawn too, also one given from STOP whose release no step has
+    /// published yet (`:TFORce;:STOP`), so that no later RUN fires it.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_stop_empty(&self, req: u64) {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            if g.mho_raw.own {
+                g.force = false;
+                (g.hold, g.final_req) = (true, req);
+                withdraw_hw(&mut g);
+                crate::board::mho::advance_own(&mut g);
+                g.mho_raw.record = None;
+            }
+        }
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn mho_stop_counted(&self, stamp: u64) {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            if g.mho_raw.own {
+                g.mho_raw.average_stop = Some(stamp);
+            }
         }
     }
 
@@ -749,6 +845,9 @@ impl Source {
     pub fn hw_rate_depth(&self) -> Option<(f64, usize)> {
         if let Source::Hw { shared, .. } = self {
             let g = hw(shared);
+            if !current_frame(&g) {
+                return None;
+            }
             let n = g.frame.ch.iter().map(|c| c.len()).max().unwrap_or(0);
             if g.frame.seq > 0 && g.frame.acq.1 > 0 {
                 return Some(g.frame.acq);
@@ -769,7 +868,7 @@ impl Source {
         }
         if let Source::Hw { shared, .. } = self {
             let g = hw(shared);
-            if g.frame.seq > 0 {
+            if g.frame.seq > 0 && current_frame(&g) {
                 return (g.frame.acq.1 > 0).then_some(g.frame.acq.1 as u64);
             }
         }
@@ -874,7 +973,10 @@ impl Source {
     /// as an obsolete view (`drain_queue`); none is left out for the screen's pace.
     pub fn drain_newest(&mut self) -> Vec<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
-            return drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
+            let frames = drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
+            #[cfg(all(test, oos_board = "mho"))]
+            taken("drain");
+            return frames;
         }
         Vec::new()
     }
@@ -944,14 +1046,56 @@ fn mho_average_software_trigger(m: &Model) -> bool {
     m.trig_type != TrigType::Edge || m.zones.iter().any(crate::zone::Zone::usable)
 }
 
+/// The latest frame describes the request asked of the hardware: on the MHO's own path only a frame of the current
+/// generation does (`board::mho::sync_own`); the frame itself stays, for a refused request keeps the accepted one.
+fn current_frame(g: &crate::board::Shared) -> bool {
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own {
+        return g.mho_raw.frame_revision == Some(g.mho_raw.revision);
+    }
+    let _ = g;
+    true
+}
+
 /// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
-/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
-fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
+/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step. `want` is the request of `m`.
+/// On the MHO's own path only what its owner acquires counts: the request and the slow mode, not the cores nor the
+/// generator.
+fn request_moved(g: &crate::board::Shared, m: &Model, want: &crate::board::Want) -> bool {
+    if own_path(g) {
+        return g.want.is_some() && (want_moved(g, m, want) || g.slow != board().slow_mode(m));
+    }
     g.want.is_some()
-        && (g.want.as_ref() != Some(&board().want(m))
+        && (want_moved(g, m, want)
             || g.slow != board().slow_mode(m)
             || g.cores != m.cores
             || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))))
+}
+
+/// The MHO's own path drives the board (`Retained::own`); false on every other board and path.
+fn own_path(g: &crate::board::Shared) -> bool {
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own {
+        return true;
+    }
+    let _ = g;
+    false
+}
+
+/// `want`, the request of `m`, is not the one published last. On the MHO's own path a request that its running owner
+/// takes as the one it has (`board::mho::same_own_request`: a position within the same sample, a band the 1 GSa/s
+/// hold resolves to the same one) is no move: the stamp stays, and with it a Single's capture and receipt
+/// (`Source::mho_single_edit`) and the generation of a waiting capture. In STOP, before the owner's first look and once
+/// it ended, it compares as published.
+fn want_moved(g: &crate::board::Shared, m: &Model, want: &crate::board::Want) -> bool {
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own {
+        let software_trigger = mho_average_software_trigger(m);
+        let published = g.want.as_ref() == Some(want) && g.mho_raw.average_software_trigger == software_trigger;
+        return !published && !crate::board::mho::same_own_request(g, want, software_trigger);
+    }
+    let _ = m;
+    g.want.as_ref() != Some(want)
 }
 
 /// What `publish_hw` hands to the acquisition thread.
@@ -986,21 +1130,20 @@ fn publish_hw(g: &mut crate::board::Shared, what: Publish) {
     if let Publish::Stamp(_) = what {
         return;
     }
-    // a running own path's request that changes, or whose trigger is decided otherwise, is a new revision
-    #[cfg(oos_board = "mho")]
-    if g.mho_raw.own && !g.hold {
-        let software_trigger = mho_average_software_trigger(m);
-        if g.want.as_ref() != Some(&board().want(m)) || g.mho_raw.average_software_trigger != software_trigger {
-            g.mho_raw.revision += 1;
-            g.mho_raw.average_software_trigger = software_trigger;
-        }
-    }
     g.want = Some(board().want(m));
     g.deep_raw = crate::deepmeas::want(m);
     g.slow = board().slow_mode(m);
     g.cores = m.cores;
     g.avg_clear = m.hw_avg_clear;
     publish_afg(g, m);
+    // the MHO's own path: whether its trigger is decided in software is part of the request, and a changed effective
+    // request advances its generation and takes the frames of the old one out of the queue (`board::mho::sync_own`,
+    // which changes nothing while held)
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own {
+        g.mho_raw.average_software_trigger = mho_average_software_trigger(m);
+        crate::board::mho::sync_own(g);
+    }
 }
 
 /// The MHO's own path withdraws the request it has under the caller's lock (`Publish::Withdraw`): the owner's held pass
@@ -1020,8 +1163,15 @@ fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
 /// A hardware acquisition: the newest frame of the board thread, or None.
 fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
     let mut g = hw(shared);
-    publish_hw(&mut g, Publish::Request(m));
-    (g.stop_view, g.replay) = (None, None);
+    #[cfg(oos_board = "mho")]
+    if g.mho_raw.own && g.mho_raw.owner.ended() {
+        return None;
+    }
+    // the held own path's queue is only drained (a STOP's last capture): nothing published, the STOP's view kept
+    if !(own_path(&g) && g.hold) {
+        publish_hw(&mut g, Publish::Request(m));
+        (g.stop_view, g.replay) = (None, None);
+    }
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
     let fresh = loop {
@@ -1055,7 +1205,32 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     };
     *seen = f.seq;
     drop(g);
+    #[cfg(all(test, oos_board = "mho"))]
+    taken("record");
     Some(hw_record(m, f))
+}
+
+/// What runs once after the screen next takes hardware frames (`after_take`).
+#[cfg(all(test, oos_board = "mho"))]
+type AfterTake = Option<Box<dyn FnOnce(&'static str)>>;
+
+#[cfg(all(test, oos_board = "mho"))]
+thread_local! {
+    static AFTER_TAKE: std::cell::RefCell<AfterTake> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` once, on this thread, after the screen next takes hardware frames out of the shared state and before it
+/// accepts them, with where it took them (`drain`: the fast path, `record`: the record path).
+#[cfg(all(test, oos_board = "mho"))]
+pub(crate) fn after_take(f: impl FnOnce(&'static str) + 'static) {
+    AFTER_TAKE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(all(test, oos_board = "mho"))]
+fn taken(site: &'static str) {
+    if let Some(f) = AFTER_TAKE.with(|h| h.borrow_mut().take()) {
+        f(site);
+    }
 }
 
 /// A frame of the current stamp that the screen does not take after all, counted as left out under an obsolete view
@@ -1281,8 +1456,7 @@ fn acquire_replay(
         fixed_ti: None,
         nominal_ti: None,
         hw_avg: false,
-        own_average: None,
-        hw_peak: None,
+        ..Default::default()
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });
     Some(Record {
@@ -1661,6 +1835,7 @@ mod tests {
         use super::{acquire_hw, board, hw, Board};
         use crate::board::{Frame, HwShared, Shared};
         use crate::model::{AcqMode, Model, RunState, TrigMode};
+        crate::board::mho::test_own_seeded();
         for clear in [true, false] {
             let mut m = Model {
                 run: RunState::Run,
@@ -1674,6 +1849,7 @@ mod tests {
             {
                 let mut g: std::sync::MutexGuard<'_, Shared> = hw(&out);
                 g.mho_raw.own = true;
+                g.mho_raw.shape = Some(oos_hal::mho::first_frame::AcquisitionShape::default());
                 g.mho_raw.average_generation = Some(1);
                 g.mho_raw.average_commit_revision = Some(0);
                 g.want = Some(board().want(&m));
@@ -2096,7 +2272,8 @@ mod request_tests {
     }
 }
 
-#[cfg(all(test, oos_board = "mho"))]
+#[cfg(oos_board = "mho")]
+#[cfg(test)]
 mod own_request_tests {
     use super::*;
 
@@ -2158,5 +2335,145 @@ mod own_request_tests {
                 assert!(matches!(edit, SingleEdit::Ordinary) && !g.hold);
             }
         }
+    }
+
+    // Break it catches: frames the screen refused after taking them out of the queue lost from the dropped count.
+    #[test]
+    fn frames_refused_after_the_take_count_as_dropped() {
+        let shared: crate::board::HwShared = Default::default();
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        shared.lock().unwrap().dropped = 2;
+        source.mho_exclude(3);
+        assert_eq!(shared.lock().unwrap().dropped, 5);
+    }
+
+    fn frame(stamp: u64, seq: u64) -> crate::board::Frame {
+        let (n, dt) = (12_500, 0.8e-9);
+        crate::board::Frame {
+            stamp,
+            seq,
+            dt,
+            pre: n / 2,
+            ch: [vec![0.5; n], Vec::new(), Vec::new(), Vec::new()],
+            acq: (1.0 / dt, n),
+            ..Default::default()
+        }
+    }
+
+    // Break it catches: CLEAR leaving the own request published under the new stamp (a claim before the next step),
+    // advancing no generation, losing a claimed counted shot's end, or the next step not publishing the request of
+    // the new stamp again (a Single never armed again).
+    #[test]
+    fn clear_withdraws_the_own_request_under_a_new_stamp_and_generation() {
+        let mut m = Model::default();
+        let (shared, source) = own_average_single(&mut m);
+        let revision = {
+            let mut g = shared.lock().unwrap();
+            g.mho_raw.average_generation = Some(1);
+            g.mho_raw.revision
+        };
+        source.hw_clear(&mut m);
+        {
+            let g = shared.lock().unwrap();
+            assert_eq!((g.want.as_ref(), g.stamp), (None, m.hw_stamp));
+            assert_ne!(m.hw_stamp, 1);
+            assert!(g.mho_raw.revision > revision);
+            assert_eq!((g.mho_raw.average_abort, g.mho_raw.average_stop), (Some(m.hw_stamp), Some(m.hw_stamp)));
+        }
+        let stamp = m.hw_stamp;
+        source.hw_hold(&mut m, false, 1, false, false, |_| {});
+        let g = shared.lock().unwrap();
+        assert_eq!((m.hw_stamp, g.stamp), (stamp, stamp), "the step after CLEAR moved the stamp again");
+        assert_eq!(g.want, Some(board().want(&m)), "the Single is not armed again");
+    }
+
+    // Break it catches: the raw read for the protocol watch, the cores or the generator moving the own path's stamp,
+    // which throws away the capture its owner waits for; or the slow mode or a request change no longer moving it.
+    #[test]
+    fn only_what_the_owner_acquires_moves_its_stamp() {
+        let mut m = Model::default();
+        let (shared, source) = own_average_single(&mut m);
+        let edits: [(&str, fn(&mut Model, &mut bool)); 3] = [
+            ("raw read", |_, raw| *raw = true),
+            ("cores", |m, _| m.cores = !m.cores),
+            ("generator", |m, _| m.afg_freq *= 2.0),
+        ];
+        let mut raw = false;
+        for (name, edit) in edits {
+            edit(&mut m, &mut raw);
+            source.hw_hold(&mut m, false, 1, raw, false, |_| {});
+            assert_eq!((m.hw_stamp, shared.lock().unwrap().stamp), (1, 1), "{name}");
+        }
+        m.tscale += 1;
+        source.hw_hold(&mut m, false, 1, raw, false, |_| {});
+        assert_ne!(m.hw_stamp, 1, "a new time base kept the stamp");
+        assert_eq!(shared.lock().unwrap().stamp, m.hw_stamp);
+    }
+
+    // Break it catches: a STOP the own path holds already publishing the request its owner withdrew (the owner arming
+    // on it at the release before the step publishes), or moving the stamp of the capture STOP shows; or the release
+    // not publishing the request under a new stamp.
+    #[test]
+    fn a_held_own_stop_publishes_nothing_again_and_the_release_does() {
+        let mut m = Model::default();
+        let (shared, source) = own_average_single(&mut m);
+        let armed = board().want(&m);
+        m.run = RunState::Stop;
+        source.hw_hold(&mut m, true, 2, false, false, |_| {});
+        assert_eq!(shared.lock().unwrap().want, Some(armed), "STOP holds the final capture's request");
+        {
+            let mut g = shared.lock().unwrap();
+            withdraw_hw(&mut g);
+            g.frame = frame(1, 1);
+        }
+        m.trig_level += 0.1;
+        source.hw_hold(&mut m, true, 2, false, false, |_| {});
+        assert_eq!((shared.lock().unwrap().want.as_ref(), m.hw_stamp), (None, 1), "published again in STOP");
+        m.run = RunState::Run;
+        assert!(source.hw_request_moved(&m), "RUN from STOP not seen");
+        source.hw_hold(&mut m, false, 2, false, false, |_| {});
+        let g = shared.lock().unwrap();
+        assert!(!g.hold && m.hw_stamp != 1 && g.stamp == m.hw_stamp);
+        assert_eq!(g.want, Some(board().want(&m)));
+    }
+
+    // Break it catches: `:RUN;:MEASure:ITEM?` before the step answered from the capture of the STOP once the owner
+    // withdrew its request; or a fresh source the memory latch holds taken as one with a run behind it.
+    #[test]
+    fn a_run_from_a_withdrawn_own_stop_is_a_moved_request_and_a_fresh_source_is_not() {
+        let run = Model { run: RunState::Run, ..Model::default() };
+        for fresh in [true, false] {
+            let shared: crate::board::HwShared = Default::default();
+            {
+                let mut g = shared.lock().unwrap();
+                g.mho_raw.own = true;
+                g.hold = true;
+                if !fresh {
+                    g.frame = frame(1, 1);
+                }
+            }
+            let source = Source::Hw { shared, seen: 0 };
+            assert_eq!(source.hw_request_moved(&run), !fresh, "fresh={fresh}");
+        }
+    }
+
+    // Break it catches: the screen taking the last capture of a held own path publishing the request again (which
+    // undoes the owner's withdrawal) or dropping the STOP's view read again.
+    #[test]
+    fn a_held_own_drain_only_consumes() {
+        let shared: crate::board::HwShared = Default::default();
+        let m = Model { hw_stamp: 3, ..Model::default() };
+        {
+            let mut g = shared.lock().unwrap();
+            (g.mho_raw.own, g.hold, g.stamp) = (true, true, 3);
+            g.queue.push_back(frame(3, 1));
+            let kept = crate::board::Kept::new(frame(3, 2)).unwrap();
+            g.replay = Some(crate::board::Replay::new((1e-6, 0.0), 3, kept));
+            g.stop_view = Some((1e-6, 0.0));
+        }
+        assert!(acquire_hw(&m, &shared, &mut 0).is_some(), "the last capture not taken");
+        let g = shared.lock().unwrap();
+        assert_eq!(g.want, None, "the held drain published the request");
+        assert!(g.replay.is_some() && g.stop_view.is_some(), "the held drain dropped the STOP's view");
     }
 }

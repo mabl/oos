@@ -13,6 +13,9 @@ use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(oos_board = "mho")]
+pub(crate) mod selection;
+
 const STABLE: Duration = Duration::from_secs(10);
 const MAX_TEXT: usize = 64 * 1024;
 /// Set-aside card setups kept by a safe start: `.bad` is the newest, `.bad.2` the oldest.
@@ -224,7 +227,17 @@ fn setup_write(card: Option<&Path>, temporary: &Path, text: String, cut: &Atomic
         return Err(std::io::Error::other("startup setup card write failed"));
     }
     let opts = oos_hal::fsutil::Opts { dir_sync: oos_hal::fsutil::DirSync::Required, ..Default::default() };
-    oos_hal::fsutil::write_atomic(temporary, text.as_bytes(), &opts)?;
+    let write = || {
+        // Taking the selection lock can outlast the drain's deadline.
+        if cut.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("startup setup not written: the card is closing"));
+        }
+        oos_hal::fsutil::write_atomic(temporary, text.as_bytes(), &opts)
+    };
+    #[cfg(oos_board = "mho")]
+    selection::publish(temporary, write)?;
+    #[cfg(not(oos_board = "mho"))]
+    write()?;
     Ok(text)
 }
 
@@ -340,7 +353,11 @@ impl Startup {
             match finish(&mut w) {
                 None => return late(),
                 Some(Ok(saved)) => self.persisted = Some(saved),
-                Some(Err(e)) => report(&e),
+                Some(Err(e)) => {
+                    // The write may have renamed the setup before its selection failed.
+                    self.persisted = None;
+                    report(&e);
+                }
             }
         }
         if needs_flush(self.persisted.as_deref()) {
@@ -352,7 +369,10 @@ impl Startup {
                 Ok(()) => match finish(&mut w) {
                     None => return late(),
                     Some(Ok(saved)) => self.persisted = Some(saved),
-                    Some(Err(e)) => report(&e),
+                    Some(Err(e)) => {
+                        self.persisted = None;
+                        report(&e);
+                    }
                 },
                 Err(e) => report(&e),
             }
@@ -384,6 +404,10 @@ impl Startup {
                 self.retry_delay = Duration::ZERO;
             }
             Ok(Err(e)) => {
+                // A failed write may have replaced the stored setup before it failed (the RAM copy renamed, the
+                // selection beside it not written: `selection::publish`): the next candidate is written even
+                // when it equals the setup stored before.
+                self.persisted = None;
                 if self.retry_delay.is_zero() {
                     eprintln!("oos-ui: {}", e);
                 }
@@ -489,6 +513,38 @@ mod tests {
         at(&mut s, "a", 13);
         at(&mut s, "a", 200);
         assert!(jobs.try_recv().is_err());
+    }
+
+    // Break it catches: a write that failed after it replaced the stored setup (the RAM copy renamed, its selection
+    // not published) taken as having stored nothing, so a return to the setup stored before is never written again,
+    // neither by a promotion nor by the flush at exit, and a restart restores the failed candidate.
+    #[test]
+    fn after_a_failed_write_the_setup_stored_before_is_written_again() {
+        for at_exit in [false, true] {
+            let (mut s, jobs, results) = manual();
+            at(&mut s, "a", 0);
+            at(&mut s, "a", 10);
+            assert_eq!(jobs.try_recv().unwrap(), "a");
+            results.send(Ok("a".into())).unwrap();
+            at(&mut s, "b", 11);
+            at(&mut s, "b", 21);
+            assert_eq!(jobs.try_recv().unwrap(), "b");
+            results.send(Err(std::io::Error::other("selection not published"))).unwrap();
+            if at_exit {
+                let writer = std::thread::spawn(move || {
+                    let job = jobs.recv().unwrap();
+                    results.send(Ok(job.clone())).unwrap();
+                    job
+                });
+                s.flush("a".into());
+                assert_eq!(writer.join().unwrap(), "a", "the flush writes the setup stored before again");
+                assert_eq!(s.persisted.as_deref(), Some("a"));
+            } else {
+                at(&mut s, "a", 22);
+                at(&mut s, "a", 32);
+                assert_eq!(jobs.try_recv().unwrap(), "a", "the promotion writes the setup stored before again");
+            }
+        }
     }
 
     #[test]

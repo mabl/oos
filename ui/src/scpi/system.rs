@@ -42,11 +42,18 @@ impl Scpi {
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {
             if kw(nodes[1], "SET") && !query {
+                let single = |m: &Model| m.trig_mode == TrigMode::Single && m.run == RunState::Run;
+                let entered = !single(&ui.m);
                 let r = arg
                     .split_once('=')
                     .ok_or("no '='".to_string())
                     .and_then(|(k, v)| crate::store::set(&mut ui.m, k.trim(), v.trim()));
                 match r {
+                    // a key that starts a Single arms it as `:SINGle` does, with a receipt of its own
+                    Ok(()) if entered && single(&ui.m) => {
+                        ui.scpi_arm_operation();
+                        ui.settings_changed_after_single();
+                    }
                     Ok(()) => ui.mark_changed(),
                     Err(e) => self.push_err(format!("-224,\"Illegal parameter value\" {}", e)),
                 }

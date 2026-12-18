@@ -246,6 +246,15 @@ pub(super) struct Stop {
     pub final_req: u64,
     /// waiting for the final frame: until when (`STOP_FINAL_WAIT`)
     pub final_until: Option<f64>,
+    /// a hold published at the last record of a Single or a software segment set (`Ui::hold_record_taken`), under the
+    /// final request of that run: the owner may acknowledge it before any step sees the STOP. A step that finds the
+    /// acquisition running again releases it, and that is a start (`Ui::step_run_state`), with a new final request for
+    /// the next STOP, also when no step saw the acquisition stopped
+    pub held: bool,
+    /// an explicit STOP of the MHO's own path with nothing shown (`Ui::own_stop`): held, no first record taken, in
+    /// place once the owner has acknowledged its final request; RUN ends it. Also a Single of the own path that ended
+    /// without a record (a counted Average Single cancelled or aborted), seen by the step that sees its STOP
+    pub empty: bool,
     /// the software trigger of the record shown at the stop (s from the hardware trigger point), kept for the
     /// records read again
     pub ti_off: Option<f64>,
@@ -399,6 +408,65 @@ impl Ui {
         std::mem::take(&mut self.stop.memory_run)
     }
 
+    /// An explicit STOP (the RUN/STOP key, `:STOP`) on the MHO's own path with nothing shown. A source started in STOP
+    /// still takes its first record; this STOP withdraws the request at once, under a new final request and a new
+    /// generation (`Source::mho_stop_empty`), so that no capture armed, in its read or queued before it reaches the
+    /// empty screen. It is in place when the held owner has acknowledged that request (`Shared::final_ack`), not when
+    /// the wait for it ends. A STOP repeated while it waits keeps its request and its deadline; one after the wait
+    /// ended, answered or not, is a new request with a new receipt. An auto set-up under way is cancelled, so that its
+    /// end does not bring back the RUN it started from. A claimed counted Average Single keeps its own cancellation,
+    /// and a shown record the STOP of a running acquisition.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn own_stop(&mut self, was_running: bool) {
+        if self.m.run != RunState::Stop || self.last[0].is_some() || self.record_mode() || !self.src.mho_own() {
+            return;
+        }
+        self.auto_cancel("Auto set-up cancelled by STOP");
+        if self.m.trig_mode == TrigMode::Single && self.src.mho_counted_generation(self.m.hw_stamp) {
+            return;
+        }
+        let waiting = self.stop.empty && self.stop.final_until.is_some();
+        if was_running || !waiting {
+            self.stop.final_req += 1;
+            self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
+        }
+        self.stop.empty = true;
+        self.src.mho_stop_empty(self.stop.final_req);
+    }
+
+    /// Whether the live acquisition's owner ended (G-ACQ-57). A stored-reference or SIM session takes no live record
+    /// and goes on.
+    fn live_owner_ended(&self) -> bool {
+        #[cfg(oos_board = "mho")]
+        return !self.record_mode() && self.src.mho_owner_ended();
+        #[cfg(not(oos_board = "mho"))]
+        false
+    }
+
+    /// The MHO's own owner ended (G-ACQ-57): live STOP, and nothing asked of it completes. A STOP waiting for its final
+    /// frame and a Single are no longer active, so `*OPC?` reports them cancelled; an auto set-up on its records ends
+    /// with the set-up from before it (`auto_cancel`). The records accepted before stay.
+    fn owner_ended(&mut self) {
+        self.auto_cancel("Auto set-up cancelled: the acquisition has ended");
+        if self.m.run == RunState::Run {
+            self.m.run = RunState::Stop;
+            self.m.status = TrigStatus::Stop;
+            self.toast("The acquisition has ended");
+        }
+        self.stop.final_until = None;
+    }
+
+    /// Frames the screen took from the queue and does not accept (their owner ended, G-ACQ-57): left out as an obsolete
+    /// view in the queue's own count and the pipeline's (`Source::mho_exclude`), as the queue leaves out a frame of
+    /// settings the screen has left (ADR 0088). A frame read again or one the deposit workers count with
+    /// their batch is not counted here (`Frame::queue_counts`). Only the MHO's own owner ends.
+    fn leave_out_unaccepted<'a>(&self, frames: impl IntoIterator<Item = &'a crate::board::Frame>) {
+        #[cfg(oos_board = "mho")]
+        self.src.mho_exclude(frames.into_iter().filter(|f| f.queue_counts()).count() as u64);
+        #[cfg(not(oos_board = "mho"))]
+        let _ = frames;
+    }
+
     /// One frame: the polls, the run state, the records of this step, their measurements and the trace brightness.
     pub fn step(&mut self, dt_wall: f64) {
         self.step_polls(dt_wall);
@@ -419,10 +487,12 @@ impl Ui {
         let persist = PERSIST[self.m.persist].1;
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
-        // a source started in STOP (replay) still shows its first record, unless the screen was cleared
+        // a source started in STOP (replay) still shows its first record, unless the screen was cleared or stopped
+        // explicitly on the MHO's own path (`own_stop`)
         let (session, mut drew) = (self.record_mode(), (false, false, None, None));
         if !session
             && live
+            && !self.stop.empty
             && (self.m.run == RunState::Run
                 || self.stop.final_until.is_some()
                 || (self.last[0].is_none() && !self.cleared))
@@ -508,6 +578,16 @@ impl Ui {
         self.m.clamp_offsets();
     }
 
+    /// A board that applies only some settings puts the others back and says which (`Board::hold_to`).
+    pub(super) fn hold_to_board(&mut self) {
+        if self.src.is_hw() {
+            if let Some(why) = board().hold_to(&mut self.m) {
+                self.mark_changed();
+                self.toast(&why);
+            }
+        }
+    }
+
     /// Trigger level changes, SINGLE arming, the channels of the platform and the sources that point at them.
     fn step_guards(&mut self) {
         if (self.m.trig_level, self.m.trig_level2) != self.seen.level {
@@ -517,11 +597,23 @@ impl Ui {
             }
             self.seen.level = (self.m.trig_level, self.m.trig_level2);
         }
+        #[cfg(oos_board = "mho")]
+        self.mho_single_qualifiers_edited();
         // SINGLE armed: from here on only what comes after the press counts
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
         if single && !self.single_armed {
             self.m.hw_stamp += 1;
             self.hw_avg_restart();
+            // on the MHO's own path a new SINGLE starts a new set of software segments, also one pressed while
+            // running or after a STOP this step did not see: no record of an older Single counts
+            #[cfg(oos_board = "mho")]
+            if self.src.mho_own() && !self.seg_hw_on() {
+                self.seg.n = 0;
+                if self.m.segments > 0 {
+                    self.history.recs.clear();
+                    self.history.pos = None;
+                }
+            }
         }
         self.single_armed = single;
         #[cfg(oos_board = "mho")]
@@ -529,16 +621,15 @@ impl Ui {
             self.m.run = RunState::Stop;
             self.toast("Average Single ended without a result; press Single to start again");
         }
-        // a board that applies only some settings puts the others back and says which (`Board::hold_to`)
-        if self.src.is_hw() {
-            if let Some(why) = board().hold_to(&mut self.m) {
-                self.mark_changed();
-                self.toast(&why);
-            }
+        if self.live_owner_ended() {
+            self.owner_ended();
         }
+        self.hold_to_board();
         #[cfg(oos_board = "mho")]
         {
             self.ops.single_before_step = false;
+            let own_single = self.single_armed && self.src.mho_own();
+            self.ops.single_qualifiers = own_single.then(|| self.mho_single_qualifiers());
         }
         self.bus_candidate_guard_tick();
         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
@@ -563,14 +654,54 @@ impl Ui {
         self.cal_poll();
     }
 
+    /// On the MHO's own path the segments and zones decide which candidate ends a Single, and the source names its
+    /// trigger: a change of any while the Single runs, also from the panel (the segment picker, a zone drawn or
+    /// cleared), is a settings edit of that Single (`single_settings_edited`): a new receipt and stamp, and no segment
+    /// or zone hit of the old one counts. A command edit is compared at once (`mho_single_current`); this check
+    /// catches the panel's.
+    #[cfg(oos_board = "mho")]
+    fn mho_single_qualifiers_edited(&mut self) {
+        let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
+        let now = self.mho_single_qualifiers();
+        let edited = self.ops.single_qualifiers.as_ref().is_some_and(|q| {
+            q.stamp == now.stamp && (q.segments != now.segments || q.zones != now.zones || q.source != now.source)
+        });
+        if single && self.single_armed && edited {
+            self.single_settings_edited();
+        }
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn mho_single_qualifiers(&self) -> super::scpi_operations::SingleQualifiers {
+        super::scpi_operations::SingleQualifiers {
+            stamp: self.m.hw_stamp,
+            receipt: self.ops.single,
+            segments: self.m.segments,
+            zones: self.m.zones.to_vec(),
+            source: (self.m.trigger_wave(), self.m.trig_la),
+        }
+    }
+
+    /// Whether the running Single is the one the last step armed on the own path, with its receipt and qualifiers: only
+    /// then may an edit that leaves the owner's request as it is keep it. A Single entered again between two steps
+    /// (`:SYSTem:SET`) or got back from a session (`leave_session`) is armed anew, with a receipt of its own.
+    #[cfg(oos_board = "mho")]
+    pub(super) fn mho_single_current(&self) -> bool {
+        self.single_armed && self.ops.single_qualifiers.as_ref() == Some(&self.mho_single_qualifiers())
+    }
+
     /// RUN and STOP edges: segments, average restart, the final frame of a STOP; the segment switch and whether
     /// the final frame is taken.
     fn step_run_state(&mut self) -> (bool, bool) {
         // segmented recording: a new RUN/SINGLE starts a new set of segments
         let running = self.m.run == RunState::Run;
         let hw_seg = self.seg_hw_on();
-        // RUN after STOP: the hardware average starts over (stock clears it on every state change)
-        if running && !self.seen.running {
+        // RUN after STOP: the hardware average starts over. A RUN or Single
+        // given after a Single or segment set published its hold, before a step saw it stopped, starts as well: the
+        // STOP's receipt that hold answered is not the next one's (`Stop::held`)
+        let released = running && std::mem::take(&mut self.stop.held);
+        let start = running && (!self.seen.running || released);
+        if start {
             self.hw_avg_restart();
             // the final-frame request of the next STOP, counted here so that a `*OPC?` taken with the STOP, before
             // this step sees it, waits for it (`OperationToken::Stop`)
@@ -593,33 +724,59 @@ impl Ui {
                 }
             }
         }
+        // A live RUN ends an explicit empty STOP. Even if STOP and RUN fell between two steps, the owner may
+        // have acknowledged the STOP already. Playback keeps the latch for the live screen it returns to.
+        let session = self.record_mode();
+        if running && !session && std::mem::take(&mut self.stop.empty) {
+            self.stop.final_until = None;
+            if !start {
+                self.stop.final_req += 1;
+            }
+        }
         // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
-        // stops arming; until it is here the records go on (docs/fork/stop-exact.md)
-        if !running && self.seen.running {
-            if self.stop_wants_final() {
+        // stops arming; until it is here the records go on (docs/fork/stop-exact.md). A STOP with nothing shown on
+        // the MHO's own path waits for the owner instead (`own_stop`)
+        let ended = self.live_owner_ended();
+        if !running && self.seen.running && !(self.stop.empty && !session) {
+            if self.stop_wants_final() && !ended {
                 self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
-            } else {
+            } else if !ended {
                 self.scpi_finish_operation(OperationToken::Stop(self.stop.final_req));
             }
         }
+        // a Single of the own path that ended with nothing shown (a counted Average Single cancelled by an edit or a
+        // STOP, or aborted, keeps its own cancellation and not `own_stop`'s) leaves the screen held and empty: no
+        // first record is taken in STOP for it. A source started in STOP sees no such edge and still takes one
+        #[cfg(oos_board = "mho")]
+        if !running
+            && self.seen.running
+            && !session
+            && self.m.trig_mode == TrigMode::Single
+            && self.last[0].is_none()
+            && !self.cleared
+            && self.src.mho_own()
+        {
+            self.stop.empty = true;
+        }
         // held while stopped, unless the screen still waits for a first record (a source started in STOP, as the
-        // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm
-        let needs_raw = self.needs_raw();
-        let hold = !running && (self.last[0].is_some() || self.cleared);
+        // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm, and so does
+        // an explicit STOP of the MHO's own path (`own_stop`)
+        let hold = !running && (self.last[0].is_some() || self.cleared || self.stop.empty);
         #[cfg(oos_board = "mho")]
         let hold = {
             if !running && self.seen.running {
                 self.src.mho_stop_counted(self.m.hw_stamp);
+                self.src.mho_single_trials(None);
             }
+            // a stored-reference or SIM session takes no live record: the own path stays held, nothing published
             hold || (!running && self.src.mho_counted_generation(self.m.hw_stamp))
+                || (self.record_mode() && self.src.mho_own())
         };
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
         let epoch = self.statistics_epoch();
-        let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
-        let request = candidate.as_mut().unwrap_or(&mut self.m);
-        let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
+        let final_done = self.hw_hold_request(hold, |m| {
             if let Some(p) = crate::drawpipe::pipe() {
                 // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
                 // the view admits a batch
@@ -627,9 +784,6 @@ impl Ui {
                 p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             }
         });
-        if let Some(candidate) = candidate {
-            self.m.hw_stamp = candidate.hw_stamp;
-        }
         self.seen.running = running;
         // the clock floors while the hardware runs (`clockfloor`, `perf.clocks`)
         if self.src.is_hw() {
@@ -792,6 +946,11 @@ impl Ui {
         take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
         let mut frames = self.src.drain_newest();
         self.drop_stale_own_average(&mut frames);
+        // taken before the owner ended, but not yet accepted: nothing of it is drawn (G-ACQ-57)
+        if self.live_owner_ended() {
+            self.leave_out_unaccepted(&frames);
+            frames.clear();
+        }
         // the newest raw deep record, also of a frame the workers draw (its readers are the screen's)
         let average = self.m.acq == AcqMode::Average;
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
@@ -1009,6 +1168,8 @@ impl Ui {
             let refused = |rec: &Record| {
                 zones && !crate::zone::pass(&m.zones, &crate::wave::extremes(rec, m)[..], rec.t0, rec.dt)
             };
+            #[cfg(oos_board = "mho")]
+            let candidate = r.is_some();
             match r {
                 Some(mut rec) if refused(&rec) => {
                     // zone trigger: not a qualifying record
@@ -1041,6 +1202,11 @@ impl Ui {
                 }
                 None => {}
             }
+            // a candidate of the Single taken and not its end: the own path takes the next one, not before
+            #[cfg(oos_board = "mho")]
+            if candidate && self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
+                self.src.mho_single_trials(Some(self.m.hw_stamp));
+            }
             if self.m.run == RunState::Stop && self.stop.final_until.is_none() {
                 break;
             }
@@ -1053,6 +1219,12 @@ impl Ui {
     /// One record kept: conditioned, drawn, into the history, and the end of segments or SINGLE; true stops the
     /// loop.
     fn step_commit(&mut self, mut rec: Record, take: &mut StepTake, hw_seg: bool) -> bool {
+        // the acceptance: a record taken before the owner ended, converted while it ended, is not kept and completes
+        // nothing (G-ACQ-57)
+        if self.live_owner_ended() {
+            self.leave_out_unaccepted(rec.raw.as_ref().map(|r| &*r.frame));
+            return true;
+        }
         self.bus_candidate_committed();
         self.m.status = if rec.triggered { TrigStatus::Triggered } else { TrigStatus::Auto };
         self.condition_record(&mut rec);
@@ -1128,6 +1300,7 @@ impl Ui {
             self.seg.n += 1;
             // hardware segments end when the thread has read them all back (`seg_poll`)
             if !hw_seg && self.seg.n >= self.seg_count() {
+                self.hold_record_taken();
                 if self.m.trig_mode == TrigMode::Single {
                     self.scpi_finish_operation(OperationToken::Single(self.ops.single));
                 }
@@ -1136,6 +1309,7 @@ impl Ui {
                 return true;
             }
         } else if self.m.trig_mode == TrigMode::Single && !self.last[0].as_ref().is_some_and(|r| r.partial) {
+            self.hold_record_taken();
             self.scpi_finish_operation(OperationToken::Single(self.ops.single));
             self.m.run = RunState::Stop;
             if let Some((_, _, updates)) =
@@ -1150,6 +1324,31 @@ impl Ui {
             return true;
         }
         false
+    }
+
+    /// The end of a Single or of a software segmented recording, at its last record: on the MHO own path the hold is
+    /// published before the receipt completes, so that a remote read after `*OPC?` finds the stopped record (the
+    /// retained record backs RAW only while held). Elsewhere, and for STOP, the next step publishes it.
+    fn hold_record_taken(&mut self) {
+        #[cfg(oos_board = "mho")]
+        if self.src.mho_own() {
+            self.hw_hold_request(true, |_| {});
+            self.stop.held = true;
+        }
+    }
+
+    /// The hold and the request the hardware acquires (`Source::hw_hold`): the mixed-bus candidate's model where that
+    /// mode runs, whose stamp the screen takes over. `publish` runs with the request when the hold is released.
+    fn hw_hold_request(&mut self, hold: bool, publish: impl FnOnce(&Model)) -> bool {
+        let needs_raw = self.needs_raw();
+        let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+        let request = candidate.as_mut().unwrap_or(&mut self.m);
+        let final_done =
+            self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, publish);
+        if let Some(candidate) = candidate {
+            self.m.hw_stamp = candidate.hw_stamp;
+        }
+        final_done
     }
 
     /// The weight of the next record in the software average, None when it starts the average over: after a Clear,
@@ -1699,6 +1898,67 @@ mod polls_tests {
         once.sort();
         once.dedup();
         assert_eq!(once.len(), listed.len(), "a poll is listed twice");
+    }
+}
+
+#[cfg(test)]
+mod run_state_tests {
+    use super::*;
+
+    /// A screen that ran a step and took the last record of a Single that published its hold (`Stop::held`).
+    fn held_after_single() -> Ui {
+        let mut ui = Ui::new(Source::Demo { t: 0.0 });
+        ui.m.run = RunState::Run;
+        ui.step_run_state();
+        (ui.m.run, ui.stop.held) = (RunState::Stop, true);
+        ui
+    }
+
+    /// RUN before any step saw the Single's STOP: a start, with a new final request for the next STOP, and the
+    /// segments of the new run start over; the hold is released once.
+    #[test]
+    fn a_run_after_a_published_hold_takes_a_new_stop_request() {
+        let mut ui = held_after_single();
+        (ui.m.segments, ui.seg.n) = (2, 2);
+        let req = ui.stop.final_req;
+        ui.m.run = RunState::Run;
+        ui.step_run_state();
+        assert_eq!((ui.stop.final_req, ui.seg.n, ui.stop.held), (req + 1, 0, false));
+        ui.step_run_state();
+        assert_eq!(ui.stop.final_req, req + 1, "a running step after the release is no start");
+    }
+
+    /// A step that sees the STOP keeps the request the hold carried for that STOP; the RUN after it is one start.
+    #[test]
+    fn a_seen_stop_keeps_the_held_request_and_the_run_after_it_counts_once() {
+        let mut ui = held_after_single();
+        let req = ui.stop.final_req;
+        ui.step_run_state();
+        assert_eq!((ui.stop.final_req, ui.stop.held, ui.seen.running), (req, true, false));
+        ui.m.run = RunState::Run;
+        ui.step_run_state();
+        assert_eq!((ui.stop.final_req, ui.stop.held), (req + 1, false));
+    }
+
+    /// An empty STOP and a RUN after the published hold in the same batch: one new request, not two.
+    #[test]
+    fn an_empty_stop_released_with_the_hold_counts_once() {
+        let mut ui = held_after_single();
+        let req = ui.stop.final_req;
+        (ui.stop.empty, ui.m.run) = (true, RunState::Run);
+        ui.step_run_state();
+        assert_eq!((ui.stop.final_req, ui.stop.empty, ui.stop.held), (req + 1, false, false));
+    }
+
+    /// Without a published hold a running step is no start (main's behaviour).
+    #[test]
+    fn running_on_without_a_hold_is_no_start() {
+        let mut ui = Ui::new(Source::Demo { t: 0.0 });
+        ui.m.run = RunState::Run;
+        ui.step_run_state();
+        let req = ui.stop.final_req;
+        ui.step_run_state();
+        assert_eq!(ui.stop.final_req, req);
     }
 }
 
