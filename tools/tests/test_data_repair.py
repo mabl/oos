@@ -119,6 +119,7 @@ class Scripted(unittest.TestCase):
             (self.root / f"rc.{n}").write_text(f"{rc}\n")
             (self.root / f"out.{n}").write_text(out)
         env = dict(os.environ, PATH=f"{self.root / 'bin'}:{os.environ['PATH']}", OOS_BOARD_FILE="./board",
+                   HOST_PATH=os.environ["PATH"],
                    TMPDIR=str(self.root / "tmp"), LC_ALL="C")
         result = subprocess.run(["sh", "script"], cwd=self.root, env=env, capture_output=True, text=True,
                                 timeout=60)

@@ -136,6 +136,7 @@ class Journal(unittest.TestCase):
         for name in ("writes", "reads", "copies"):
             (root / name).unlink(missing_ok=True)
         environment = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", OOS_BOARD_FILE="./board",
+                           HOST_PATH=os.environ["PATH"],
                            TMPDIR=str(root / "tmp"), CUT="", DATA_JOURNAL="", LC_ALL="C")
         environment.update(env)
         result = subprocess.run(["sh", script], cwd=root, env=environment, capture_output=True, text=True,

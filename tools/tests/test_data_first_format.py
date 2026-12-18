@@ -6,6 +6,7 @@ the same UUID, hash seed and time. The host's cmp, awk, sha256sum, od, sed and t
 import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ BACKUP_SUPERBLOCK = 8193 * 1024
 # Stands in for mke2fs: a superblock with the ext magic at 1024 and a backup at 8193 KiB, both with runs of zeros
 # inside, from nothing but its arguments and E2FSPROGS_FAKE_TIME. NONDET=1 adds the process id (a build that makes
 # other bytes), SECTOR0=1 writes into sector 0.
-MKE2FS = r"""#!/usr/bin/env python3
+MKE2FS = f"#!{sys.executable}" + r"""
 import hashlib, os, sys
 args = sys.argv[1:]
 uuid = args[args.index("-U") + 1]
@@ -42,7 +43,7 @@ with open(args[-1], "r+b") as image:
 # dd with the operands the script uses. A write to the area must flush the card (conv=notrunc,fsync) and is traced as
 # "write FIRST COUNT" (sectors); CUT=N:K stops the N-th such write after K bytes and kills the script, as a power loss
 # would. Without conv=notrunc it truncates its output, as GNU dd does.
-DD = r"""#!/usr/bin/env python3
+DD = f"#!{sys.executable}" + r"""
 import os, signal, sys
 ops = dict(arg.split("=", 1) for arg in sys.argv[1:])
 assert set(ops) <= {"if", "of", "bs", "skip", "seek", "count", "conv"}, ops
@@ -82,7 +83,7 @@ FAKES = {
     "mke2fs-e2fsprogs": MKE2FS,
     "dd": DD,
     "date": f"#!/bin/sh\necho {NOW}",
-    "wc": '#!/bin/sh\n/usr/bin/wc "$@" | /usr/bin/tr -d " "',
+    "wc": '#!/bin/sh\nPATH=$HOST_PATH\nwc "$@" | tr -d " "',
     "e2fsck": "#!/bin/sh\necho check >> trace",
     "mount": "#!/bin/sh\necho mount >> trace",
     "mkdir": "#!/bin/sh\nexit 0",
@@ -122,7 +123,7 @@ class FirstFormat(unittest.TestCase):
         (root / "trace").write_text("")
         (root / "writes").unlink(missing_ok=True)
         environment = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", OOS_BOARD_FILE="./board",
-                           TMPDIR=str(root / "tmp"), CUT="", NONDET="0", SECTOR0="0", LC_ALL="C")
+                           HOST_PATH=os.environ["PATH"], TMPDIR=str(root / "tmp"), CUT="", NONDET="0", SECTOR0="0", LC_ALL="C")
         environment.update(env)
         result = subprocess.run(["sh", "script"], cwd=root, env=environment, capture_output=True, text=True,
                                 timeout=120)

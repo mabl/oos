@@ -18,9 +18,10 @@ BIN = ROOT / "rootfs/initramfs/bin"
 # One line per start: the status, then `+N` (the uptime goes on N s), `off` (stopped on purpose, as oos-update's
 # stop_ui does) or `kill:SIG` (killed by a signal). An empty script stops it as stop_ui does.
 FAKE_UI = r"""#!/bin/sh
+PATH=$HOST_PATH
 echo "ui $*" >> "$DIR/trace"
 line=$(head -n 1 "$DIR/codes")
-tail -n +2 "$DIR/codes" > "$DIR/codes.next"; /bin/mv "$DIR/codes.next" "$DIR/codes"
+tail -n +2 "$DIR/codes" > "$DIR/codes.next"; mv "$DIR/codes.next" "$DIR/codes"
 if [ -n "$WAIT_STABLE" ]; then echo $$ > "$DIR/ui.pid"; fi
 [ -n "$line" ] || { : > "$OOS_TMP/oos-ui.off"; exit 143; }
 set -- $line
@@ -30,11 +31,11 @@ for w; do
     +*) up=$(cut -d' ' -f1 "$DIR/proc/uptime"); up=${up%%.*}; echo "$((up + ${w#+})).25 0.00" > "$DIR/proc/uptime"
         if [ -n "$WAIT_STABLE" ]; then
             : > "$DIR/advanced"; i=0
-            while grep -q '^exit' "$DIR/oos/oos-ui.exits" && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+            while grep -q '^exit' "$DIR/oos/oos-ui.exits" && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
             grep -q '^exit' "$DIR/oos/oos-ui.exits" && echo "not cleared while running" >> "$DIR/trace"
         fi ;;
     off) : > "$OOS_TMP/oos-ui.off" ;;
-    hold) while [ ! -e "$DIR/release" ]; do /bin/sleep 0.05; done ;;
+    hold) while [ ! -e "$DIR/release" ]; do sleep 0.05; done ;;
     kill:*) kill -"${w#kill:}" $$ ;;
     esac
 done
@@ -43,20 +44,22 @@ exit "$code"
 # The delays between starts are recorded; the stable timer's 600 s pass at once when WAIT_STABLE is set (after the
 # fake oos-ui moved the uptime on), else never. With REAL_SLEEP every sleep takes its time.
 FAKE_SLEEP = r"""#!/bin/sh
+PATH=$HOST_PATH
 if [ "$1" = 600 ]; then
-    [ -z "$REAL_SLEEP" ] || exec /bin/sleep 600
+    [ -z "$REAL_SLEEP" ] || exec sleep 600
     [ -n "$WAIT_STABLE" ] || exit 1
-    i=0; while [ ! -e "$DIR/advanced" ] && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+    i=0; while [ ! -e "$DIR/advanced" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
     exit 0
 fi
 echo "sleep $1" >> "$DIR/trace"
-[ -z "$REAL_SLEEP" ] || exec /bin/sleep "$1"
+[ -z "$REAL_SLEEP" ] || exec sleep "$1"
 """
 # The n-th rename of the ledger (FAIL_MV_AT) fails.
 FAKE_MV = r"""#!/bin/sh
 n=$(($(cat "$DIR/mv.count" 2>/dev/null || echo 0) + 1)); echo $n > "$DIR/mv.count"
 [ "$n" = "${FAIL_MV_AT:-0}" ] && exit 1
-exec /bin/mv "$@"
+PATH=$HOST_PATH
+exec mv "$@"
 """
 
 
@@ -85,7 +88,7 @@ class Unit(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_TMP=str(d / "tmp"),
                         OOS_DATA=str(d / "oos"), OOS_PROC=str(d / "proc"), OOS_UI=str(d / "bin/oos-ui"),
                         OOS_UI_EXITS=str(BIN / "oos-ui-exits"), OOS_BOOT_ID=str(d / "boot_id"),
-                        OOS_UPTIME=str(d / "proc/uptime"), WAIT_STABLE="",
+                        OOS_UPTIME=str(d / "proc/uptime"), WAIT_STABLE="", HOST_PATH=os.environ["PATH"],
                         OOS_CRASH_SAVE=str(BIN / "oos-crash-save"), OOS_CONF=str(BIN / "oos-conf"),
                         OOS_CONF_FILES=str(d / "oos/system.conf"), OOS_PSTORE=str(d / "pstore"))
 
@@ -422,13 +425,13 @@ for p; do
     echo "$sig $p" >> "$DIR/kills"
     awk -v p="$p" -v s="$sig" '!($1 == p && ($2 == "term" || ($2 == "kill" && s == "KILL")))' \
         "$DIR/procs" > "$DIR/procs.n"
-    /bin/mv "$DIR/procs.n" "$DIR/procs"
+    PATH=$HOST_PATH mv "$DIR/procs.n" "$DIR/procs"
 done""",
 }
 # The real processes of this test by their exact /proc/PID/comm, as busybox's pidof matches them
 REAL_PIDOF = r"""f=1
 for d in /proc/[0-9]*; do
-    c=$(cat "$d/comm" 2>/dev/null) || continue
+    IFS= read -r c 2>/dev/null < "$d/comm" || continue
     for n; do
         if [ "$c" = "$n" ] && tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF "DIR=$DIR"; then
             printf '%s ' "${d#/proc/}"; f=0
@@ -443,7 +446,7 @@ class DeployStop(Unit):
 
     def scope(self, fakes):
         for name, body in dict(fakes, ssh=FAKE_SSH, setsid='echo "$*" >> "$DIR/started"',
-                               sleep="/bin/sleep 0.05").items():
+                               sleep="PATH=$HOST_PATH sleep 0.05").items():
             path = self.d / ("host" if name == "ssh" else "scope") / name
             path.parent.mkdir(exist_ok=True)
             path.write_text(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")

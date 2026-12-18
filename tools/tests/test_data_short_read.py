@@ -34,8 +34,8 @@ FAKES = {
 esac""",
     # wc and tr are the system's, without the padding of the host's wc (BusyBox and GNU print a bare number); TR_FAIL=1
     # makes the zero scan fail before it emits anything
-    "wc": '/usr/bin/wc "$@" | /usr/bin/tr -d " "',
-    "tr": '[ "$TR_FAIL" = 1 ] && exit 1\nexec /usr/bin/tr "$@"',
+    "wc": 'PATH=$HOST_PATH\nwc "$@" | tr -d " "',
+    "tr": '[ "$TR_FAIL" = 1 ] && exit 1\nPATH=$HOST_PATH\nexec tr "$@"',
     # the first format stops here: nothing reaches the card
     "mke2fs-e2fsprogs": 'echo format >> trace\nexit 1',
     "e2fsck": 'echo check >> trace',
@@ -67,7 +67,7 @@ class DataAreaReads(unittest.TestCase):
         (root / "script").write_text(source)
         env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", OOS_BOARD_FILE="./board",
                    TMPDIR=str(root / "tmp"), MAGIC="0", FOREIGN="0", TR_FAIL="0", SECTOR_BYTES=str(HEAD), SECTOR_STATUS="0",
-                   AREA_BYTES=str(AREA), AREA_STATUS="0")
+                   HOST_PATH=os.environ["PATH"], AREA_BYTES=str(AREA), AREA_STATUS="0")
         env.update({key: str(value) for key, value in fake.items()})
         result = subprocess.run(["sh", "script"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
         return result, (root / "trace").read_text().splitlines()
