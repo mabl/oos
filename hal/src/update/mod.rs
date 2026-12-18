@@ -604,8 +604,7 @@ pub fn kexec_stage(
         // reached into them and the started kernel found no root (seen on the unit). kexec-tools loads above them.
         match running_tree {
             Some(run) => {
-                let old_dt = fdt::rsce_file(&booted, fdt::TREE)
-                    .map_err(|e| format!("the running image's device tree: {}", e))?;
+                let old_dt = fdt::tree_of(&booted).map_err(|e| format!("the running image's device tree: {}", e))?;
                 let (t, _) =
                     fdt::with_loader_changes(old_dt, old_dt, run).map_err(|e| format!("the device tree: {}", e))?;
                 Some(t)
@@ -616,9 +615,8 @@ pub fn kexec_stage(
         let Some(run) = running_tree else {
             return Err("the image brings another device tree than the one this scope started with, and this build cannot start a kernel with another tree".into());
         };
-        let new_dt = fdt::rsce_file(dt, fdt::TREE).map_err(|e| format!("the new image's device tree: {}", e))?;
-        let old_dt =
-            fdt::rsce_file(&booted, fdt::TREE).map_err(|e| format!("the running image's device tree: {}", e))?;
+        let new_dt = fdt::tree_of(dt).map_err(|e| format!("the new image's device tree: {}", e))?;
+        let old_dt = fdt::tree_of(&booted).map_err(|e| format!("the running image's device tree: {}", e))?;
         let (t, n) =
             fdt::with_loader_changes(new_dt, old_dt, run).map_err(|e| format!("the new device tree: {}", e))?;
         r.say(format!("device tree: another one; the kexec start tries it, with the {} changes the loader made to the running one", n));
