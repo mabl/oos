@@ -37,7 +37,7 @@ pub mod reconcile;
 pub mod release;
 
 pub use card::Card;
-use card::{check_image, Region};
+use card::{check_image, check_image_for, Region};
 use hash::{hex, unhex};
 use std::path::{Path, PathBuf};
 
@@ -370,6 +370,19 @@ pub fn running_build() -> Option<String> {
     std::fs::read_to_string("/etc/oos-build").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A package for an image started by `backend`, and that image: `pkg::verify`, `check_image` and
+/// `Backend::check_startable`, nothing on the card looked at. Also refuses a package from before packages named their
+/// way of starting: one for a card of our own carries the stock target with a raw device tree.
+pub fn check_package<'a>(
+    package: &'a [u8],
+    keys: &[[u8; 32]],
+    backend: card::Backend,
+) -> Result<(pkg::Header, &'a [u8]), String> {
+    let (h, img) = pkg::verify(package, keys, backend)?;
+    check_image_for(img, backend)?;
+    Ok((h, img))
+}
+
 /// Verify `package`, keep the image in `recovery` as the rollback image (when it is a confirmed or hand-installed
 /// one), write the new image, read it back, mark it on trial and arm OOS for the next power-on.
 pub fn install(
@@ -383,6 +396,8 @@ pub fn install(
     install_locked(card, state_path, package, keys, opt)
 }
 
+/// `install` under the lock. A package for the other way of starting (its target, and its image: `check_image_for`)
+/// is refused before anything is written: its image would not start.
 fn install_locked(
     card: &mut Card,
     state_path: &Path,
@@ -391,7 +406,7 @@ fn install_locked(
     opt: &InstallOpt,
 ) -> Result<Report, String> {
     let mut r = Report::default();
-    let (h, img) = pkg::verify(package, keys)?;
+    let (h, img) = pkg::verify(package, keys, card.backend)?;
     let m = &h.manifest;
     r.say(format!(
         "package: build {}, kernel {}, {} bytes, signature ok (key {})",
@@ -400,7 +415,7 @@ fn install_locked(
         m.size,
         hex(&m.key)
     ));
-    let info = check_image(img)?;
+    let info = check_image_for(img, card.backend)?;
     if info.len != img.len() {
         return Err(format!("image is {} bytes, its sections end at {}", img.len(), info.len));
     }
@@ -434,9 +449,9 @@ fn install_locked(
             }
             // the same image again: never copied into the slot (that would replace the last good one)
         } else {
-            match check_image(&b) {
+            match check_image_for(&b, card.backend) {
                 Ok(_) => cur_img = Some((b, sha)),
-                Err(e) => r.say(format!("recovery holds a damaged image ({}): not kept", e)),
+                Err(e) => r.say(format!("recovery holds an image this card cannot start ({}): not kept", e)),
             }
         }
     } else {
@@ -588,7 +603,7 @@ pub fn kexec_stage(
     }
     // (the dry run's own last line says nothing was written: true, but the kexec start follows)
     r.lines.pop();
-    let (h, img) = pkg::verify(package, keys)?;
+    let (h, img) = pkg::verify(package, keys, card.backend)?;
     let m = &h.manifest;
     if !kexec::announced(m) {
         return Err(format!("build {} does not finish a kexec start (its package has no 'trial kexec' line): install it with --no-kexec", short(&m.build)));
@@ -785,7 +800,8 @@ fn rollback_locked(
             short(&prev.build)
         ));
     }
-    let info = check_image(&b)?;
+    let info = check_image_for(&b, card.backend)
+        .map_err(|e| format!("the rollback slot holds build {}, but {}: nothing written", short(&prev.build), e))?;
     // the card decides, not the state: a cut write may have left something else there
     let (_, in_recovery) = card.read_image(Region::Recovery, prev.len as usize).map_err(io("reading recovery"))?;
     if in_recovery == prev.sha256 {
@@ -837,7 +853,7 @@ pub fn arm_checked(card: &mut Card, state_path: &Path) -> Result<bool, String> {
     }
     let h = card.header(Region::Recovery).map_err(io("reading recovery"))?.ok_or("no image in recovery: not armed")?;
     let (b, _) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
-    check_image(&b)?;
+    check_image_for(&b, card.backend).map_err(|e| format!("recovery: {}: not armed", e))?;
     card.arm_oos()
 }
 
@@ -848,7 +864,7 @@ pub fn arm_by_hand(card: &mut Card, state_path: &Path) -> Result<bool, String> {
     let _l = lock(state_path)?;
     let h = card.header(Region::Recovery).map_err(io("reading recovery"))?.ok_or("no image in recovery: not armed")?;
     let (b, _) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
-    check_image(&b).map_err(|e| format!("recovery: {}: not armed", e))?;
+    check_image_for(&b, card.backend).map_err(|e| format!("recovery: {}: not armed", e))?;
     card.arm_oos()
 }
 

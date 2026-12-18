@@ -2,7 +2,7 @@
 
 //! The package verifier refuses corruption at the boundaries of every authenticated section.
 
-use oos_hal::update::{ed25519, hash, pkg};
+use oos_hal::update::{card::Backend, ed25519, hash, pkg};
 
 #[test]
 fn flipped_bit_boundaries() {
@@ -11,7 +11,7 @@ fn flipped_bit_boundaries() {
     let keys = [ed25519::public_key(&seed)];
     let image = b"synthetic recovery image";
     let package = pkg::build(&seed, "20260101-000000", "test", image).unwrap();
-    let (header, data) = pkg::verify(&package, &keys).unwrap();
+    let (header, data) = pkg::verify(&package, &keys, Backend::StockRecovery).unwrap();
     assert_eq!(data, image);
 
     let signed_end = header.manifest.signed_text().len();
@@ -27,7 +27,7 @@ fn flipped_bit_boundaries() {
     ] {
         let mut damaged = package.clone();
         damaged[offset] ^= 1;
-        let error = pkg::verify(&damaged, &keys).unwrap_err();
+        let error = pkg::verify(&damaged, &keys, Backend::StockRecovery).unwrap_err();
         assert!(error.contains(expected), "byte {offset}: {error}");
     }
 
@@ -40,7 +40,7 @@ fn flipped_bit_boundaries() {
         corrupted_signature[offset] ^= 1;
         let mut damaged = package.clone();
         damaged[signature_start..signature_end].copy_from_slice(hash::hex(&corrupted_signature).as_bytes());
-        let error = pkg::verify(&damaged, &keys).unwrap_err();
+        let error = pkg::verify(&damaged, &keys, Backend::StockRecovery).unwrap_err();
         assert!(error.contains("SIGNATURE INVALID"), "signature byte {offset}: {error}");
     }
 }

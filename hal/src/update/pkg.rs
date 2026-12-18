@@ -20,12 +20,17 @@
 //! header names the image's SHA-256, so it covers the image too. The signed size must end exactly at EOF.
 //! The line order is fixed (the parsed header must print back to exactly the signed bytes), and the unsigned `sig` line
 //! is taken only as `sign_manifest` writes it. Later versions can add `name value` lines between `sha256` and `key`.
+//!
+//! The target names the board family and how its image is started (`card::Backend::update_target`):
+//! `<family>-recovery` (`dho900-recovery`) for `recovery` of the stock card, which the stock loader starts;
+//! `<family>-uboot` for a card of our own with U-Boot. A package is installed only by an image of its family started
+//! the same way.
 
+use super::card::Backend;
 use super::ed25519;
 use super::hash::{hex, lower_hex, sha256, unhex, Sha256};
 
 pub const MAGIC: &str = "OOS-UPDATE 1";
-pub const TARGET: &str = crate::target::ACTIVE.update_target;
 /// Longest header accepted.
 pub const MAX_HEADER: usize = 4096;
 
@@ -40,6 +45,16 @@ pub struct Manifest {
     pub key: [u8; 8],
     /// Further signed `name value` lines, in order.
     pub extra: Vec<(String, String)>,
+}
+
+/// What a package for this family names as its target when its image is started by `backend`.
+pub fn target(backend: Backend) -> String {
+    backend.update_target(&crate::target::ACTIVE)
+}
+
+/// The way of starting a package's target names, for this family; None for a target of another family.
+pub fn backend_of(t: &str) -> Option<Backend> {
+    Backend::ALL.into_iter().find(|b| target(*b) == t)
 }
 
 impl Manifest {
@@ -75,7 +90,7 @@ pub fn key_id(pk: &[u8; 32]) -> [u8; 8] {
     id
 }
 
-/// Header + image, signed with `seed`.
+/// Header + image for the stock loader, signed with `seed`.
 pub fn build(seed: &[u8; 32], build: &str, kernel: &str, image: &[u8]) -> Result<Vec<u8>, String> {
     build_with(seed, build, kernel, image, &[])
 }
@@ -88,7 +103,19 @@ pub fn build_with(
     image: &[u8],
     extra: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
-    assemble(seed, build, kernel, image, extra, None)
+    build_for(seed, Backend::StockRecovery, build, kernel, image, extra)
+}
+
+/// `build_with` for an image started by `backend` (its target, `target`).
+pub fn build_for(
+    seed: &[u8; 32],
+    backend: Backend,
+    build: &str,
+    kernel: &str,
+    image: &[u8],
+    extra: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    assemble(seed, backend, build, kernel, image, extra, None)
 }
 
 /// The release statement a release job adds (`release`, ADR 0106): the tag, the SHA-256 of the Sigstore bundle that
@@ -108,14 +135,28 @@ pub fn build_release(
     image: &[u8],
     extra: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
+    build_release_for(seed, Backend::StockRecovery, rel, build, kernel, image, extra)
+}
+
+/// `build_release` for an image started by `backend`.
+pub fn build_release_for(
+    seed: &[u8; 32],
+    backend: Backend,
+    rel: &Release,
+    build: &str,
+    kernel: &str,
+    image: &[u8],
+    extra: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     if !super::release::tag_ok(rel.tag) {
         return Err(format!("release '{}' is not a tag vX.Y.Z", rel.tag));
     }
-    assemble(seed, build, kernel, image, extra, Some(rel))
+    assemble(seed, backend, build, kernel, image, extra, Some(rel))
 }
 
 fn assemble(
     seed: &[u8; 32],
+    backend: Backend,
     build: &str,
     kernel: &str,
     image: &[u8],
@@ -140,7 +181,7 @@ fn assemble(
     }
     let pk = ed25519::public_key(seed);
     let mut m = Manifest {
-        target: TARGET.into(),
+        target: target(backend),
         build: build.into(),
         kernel: kernel.into(),
         size: image.len() as u64,
@@ -256,13 +297,12 @@ fn key_list(keys: &[[u8; 32]]) -> String {
     keys.iter().map(|k| hex(&key_id(k))).collect::<Vec<_>>().join(", ")
 }
 
-/// Full check of a package in memory: signature, target, size and SHA-256 of the image. Returns the header and the image.
-pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8]), String> {
+/// Full check of a package in memory: signature, target (this family, its image started by `backend`), size and
+/// SHA-256 of the image. Returns the header and the image.
+pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]], backend: Backend) -> Result<(Header, &'a [u8]), String> {
     let h = verify_header(pkg, keys)?;
     let m = &h.manifest;
-    if m.target != TARGET {
-        return Err(format!("package is for '{}', this unit takes '{}'", m.target, TARGET));
-    }
+    check_target(m, backend)?;
     let len = usize::try_from(m.size).map_err(|_| "image end offset overflows")?;
     let end = h.data_offset.checked_add(len).ok_or("image end offset overflows")?;
     if end > pkg.len() {
@@ -287,6 +327,24 @@ pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8])
     Ok((h, img))
 }
 
+/// The package names this family and `backend` as its target.
+pub fn check_target(m: &Manifest, backend: Backend) -> Result<(), String> {
+    let want = target(backend);
+    if m.target == want {
+        return Ok(());
+    }
+    Err(match backend_of(&m.target) {
+        Some(b) => format!(
+            "package is for '{}', an image started by {}; this image is started by {} and takes '{}'",
+            m.target,
+            b.describe(),
+            backend.describe(),
+            want
+        ),
+        None => format!("package is for '{}', this unit takes '{}'", m.target, want),
+    })
+}
+
 /// Public keys from text: one 64-digit hex key per line, `#` starts a comment.
 pub fn parse_keys(text: &str) -> Vec<[u8; 32]> {
     text.lines()
@@ -301,13 +359,14 @@ mod tests {
     use super::*;
 
     const SEED: [u8; 32] = [42; 32];
+    const STOCK: Backend = Backend::StockRecovery;
 
     #[test]
     fn round_trip_and_tampering() {
         let img: Vec<u8> = (0..5000u32).map(|i| (i * 13) as u8).collect();
         let pk = ed25519::public_key(&SEED);
         let pkg = build(&SEED, "20261105-170000 kernel 6.12.115+", "6.12.115+", &img).unwrap();
-        let (h, data) = verify(&pkg, &[pk]).unwrap();
+        let (h, data) = verify(&pkg, &[pk], STOCK).unwrap();
         assert_eq!(data, &img[..]);
         assert_eq!(h.manifest.build_key(), "20261105-170000");
         assert_eq!(h.manifest.size, 5000);
@@ -317,40 +376,76 @@ mod tests {
 
         // unknown key
         let other = ed25519::public_key(&[1; 32]);
-        assert!(verify(&pkg, &[other]).unwrap_err().contains("unknown key"));
+        assert!(verify(&pkg, &[other], STOCK).unwrap_err().contains("unknown key"));
         // changed header byte (build id)
         let mut p2 = pkg.clone();
         let at = p2.windows(8).position(|w| w == b"20261105").unwrap();
         p2[at + 7] = b'9';
-        assert!(verify(&p2, &[pk]).unwrap_err().contains("SIGNATURE INVALID"));
+        assert!(verify(&p2, &[pk], STOCK).unwrap_err().contains("SIGNATURE INVALID"));
         // changed image byte
         let mut p3 = pkg.clone();
         let n = p3.len();
         p3[n - 10] ^= 1;
-        assert!(verify(&p3, &[pk]).unwrap_err().contains("SHA-256 MISMATCH"));
+        assert!(verify(&p3, &[pk], STOCK).unwrap_err().contains("SHA-256 MISMATCH"));
         // truncated
-        assert!(verify(&pkg[..pkg.len() - 1], &[pk]).unwrap_err().contains("truncated"));
+        assert!(verify(&pkg[..pkg.len() - 1], &[pk], STOCK).unwrap_err().contains("truncated"));
         // a line added after the signature is not accepted as part of the header
         let text_end = h.data_offset - 1;
         let mut p4 = pkg[..text_end].to_vec();
         p4.extend_from_slice(b"target other\n\n");
         p4.extend_from_slice(&img);
-        assert!(verify(&p4, &[pk]).is_err());
+        assert!(verify(&p4, &[pk], STOCK).is_err());
         // not a package at all
-        assert!(verify(b"ANDROID!....", &[pk]).is_err());
+        assert!(verify(b"ANDROID!....", &[pk], STOCK).is_err());
     }
 
     #[test]
     fn extra_lines_are_signed_and_kept() {
         let pk = ed25519::public_key(&SEED);
         let pkg = build_with(&SEED, "20261108-080000", "6.12.115+", b"image", &[("trial", "kexec")]).unwrap();
-        let (h, _) = verify(&pkg, &[pk]).unwrap();
+        let (h, _) = verify(&pkg, &[pk], STOCK).unwrap();
         assert_eq!(h.manifest.extra, vec![("trial".to_string(), "kexec".to_string())]);
         let mut p2 = pkg.clone();
         let at = p2.windows(5).position(|w| w == b"kexec").unwrap();
         p2[at] = b'K';
-        assert!(verify(&p2, &[pk]).unwrap_err().contains("SIGNATURE INVALID"));
+        assert!(verify(&p2, &[pk], STOCK).unwrap_err().contains("SIGNATURE INVALID"));
         assert!(build_with(&SEED, "b", "k", b"i", &[("size", "1")]).is_err());
+    }
+
+    /// The stock loader keeps the family's target, the one every package had before; U-Boot has a target of its own.
+    /// Every family and way of starting has its own target.
+    #[test]
+    fn the_target_names_family_and_backend() {
+        use crate::target::FAMILIES;
+        assert_eq!(target(STOCK), crate::target::ACTIVE.update_target);
+        let mut all: Vec<String> = FAMILIES.iter().flat_map(|t| Backend::ALL.map(|b| b.update_target(t))).collect();
+        assert_eq!(all[..2], ["dho900-recovery", "dho900-uboot"]);
+        for t in FAMILIES {
+            let family = t.update_target.strip_suffix("-recovery").expect("a family's target ends in -recovery");
+            assert_eq!(Backend::Uboot.update_target(t), format!("{}-uboot", family));
+        }
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), FAMILIES.len() * Backend::ALL.len());
+        for b in Backend::ALL {
+            assert_eq!(backend_of(&target(b)), Some(b));
+            assert_eq!(Backend::from_name(b.name()), Some(b));
+        }
+        assert_eq!(backend_of("other-recovery"), None);
+    }
+
+    /// A package for one way of starting is refused by the other, and says what it is for.
+    #[test]
+    fn a_package_is_refused_by_the_other_backend() {
+        let pk = ed25519::public_key(&SEED);
+        let uboot = build_for(&SEED, Backend::Uboot, "20261108-080000", "k", b"image", &[]).unwrap();
+        let stock = build(&SEED, "20261108-080000", "k", b"image").unwrap();
+        assert!(verify(&uboot, &[pk], Backend::Uboot).is_ok());
+        assert!(verify(&stock, &[pk], STOCK).is_ok());
+        let e = verify(&uboot, &[pk], STOCK).unwrap_err();
+        assert!(e.contains("started by U-Boot") && e.contains(&target(Backend::Uboot)), "{}", e);
+        let e = verify(&stock, &[pk], Backend::Uboot).unwrap_err();
+        assert!(e.contains("started by the stock loader") && e.contains(&target(STOCK)), "{}", e);
     }
 
     #[test]
