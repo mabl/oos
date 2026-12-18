@@ -1,0 +1,95 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-part NAME: the device of the boot card's GPT partition named NAME (a card of our own with U-Boot, whose board
+# file says OOS_BOOT_BACKEND=uboot). Prints /dev/mmcblk0pN; or the reason on stderr, nothing on stdout and exit 1.
+# Every caller writes to or mounts what it gets, so a name alone is not enough: the partition has to be on the boot
+# card (mmcblk0, whose device path has the board's OOS_CARD_CONTROLLER as a whole component, `fe320000` or
+# `fe320000.mmc`), the only one of that card with the name, within the card, overlapping no other partition of it, and
+# where the card's layout puts it: OOS_GPT_PARTS in the board file, "NAME:START:SECTORS ...", sectors of 512 bytes,
+# written by the image build. START and SECTORS are exact, or with a `+` after them a least value: a data partition
+# (`oosdata:516096:32768+`, `rigol:516096+:1024000+`) may be larger and lie further on, as on a card made for another
+# size of it, which this image still has to mount (its update state is on it). A name the layout does not list, or
+# lists twice, is refused.
+# The kernel probes the SD host alongside the start of rcS, so the card or the partition may not be there yet: up to
+# 10 s for the partition (OOS_CARD_WAIT tries of 0.2 s), as oos-oneshot waits for the stock card. Each try first reads
+# the card's first sector: the kernel adds every partition of a disk before an open of it returns (the open waits for
+# or does the partition scan, under the disk's open mutex: block/genhd.c, block/bdev.c), so a partition of the name
+# that is not listed then is not one the scan is still adding, and none is counted before all are there.
+# OOS_SYS, OOS_DEVDIR: other roots for a test on the host (with OOS_TEST, regular files pass as the devices).
+. "${OOS_BOARD_FILE:-/etc/oos-board}"
+S=${OOS_SYS:-/sys}
+D=${OOS_DEVDIR:-/dev}
+name=$1
+die() { echo "oos-part: $name: $*" >&2; exit 1; }
+number() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; }
+device() { [ -b "$1" ] || { [ -n "${OOS_TEST:-}" ] && [ -f "$1" ]; }; }
+[ -n "$name" ] || die "no partition name given"
+want=
+for p in $OOS_GPT_PARTS; do
+	case "$p" in "$name":*)
+		[ -z "$want" ] || die "named more than once in the card's layout (OOS_GPT_PARTS in the board file)"
+		want=${p#"$name":}
+		;;
+	esac
+done
+[ -n "$want" ] || die "not a partition of the card's layout (OOS_GPT_PARTS in the board file)"
+wstart=${want%%:*} wsize=${want#*:}
+number "${wstart%+}" && number "${wsize%+}" && [ "$wstart:$wsize" = "$want" ] ||
+	die "the card's layout gives it as $want, not START:SECTORS with an optional + after each"
+[ -n "$OOS_CARD_CONTROLLER" ] || die "the board file names no card controller (OOS_CARD_CONTROLLER)"
+disk=$S/block/mmcblk0
+
+# One look at the card. Returns 0 with the partition in $found, or 1 with the reason in $why for another try; refuses
+# at once what a wait does not change.
+look() {
+	[ -e "$disk" ] || { why="no card mmcblk0"; return 1; }
+	path=$(readlink -f "$disk/device") || die "cannot resolve the device of mmcblk0"
+	case "$path/" in
+	*/"$OOS_CARD_CONTROLLER"/* | */"$OOS_CARD_CONTROLLER".*/*) ;;
+	*) die "mmcblk0 is not the boot card (controller $OOS_CARD_CONTROLLER)" ;;
+	esac
+	device "$D/mmcblk0" && head -c 512 "$D/mmcblk0" > /dev/null 2>&1 ||
+		{ why="cannot read $D/mmcblk0"; return 1; }
+	# every partition of mmcblk0 (a directory with a `partition` file): one whose uevent cannot be read could be the
+	# other partition of the name, so it is refused rather than skipped; one read without PARTNAME has no name
+	found= others=
+	for d in "$disk"/mmcblk0p*; do
+		[ -e "$d/partition" ] || continue
+		u=$(cat "$d/uevent" 2>/dev/null) || die "cannot read the uevent of ${d##*/}"
+		dn=$(printf '%s\n' "$u" | sed -n 's/^DEVNAME=//p')
+		[ -n "$dn" ] || die "the uevent of ${d##*/} has no DEVNAME"
+		[ "$dn" = "${d##*/}" ] || die "the uevent of ${d##*/} names the device $dn"
+		at="$(cat "$d/start" 2>/dev/null):$(cat "$d/size" 2>/dev/null)"
+		number "${at%:*}" && number "${at#*:}" || die "cannot read the start and size of ${d##*/}"
+		if printf '%s\n' "$u" | grep -qx "PARTNAME=$name"; then
+			[ -z "$found" ] || die "more than one partition of mmcblk0 has this name"
+			found=$d have=$at
+		else
+			others="$others $at"
+		fi
+	done
+	[ -n "$found" ] || { why="no partition of mmcblk0 has this name"; return 1; }
+}
+
+i=0
+until look; do
+	[ "$i" -lt "${OOS_CARD_WAIT:-50}" ] || die "$why"
+	i=$((i + 1))
+	sleep 0.2
+done
+start=${have%:*} size=${have#*:}
+case "$wstart" in *+) [ "$start" -ge "${wstart%+}" ] ;; *) [ "$start" = "$wstart" ] ;; esac &&
+	case "$wsize" in *+) [ "$size" -ge "${wsize%+}" ] ;; *) [ "$size" = "$wsize" ] ;; esac ||
+	die "${found##*/} is at sector:size $have, the card's layout says $want"
+end=$((start + size))
+sectors=$(cat "$disk/size" 2>/dev/null) && number "$sectors" || die "cannot read the size of mmcblk0"
+[ "$size" -gt 0 ] && [ "$end" -le "$sectors" ] ||
+	die "${found##*/} at sector:size $have does not lie within the card ($sectors sectors)"
+for o in $others; do
+	[ "$end" -le "${o%:*}" ] || [ $((${o%:*} + ${o#*:})) -le "$start" ] ||
+		die "${found##*/} at sector:size $have overlaps another partition of mmcblk0 (at $o)"
+done
+dev=$D/${found##*/}
+device "$dev" || die "no block device $dev"
+echo "$dev"

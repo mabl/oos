@@ -5,9 +5,28 @@
 # Legacy misc commands are left alone: they are not used for normal power-on selection.
 # Exit status: 0 the updater restored the selection and read it back after a checked flush (verified); 2 the shell
 # fallback restored it or found it already stock (not verified: BusyBox sync reports no error, and the readback may
-# come from the page cache); 1 the selection was not restored.
+# come from the page cache); 1 the selection was not restored. On a card of our own (below): 0 the start count was
+# reset and read back from the card, 1 it was not.
 dev=${OOS_DEV:-/dev/mmcblk0}
 log=${OOS_LOG:-/dev/kmsg}
+# A card of our own with U-Boot has no stock system to go back to. U-Boot counts the starts in the first sector of
+# the partition `oos-boot` ("OOSB" and a 32-bit count) and starts the rollback image after three that never got here;
+# reaching rcS ends the count. A start that hangs after this point is the update's trial to judge (oos-update).
+# The sector is written whole (magic, count 0, zeros), synced, dropped from the cache and read back: a reset that
+# did not reach the card would let U-Boot roll back a good image, so only a verified one is reported as done.
+# The board file names the backend; read here, before the stock card's disarm, which leaves such a card alone.
+[ ! -r "${OOS_BOARD_FILE:-/etc/oos-board}" ] || . "${OOS_BOARD_FILE:-/etc/oos-board}"
+if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
+	part=$("${OOS_BIN:-/bin}/oos-part" oos-boot 2>>$log) || { echo "oos-oneshot: no usable oos-boot partition, start count not reset" > $log; exit 1; }
+	printf 'OOSB' | dd of="$part" bs=512 count=1 conv=sync,notrunc,fsync 2>/dev/null \
+		|| { echo "oos-oneshot: START COUNT NOT RESET (write to $part failed)" > $log; exit 1; }
+	[ ! -b "$part" ] || blockdev --flushbufs "$part" 2>/dev/null \
+		|| { echo "oos-oneshot: START COUNT NOT RESET (the cached sector of $part cannot be dropped)" > $log; exit 1; }
+	{ printf 'OOSB'; head -c 508 /dev/zero; } | cmp -s -n 512 - "$part" \
+		|| { echo "oos-oneshot: START COUNT NOT RESET (read-back of $part differs)" > $log; exit 1; }
+	echo "oos-oneshot: start count reset (read back)" > $log
+	exit 0
+fi
 for i in $(seq 1 50); do { [ -b "$dev" ] || [ -f "$dev" ]; } && break; sleep 0.2; done
 { [ -b "$dev" ] || [ -f "$dev" ]; } || { echo "oos-oneshot: no $dev" > "$log"; exit 1; }
 exec > "$log" 2>&1

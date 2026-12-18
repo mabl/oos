@@ -218,6 +218,9 @@ fn provenance(p: &[u8], m: &pkg::Manifest, only: bool) {
     out!("package sha256 {}", hex(&update::hash::sha256(p)));
 }
 
+/// What a card of our own does instead of a boot selection.
+const NO_STOCK: &str = "a card of our own holds no stock system: U-Boot starts OOS at every power-on";
+
 fn read_file(p: &str) -> Vec<u8> {
     std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {}", p, e)))
 }
@@ -275,13 +278,19 @@ fn main() {
             );
         }
         "disarm" => {
-            open_card(&a, true).disarm_oos().unwrap_or_else(|e| die(&e));
+            let mut c = open_card(&a, true);
+            if !c.backend.has_stock() {
+                println!("nothing to disarm: {}", NO_STOCK);
+                return;
+            }
+            c.disarm_oos().unwrap_or_else(|e| die(&e));
             println!("next boot: stock");
         }
         "arm" => {
             need_data(&a);
             let mut c = open_card(&a, true);
             match update::arm_by_hand(&mut c, &state_path(&a)) {
+                Ok(_) if !c.backend.has_stock() => out!("{}; recovery holds an image it starts", NO_STOCK),
                 Ok(true) => out!("next boot: OOS"),
                 Ok(false) => out!("OOS was already selected"),
                 Err(e) => die(&e),
@@ -290,6 +299,14 @@ fn main() {
         "mode" => {
             need_data(&a);
             let p = state_path(&a);
+            // the mode chooses between OOS and stock for the power-on after a start: no choice without stock
+            if !card::Backend::of_board_file().has_stock() {
+                match a.rest.get(1).map(String::as_str) {
+                    None => out!("mode none: {}", NO_STOCK),
+                    Some(m) => die(&format!("mode {}: no boot mode on this card: {}", m, NO_STOCK)),
+                }
+                return;
+            }
             match a.rest.get(1).map(String::as_str) {
                 // the choice counts from the next power-on: the boot selection follows at once
                 Some("persist") => {
@@ -1032,10 +1049,10 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     if !done {
         return false;
     }
-    match c.boot_magic() {
-        Ok(m) if m == *b"OOSK" => {}
+    match c.starts_oos() {
+        Ok(true) => {}
         other => {
-            let why = other.map_or_else(|e| e.to_string(), |_| "OOS is not armed".into());
+            let why = other.map_or_else(|e| e, |_| "OOS is not armed".into());
             notice(&format!("Update installed, but automatic restart refused: {}", why));
             return false;
         }
@@ -1109,17 +1126,22 @@ fn status(a: &Args) {
             State::default()
         }
     };
-    match c.boot_magic() {
-        Ok(m) => out!(
-            "boot magic   {} ({})",
-            String::from_utf8_lossy(&m),
-            match &m {
-                b"OOSK" => "next power-on: OOS",
-                b"KRNL" => "next power-on: stock Android",
-                _ => "unexpected",
-            }
-        ),
-        Err(e) => out!("boot magic   unreadable: {}", e),
+    if !c.backend.has_stock() {
+        // no stock system and no boot magic: `boot` is no region of this card
+        out!("boot         card of our own, U-Boot (next power-on: OOS; oos-rollback after starts that did not reach rcS)");
+    } else {
+        match c.boot_magic() {
+            Ok(m) => out!(
+                "boot magic   {} ({})",
+                String::from_utf8_lossy(&m),
+                match &m {
+                    b"OOSK" => "next power-on: OOS",
+                    b"KRNL" => "next power-on: stock Android",
+                    _ => "unexpected",
+                }
+            ),
+            Err(e) => out!("boot magic   unreadable: {}", e),
+        }
     }
     if let Err(e) = c.check_layout() {
         out!("layout       {}", e);
@@ -1159,7 +1181,11 @@ fn status(a: &Args) {
         Some(n) => out!("trial        on trial, {} start(s) without confirmation", n),
         None => out!("trial        none"),
     }
-    out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if c.backend.has_stock() {
+        out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    } else {
+        out!("mode         none: {}", NO_STOCK);
+    }
     if let Some(e) = &st.current {
         out!("release      {}", release_of(e));
     }

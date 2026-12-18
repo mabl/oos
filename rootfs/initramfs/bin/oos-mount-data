@@ -9,23 +9,34 @@
 # First use: formatted (ext2, label "oosdata") only when the whole area is still zero, or to finish a first format a
 # power loss cut off (docs/boot.md, "First format"); anything else is left alone. A journal follows on an area that has
 # not finished a start yet (no /oos/setups), or on any ext2 area with `data.journal = on` (docs/boot.md, "Journal").
+# A card of our own with U-Boot (OOS_BOOT_BACKEND=uboot): the GPT partition `oosdata` (oos-part: on the boot card, the
+# only one of the name, where the card's layout puts it). The image build makes its file system, so it is never
+# formatted here, no first format is finished and no journal is added (those steps cover the stock card's 16 MiB area
+# only): without a file system /oos stays unmounted, and the card is left as it is; the check before the mount is the
+# same. OOS_BIN (and oos-part's OOS_SYS, OOS_DEVDIR): other roots for a test on the host.
 . "${OOS_BOARD_FILE:-/etc/oos-board}"
-P=/dev/mmcblk0p1
-S=/sys/class/block/mmcblk0p1
 RANDOM_UUID=/proc/sys/kernel/random/uuid
 grep -q ' /oos ' /proc/mounts && exit 0
-for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
-[ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
 AREA=$((65536 * 256))
-not_area() { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
-[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] || not_area
-# The first format makes the whole area ($AREA bytes). A partition, or a board description, with fewer sectors is
-# refused before anything is read or written, with the gap first.
-have=$(cat $S/size) && [ -n "$have" ] && have=$((have)) && want=$((AREA / 512)) && [ "$((OOS_OOSDATA_SECTORS))" -ge 0 ] ||
-	{ echo "oos-mount-data: cannot read the size of $P, not touching it"; exit 1; }
-[ "$have" -ge "$want" ] && [ "$((OOS_OOSDATA_SECTORS))" -ge "$want" ] ||
-	{ echo "oos-mount-data: $P is $((want - (have < OOS_OOSDATA_SECTORS ? have : OOS_OOSDATA_SECTORS))) sectors short: the layout needs $want, the partition has $have, the board names $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
-[ "$have" = "$OOS_OOSDATA_SECTORS" ] || not_area
+uboot=
+if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
+	uboot=1
+	P=$("${OOS_BIN:-/bin}/oos-part" oosdata) || { echo "oos-mount-data: no usable GPT partition oosdata, not touching the card"; exit 1; }
+else
+	P=/dev/mmcblk0p1
+	S=/sys/class/block/mmcblk0p1
+	for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
+	[ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
+	not_area() { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+	[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] || not_area
+	# The first format makes the whole area ($AREA bytes). A partition, or a board description, with fewer sectors is
+	# refused before anything is read or written, with the gap first.
+	have=$(cat $S/size) && [ -n "$have" ] && have=$((have)) && want=$((AREA / 512)) && [ "$((OOS_OOSDATA_SECTORS))" -ge 0 ] ||
+		{ echo "oos-mount-data: cannot read the size of $P, not touching it"; exit 1; }
+	[ "$have" -ge "$want" ] && [ "$((OOS_OOSDATA_SECTORS))" -ge "$want" ] ||
+		{ echo "oos-mount-data: $P is $((want - (have < OOS_OOSDATA_SECTORS ? have : OOS_OOSDATA_SECTORS))) sectors short: the layout needs $want, the partition has $have, the board names $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+	[ "$have" = "$OOS_OOSDATA_SECTORS" ] || not_area
+fi
 # dd also succeeds on a short read: a read of the area decides nothing unless it succeeded with every byte asked for
 R=$(mktemp) && N=$(mktemp) && I=$(mktemp) && F=$(mktemp) && L=$(mktemp) ||
 	{ echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }
@@ -104,7 +115,7 @@ dd if=$P bs=512 count=4 > "$R" 2>/dev/null || refuse_read "read error"
 whole 2048
 magic=$(od -An -tx1 -j1080 -N2 "$R" | tr -d ' ')
 started=
-if [ "$(head -c ${#INTENT_ID} "$R" | tr -d '\000')" = "$INTENT_ID" ]; then
+if [ -z "$uboot" ] && [ "$(head -c ${#INTENT_ID} "$R" | tr -d '\000')" = "$INTENT_ID" ]; then
 	fields=$(head -c 512 "$R" | tr -d '\000')
 	field() { printf '%s\n' "$fields" | sed -n "s/^$1=//p"; }
 	uuid=$(field uuid) seed=$(field seed) time=$(field time) want=$(field sha256)
@@ -122,6 +133,7 @@ if [ -n "$started" ]; then
 	echo "oos-mount-data: finishing the interrupted first format of $P"
 	finish
 elif [ "$magic" != 53ef ]; then
+	[ -z "$uboot" ] || { echo "oos-mount-data: $P holds no ext2 file system (the card image has one), not formatting it"; exit 1; }
 	# A cut while the intent was cleared can leave part of it with a complete filesystem: that has the magic, and the
 	# check below takes it as it is. Without the magic, every byte of the area must be zero.
 	read_area
@@ -244,7 +256,10 @@ no_owner_data() {
 	files=$(find /oos -type f ! -path '/oos/lost+found/*') || return 1
 	[ -z "$files" ]
 }
-if ! journaled "$R"; then
+if [ -n "$uboot" ]; then
+	journaled "$R" || [ "$(oos-conf data.journal)" != on ] ||
+		echo "oos-mount-data: data.journal = on adds no journal to a card of our own (its file system comes from the image build)"
+elif ! journaled "$R"; then
 	if no_owner_data; then
 		umount /oos && { add_journal ||
 			echo "oos-mount-data: from the next start on, $P gets its journal only with data.journal = on"

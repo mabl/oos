@@ -15,6 +15,12 @@
 //! Every write goes through `write_checked`: named byte ranges, a fresh stock-layout check, sync, cache eviction
 //! and readback. `write_image` pads images to whole sectors; boot selection writes exactly four bytes through
 //! Linux's buffered block device. Host raw readers use `boot/cardio.py` with whole-sector read-modify-write.
+//!
+//! A card of our own with U-Boot (`Backend::Uboot`, the image's board file says `OOS_BOOT_BACKEND=uboot`) has a GPT
+//! instead of the stock partition table, and `write_checked` checks the GPT in place of the stock layout. Its
+//! partitions `oos-image` and `oos-rollback` lie where `recovery` and the rollback slot lie on the stock card, so the
+//! regions above stay; there is no boot magic: U-Boot always starts `oos-image` and falls back to `oos-rollback` by
+//! itself.
 
 mod identity;
 
@@ -52,6 +58,48 @@ pub fn check_range(area: &str, offset: u64, len: usize) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// How the card is started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backend {
+    /// the stock Rockchip loader: the stock partition table, `recovery`, the boot magic in `boot`
+    StockRecovery,
+    /// our own U-Boot: a GPT with `oos-image` and `oos-rollback`, no boot magic
+    Uboot,
+}
+
+impl Backend {
+    /// From the board file of the running image (`OOS_BOOT_BACKEND`; $OOS_BOARD_FILE or /etc/oos-board); the stock
+    /// loader when the file or the key is missing.
+    pub fn of_board_file() -> Backend {
+        let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Backend::parse(&text)
+    }
+
+    pub fn parse(board_file: &str) -> Backend {
+        let v = board_file
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("OOS_BOOT_BACKEND="))
+            .next_back()
+            .map(|v| v.trim().trim_matches('"'));
+        if v == Some("uboot") {
+            Backend::Uboot
+        } else {
+            Backend::StockRecovery
+        }
+    }
+
+    /// The card holds the stock system next to OOS, and the boot magic chooses between them for the next power-on:
+    /// the stock card. A card of our own holds OOS only, which U-Boot starts at every power-on.
+    pub fn has_stock(self) -> bool {
+        self == Backend::StockRecovery
+    }
+}
+
+/// The GPT partitions of a card of our own, and the regions they must cover.
+pub const GPT_IMAGE: &str = "oos-image";
+pub const GPT_ROLLBACK: &str = "oos-rollback";
 
 /// The places of the card OOS writes images to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +229,7 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
 pub struct Card {
     f: File,
     write: bool,
+    pub backend: Backend,
     /// tests: the next write of this region stops half way, as in a power cut
     #[cfg(test)]
     pub cut: Option<Region>,
@@ -193,6 +242,7 @@ impl Card {
         Ok(Card {
             f,
             write,
+            backend: Backend::of_board_file(),
             #[cfg(test)]
             cut: None,
         })
@@ -210,8 +260,117 @@ impl Card {
         Ok(b)
     }
 
-    /// The stock partition table, required before every raw write.
+    /// The partition table, required before every raw write: the stock one, or on a card of our own the GPT with
+    /// `oos-image` and `oos-rollback` exactly on the two image regions.
     pub fn check_layout(&mut self) -> Result<(), String> {
+        match self.backend {
+            Backend::StockRecovery => self.check_parm(),
+            Backend::Uboot => self.check_gpt(),
+        }
+    }
+
+    /// The primary GPT, checked as a whole (a damaged, half-written or truncated card, or one of another layout, is
+    /// refused): header and entry array CRCs, the entry array before the usable range, the usable range on the card,
+    /// every used partition inside it, `oos-image` and `oos-rollback` once each, on the image regions and overlapped
+    /// by no other partition.
+    fn check_gpt(&mut self) -> Result<(), String> {
+        let refuse = |what: String| Err(format!("{}: not a sound GPT card of this build, nothing written", what));
+        let hdr = self.read(1, 512).map_err(|e| format!("cannot read the GPT header: {}", e))?;
+        if &hdr[..8] != b"EFI PART" {
+            return Err("no GPT on the card: not a card of this build, nothing written".into());
+        }
+        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(crate::bytes_at(b, o));
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(crate::bytes_at(b, o));
+        let hsize = u32_at(&hdr, 12) as usize;
+        if !(92..=512).contains(&hsize) {
+            return refuse(format!("GPT header size {}", hsize));
+        }
+        let mut h = hdr[..hsize].to_vec();
+        h[16..20].fill(0);
+        if crate::crc32(&h) != u32_at(&hdr, 16) {
+            return refuse("GPT header CRC mismatch".into());
+        }
+        let (my_lba, first_usable, last_usable) = (u64_at(&hdr, 24), u64_at(&hdr, 40), u64_at(&hdr, 48));
+        let (entries_lba, n, size) = (u64_at(&hdr, 72), u32_at(&hdr, 80) as usize, u32_at(&hdr, 84) as usize);
+        if my_lba != 1 {
+            return refuse(format!("GPT header says it lies at LBA {}", my_lba));
+        }
+        if !(128..=4096).contains(&size) || !size.is_power_of_two() || n == 0 || n > 1024 {
+            return refuse(format!("GPT with {} entries of {} bytes", n, size));
+        }
+        // the header's fields are the card's, not ours: an entry LBA near the end of the u64 range must not wrap
+        let Some(table_end) = entries_lba.checked_add(((n * size) as u64).div_ceil(SECTOR)) else {
+            return refuse(format!("GPT entries at LBA {}: past the end of any card", entries_lba));
+        };
+        if entries_lba < 2 || table_end > first_usable || first_usable > last_usable {
+            return refuse(format!(
+                "GPT entries at LBA {}..{}, usable LBA {}..{}",
+                entries_lba, table_end, first_usable, last_usable
+            ));
+        }
+        let sectors =
+            self.f.seek(SeekFrom::End(0)).map_err(|e| format!("cannot find the card's size: {}", e))? / SECTOR;
+        if last_usable >= sectors {
+            return refuse(format!(
+                "the card has {} sectors, its GPT uses up to LBA {} (a card too small, or a truncated image)",
+                sectors, last_usable
+            ));
+        }
+        let table = self.read(entries_lba, n * size).map_err(|e| format!("cannot read the GPT entries: {}", e))?;
+        if crate::crc32(&table) != u32_at(&hdr, 88) {
+            return refuse("GPT entry array CRC mismatch".into());
+        }
+        // the used entries (type GUID not zero): name, first and last sector
+        let mut parts = Vec::new();
+        for e in table.chunks(size).filter(|e| e[..16].iter().any(|&b| b != 0)) {
+            let name: String = char::decode_utf16(
+                e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0),
+            )
+            .map(|c| c.unwrap_or('?'))
+            .collect();
+            let (start, end) = (u64_at(e, 32), u64_at(e, 40));
+            if start > end || start < first_usable || end > last_usable {
+                return refuse(format!(
+                    "GPT partition {} is sectors {}..{}, outside the usable LBA {}..{}",
+                    name, start, end, first_usable, last_usable
+                ));
+            }
+            parts.push((name, start, end));
+        }
+        let mut images = Vec::new();
+        for (want, lba) in [(GPT_IMAGE, RECOVERY_LBA), (GPT_ROLLBACK, SLOT_LBA)] {
+            let mut it = parts.iter().enumerate().filter(|(_, p)| p.0 == want);
+            let Some((i, &(_, start, end))) = it.next() else {
+                return Err(format!(
+                    "GPT without {} and {}: not a card of this build, nothing written",
+                    GPT_IMAGE, GPT_ROLLBACK
+                ));
+            };
+            if it.next().is_some() {
+                return refuse(format!("GPT with more than one partition {}", want));
+            }
+            if start != lba || end + 1 < lba + IMAGE_SECTORS {
+                return Err(format!(
+                    "GPT partition {} is sectors {}..{}, not {} + {}: nothing written",
+                    want, start, end, lba, IMAGE_SECTORS
+                ));
+            }
+            images.push((i, want, start, end));
+        }
+        for &(i, want, start, end) in &images {
+            for (j, (name, s, e)) in parts.iter().enumerate() {
+                if j != i && *s <= end && start <= *e {
+                    return refuse(format!(
+                        "GPT partition {} (sectors {}..{}) overlaps {} (sectors {}..{})",
+                        name, s, e, want, start, end
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_parm(&mut self) -> Result<(), String> {
         let raw = self.read(PARM_LBA, 1024).map_err(|e| format!("cannot read the PARM block: {}", e))?;
         let text: String = raw.iter().filter(|&&c| c != 0).map(|&c| (c as char).to_ascii_lowercase()).collect();
         if !text.starts_with("parm") {
@@ -313,9 +472,26 @@ impl Card {
         Ok([b[0], b[1], b[2], b[3]])
     }
 
+    /// The next power-on starts OOS: on the stock card when `boot` begins with `OOSK` (Err for a magic that is neither
+    /// `OOSK` nor `KRNL`, or one that cannot be read); always on a card of our own, whose U-Boot starts `oos-image`
+    /// (`oos-rollback` after starts that did not reach rcS) and which has no `boot` to read.
+    pub fn starts_oos(&mut self) -> Result<bool, String> {
+        if !self.backend.has_stock() {
+            return Ok(true);
+        }
+        match &self.boot_magic().map_err(|e| format!("boot magic unreadable: {}", e))? {
+            b"OOSK" => Ok(true),
+            b"KRNL" => Ok(false),
+            m => Err(format!("unknown boot magic {m:02x?}")),
+        }
+    }
+
     /// Select OOS for the next power-on (`KRNL` -> `OOSK` at the start of `boot`, like `oos-boot-oos-again`).
-    /// Ok(false) when it already was `OOSK`.
+    /// Ok(false) when it already was `OOSK`, and always on a card of our own, which has only OOS.
     pub fn arm_oos(&mut self) -> Result<bool, String> {
+        if self.backend == Backend::Uboot {
+            return Ok(false);
+        }
         self.set_magic(b"OOSK", b"KRNL")
     }
 
@@ -323,6 +499,9 @@ impl Card {
     /// Before `recovery` is written: a power cut in the write then starts the intact stock image in `boot`. With `OOSK`
     /// the loader would refuse the half-written `recovery` and go on to `backup`, which may be empty (Rockusb).
     pub fn disarm_oos(&mut self) -> Result<bool, String> {
+        if self.backend == Backend::Uboot {
+            return Ok(false);
+        }
         self.set_magic(b"KRNL", b"OOSK")
     }
 

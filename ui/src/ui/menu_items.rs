@@ -338,7 +338,7 @@ impl Ui {
         ]
     }
 
-    /// The utility menu; Overclock only when it is switched on.
+    /// The utility menu; Overclock only when it is switched on, the boot selection only on the stock card.
     pub(super) fn utility_items(&self) -> Vec<Item> {
         let mut v = vec![
             Item::Offline,
@@ -359,6 +359,10 @@ impl Ui {
             Item::UpdateRollback,
             Item::Stock,
         ];
+        // a card of our own has no stock system to choose (update.rs)
+        if !self.boot_choice() {
+            v.retain(|i| !matches!(i, Item::BootMode | Item::BootAgain | Item::Stock));
+        }
         // overclocking loses samples at the full rate: only with `adc.overclock = on` (overclock.rs)
         if !overclock::shown(overclock::switch_on(), self.overclock.hz) {
             v.retain(|&i| i != Item::Overclock);

@@ -1268,5 +1268,205 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     other.try_lock().expect("the save finished and the caller released the lock");
 }
 
+/// What the next power-on starts: on the stock card its boot magic says, a card of our own always starts OOS and has no
+/// `boot` to read. Break it catches: a card of our own judged by the bytes at the stock card's `boot` (the kexec
+/// install that then refused its restart as "OOS is not armed").
+#[test]
+fn a_card_of_our_own_always_starts_oos() {
+    let f = Fake::new("starts-oos", None);
+    assert_eq!(f.card().starts_oos(), Ok(false));
+    f.poke(BOOT_LBA, b"OOSK");
+    assert_eq!(f.card().starts_oos(), Ok(true));
+    f.poke(BOOT_LBA, b"XXXX");
+    assert!(f.card().starts_oos().unwrap_err().contains("unknown boot magic"));
+    for magic in [b"KRNL", b"XXXX"] {
+        f.poke(BOOT_LBA, magic);
+        let mut c = f.card();
+        c.backend = Backend::Uboot;
+        assert_eq!(c.starts_oos(), Ok(true));
+    }
+    assert!(Backend::StockRecovery.has_stock() && !Backend::Uboot.has_stock());
+}
+
+/// A GPT as `sgdisk` writes it for a card of our own (header at LBA 1, 128 entries of 128 bytes from LBA 2, usable
+/// from LBA 34 to 34 sectors before the end of the test card) with these partitions (name, start, size), CRCs set.
+struct Gpt {
+    hdr: Vec<u8>,
+    table: Vec<u8>,
+}
+
+impl Gpt {
+    fn new(parts: &[(&str, u64, u64)]) -> Gpt {
+        let mut hdr = vec![0u8; 92];
+        hdr[..8].copy_from_slice(b"EFI PART");
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        let last = OOSDATA_LBA + 0x8000 - 1;
+        for (o, v) in [(24, 1), (32, last), (40, 34), (48, last - 33), (72, 2)] {
+            hdr[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        let mut table = vec![0u8; 128 * 128];
+        for (i, (n, start, size)) in parts.iter().enumerate() {
+            let e = &mut table[i * 128..(i + 1) * 128];
+            e[..16].copy_from_slice(&[1; 16]);
+            e[32..40].copy_from_slice(&start.to_le_bytes());
+            e[40..48].copy_from_slice(&(start + size - 1).to_le_bytes());
+            for (j, c) in n.encode_utf16().enumerate() {
+                e[56 + 2 * j..58 + 2 * j].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut g = Gpt { hdr, table };
+        g.seal();
+        g
+    }
+    /// Entry array CRC, then header CRC.
+    fn seal(&mut self) {
+        let a = crate::crc32(&self.table);
+        self.hdr[88..92].copy_from_slice(&a.to_le_bytes());
+        self.hdr[16..20].fill(0);
+        let h = crate::crc32(&self.hdr);
+        self.hdr[16..20].copy_from_slice(&h.to_le_bytes());
+    }
+    fn card(&self, name: &str) -> Fake {
+        let fk = Fake::new(name, None);
+        fk.poke(1, &self.hdr);
+        fk.poke(2, &self.table);
+        fk
+    }
+}
+
+fn gpt_card(name: &str, parts: &[(&str, u64, u64)]) -> Fake {
+    Gpt::new(parts).card(name)
+}
+
+fn uboot_layout(fk: &Fake) -> Result<(), String> {
+    let mut c = fk.card();
+    c.backend = Backend::Uboot;
+    c.check_layout()
+}
+
+const GOOD: [(&str, u64, u64); 4] = [
+    ("loader1", 64, 8000),
+    (GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS),
+    (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS),
+    ("oosdata", OOSDATA_LBA, 0x4000),
+];
+
+#[test]
+fn a_card_of_our_own_needs_both_image_partitions_on_the_image_regions() {
+    assert_eq!(uboot_layout(&gpt_card("gpt-good", &GOOD)), Ok(()));
+    // larger partitions are fine: the regions lie inside them
+    let larger = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS + 8), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS + 8)];
+    assert_eq!(uboot_layout(&gpt_card("gpt-larger", &larger)), Ok(()));
+
+    let missing = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS)];
+    assert!(uboot_layout(&gpt_card("gpt-missing", &missing)).unwrap_err().contains("GPT without"));
+    let moved = [(GPT_IMAGE, RECOVERY_LBA + 2048, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)];
+    assert!(uboot_layout(&gpt_card("gpt-moved", &moved)).unwrap_err().contains("nothing written"));
+    let short = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS - 1)];
+    assert!(uboot_layout(&gpt_card("gpt-short", &short)).unwrap_err().contains("nothing written"));
+}
+
+/// The good table with one property changed at a time: each is refused.
+#[test]
+fn a_card_of_our_own_needs_a_sound_gpt() {
+    let refused = |fk: &Fake, what: &str| {
+        let e = uboot_layout(fk).unwrap_err();
+        assert!(e.contains(what) && e.contains("nothing written"), "{}: {}", what, e);
+    };
+    let mut g = Gpt::new(&GOOD);
+    g.hdr[16] ^= 1;
+    refused(&g.card("gpt-hdr-crc"), "header CRC");
+    let mut g = Gpt::new(&GOOD);
+    g.hdr[48] ^= 1;
+    refused(&g.card("gpt-hdr-field"), "header CRC");
+    let mut g = Gpt::new(&GOOD);
+    g.table[40] ^= 1;
+    refused(&g.card("gpt-array-crc"), "entry array CRC");
+
+    let mut dup = GOOD.to_vec();
+    dup.push((GPT_IMAGE, OOSDATA_LBA + 0x4000, 0x1000));
+    refused(&gpt_card("gpt-dup", &dup), "more than one partition oos-image");
+    let mut over = GOOD.to_vec();
+    over[3] = ("oosdata", SLOT_LBA + IMAGE_SECTORS - 8, 0x4000);
+    refused(&gpt_card("gpt-overlap", &over), "overlaps oos-rollback");
+    let mut over = GOOD.to_vec();
+    over[1] = (GPT_IMAGE, RECOVERY_LBA, SLOT_LBA - RECOVERY_LBA + 1);
+    refused(&gpt_card("gpt-overlap-images", &over), "overlaps");
+    let mut outside = GOOD.to_vec();
+    outside[0] = ("loader1", 16, 8000);
+    refused(&gpt_card("gpt-outside", &outside), "outside the usable");
+
+    // a card too small for the table (a truncated image): the end of the rollback region is still on it
+    let fk = gpt_card("gpt-small", &GOOD);
+    std::fs::OpenOptions::new().write(true).open(fk.dir.join("card")).unwrap().set_len(OOSDATA_LBA * SECTOR).unwrap();
+    refused(&fk, "a card too small");
+
+    // an unused entry (type zero) is not a partition, whatever its name
+    let mut g = Gpt::new(&GOOD);
+    g.table[4 * 128 + 56..4 * 128 + 56 + 18].copy_from_slice(&utf16le(GPT_IMAGE));
+    g.seal();
+    assert_eq!(uboot_layout(&g.card("gpt-unused")), Ok(()));
+}
+
+/// Header fields from the card are refused without arithmetic that panics or wraps: an entry LBA near the end of the
+/// u64 range, an entry array beyond the card, zero sizes.
+#[test]
+fn a_malformed_gpt_header_is_refused_not_wrapped() {
+    let refused = |fk: &Fake, what: &str| {
+        let e = uboot_layout(fk).unwrap_err();
+        assert!(e.contains(what) && e.contains("nothing written"), "{}: {}", what, e);
+    };
+    let with = |fields: &[(usize, u64)]| {
+        let mut g = Gpt::new(&GOOD);
+        for &(o, v) in fields {
+            g.hdr[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        g.seal();
+        g
+    };
+    // 128 entries of 128 bytes are 32 sectors: these LBAs wrap past zero, the second to LBA 2 itself
+    refused(&with(&[(72, u64::MAX)]).card("gpt-lba-max"), "past the end of any card");
+    refused(&with(&[(72, u64::MAX - 29)]).card("gpt-lba-wrap"), "past the end of any card");
+    // the last LBA whose array end fits: refused by the range check, not as an overflow
+    let e = uboot_layout(&with(&[(72, u64::MAX - 32)]).card("gpt-lba-top")).unwrap_err();
+    assert!(e.contains("usable LBA") && !e.contains("past the end of any card"), "{}", e);
+    // an entry array beyond the card, the usable range after it: the card is too small for it
+    let past = OOSDATA_LBA + 0x8000 + 2;
+    refused(&with(&[(72, past), (40, past + 32), (48, past + 0x1000)]).card("gpt-lba-past"), "a card too small");
+    refused(&with(&[(40, u64::MAX - 1), (48, u64::MAX)]).card("gpt-usable-max"), "a card too small");
+
+    let mut g = Gpt::new(&GOOD);
+    g.hdr[80..84].fill(0);
+    g.seal();
+    refused(&g.card("gpt-no-entries"), "GPT with 0 entries");
+    let mut g = Gpt::new(&GOOD);
+    g.hdr[84..88].fill(0);
+    g.seal();
+    refused(&g.card("gpt-entry-size-0"), "entries of 0 bytes");
+    let mut g = Gpt::new(&GOOD);
+    g.hdr[12..16].fill(0);
+    g.seal();
+    refused(&g.card("gpt-header-size-0"), "GPT header size 0");
+    let fk = gpt_card("gpt-empty", &GOOD);
+    std::fs::OpenOptions::new().write(true).open(fk.dir.join("card")).unwrap().set_len(0).unwrap();
+    assert!(uboot_layout(&fk).unwrap_err().contains("cannot read the GPT header"));
+}
+
+fn utf16le(n: &str) -> Vec<u8> {
+    n.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
+}
+
+#[test]
+fn the_stock_card_is_not_a_card_of_our_own() {
+    // the U-Boot backend refuses the stock layout (no GPT), and the stock backend a card with a GPT only
+    assert!(uboot_layout(&Fake::new("gpt-stock", None)).unwrap_err().contains("no GPT"));
+    let fk = gpt_card("gpt-only", &[(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)]);
+    fk.poke(PARM_LBA, &[0u8; 1024]);
+    assert!(fk.card().check_layout().is_err());
+}
+
 mod reconcile;
 mod staged;

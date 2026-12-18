@@ -20,7 +20,8 @@ class CardWait(unittest.TestCase):
                     trace = root / "trace"
                     source = (ROOT / "rootfs/initramfs/bin" / name).read_text()
                     if name == "oos-mount-data":
-                        source = source[:source.index('[ "$(cat $S/start)"')]
+                        # the stock card's branch; a card of our own waits in oos-part (tools/tests/test_oos_part.py)
+                        source = source[:source.index('\t[ "$(cat $S/start)"')] + "fi\n"
                         source = source.replace("P=/dev/mmcblk0p1", f"P={node}").replace("[ -b $P ]", "[ -f $P ]")
                         source += '\necho ready > "$TRACE"\n'
                     board = root / "board"
