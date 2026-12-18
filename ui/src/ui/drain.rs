@@ -93,6 +93,8 @@ pub(super) struct Closing {
     /// the action is handed on, to `oos-data-close close`: the owners' threads check it before they write the card
     /// (the held save, the WLAN save) and skip the write. Cleared only by a clean return to Open.
     handed: Arc<AtomicBool>,
+    /// the action was handed on from a shut screen (`close_begin`): one the main loop does not send leaves it shut
+    from_shut: bool,
 }
 
 impl Ui {
@@ -142,6 +144,7 @@ impl Ui {
         if self.close.phase == Phase::Shut {
             // nothing can have been admitted since: the main loop tries the action again
             self.close.phase = Phase::Handed;
+            self.close.from_shut = true;
             self.power.action = Some(a);
             return;
         }
@@ -262,9 +265,33 @@ impl Ui {
         }
     }
 
+    /// The main loop did not send the action it was handed (the acquisition's release is not confirmed, or oos-ui is
+    /// ending): no close of the card ran. Writes are admitted again and oos-usb mounts again (its marks removed), unless
+    /// the state is unclean on its own: the screen was shut before the action (a close that did not come back), or the
+    /// drain or the setup flush gave up (`oos-data.unclean`, the card's report kept); then writes stay refused until the
+    /// next start, as after a close that did not come back. Only for an action handed on and taken by the main loop.
+    pub fn close_cancel(&mut self) {
+        if self.close.phase != Phase::Handed || self.power.action.is_some() {
+            return;
+        }
+        let unclean = self.close.dirs.as_ref().is_some_and(|d| d.tmp.join("oos-data.unclean").exists());
+        let shut = self.close.from_shut || unclean;
+        self.close_settle(shut);
+        if shut {
+            eprintln!("oos-ui: power action not sent; writes stay refused until the next start");
+        } else {
+            eprintln!("oos-ui: power action not sent; writes are admitted again");
+            if let Some(d) = &self.close.dirs {
+                let _ = std::fs::remove_file(d.tmp.join("oos-closing"));
+                let _ = std::fs::remove_file(d.tmp.join("oos-usb.closed"));
+            }
+        }
+    }
+
     /// The card did not come back from a close (`shut`): writes stay refused until the next start; else they are
     /// admitted again.
     fn close_settle(&mut self, shut: bool) {
+        self.close.from_shut = false;
         self.close.phase = if shut { Phase::Shut } else { Phase::Open };
         startup_store::gate(if shut { startup_store::Gate::Shut } else { startup_store::Gate::Open });
         self.close.kept &= shut;
@@ -648,6 +675,69 @@ mod tests {
         assert!(held_write(&f.dir.join("oos"), 1.0, &f.ui.close_handed()).is_ok());
         assert_eq!(startup_store::gate_now(), startup_store::Gate::Open, "the setup writer promotes again");
         assert_eq!(f.file("tmp/oos-usb.closed"), None, "oos-usb mounts again");
+    }
+
+    // Break it catches: a power action the main loop did not send (the acquisition's release not confirmed) taken for a
+    // close that failed: the closing mark left behind, writes and the setup writer refused and every USB stick kept
+    // unmounted for the rest of the boot, although the card was never closed.
+    #[test]
+    fn a_power_action_not_sent_after_a_clean_drain_admits_writes_and_usb_again() {
+        let mut f = Fixture::new("cancel");
+        f.ui.close_begin(PowerAction::Off);
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "unmounted\n").unwrap();
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action.take(), Some(PowerAction::Off));
+        // the main loop's last setup flush (`flush_setup`) took the gate, then it sent nothing
+        startup_store::gate(startup_store::Gate::Shut);
+        f.ui.close_cancel();
+        assert!(!f.ui.closing());
+        assert_eq!(f.file("tmp/oos-closing"), None, "oos-usb mounts again");
+        assert_eq!(f.file("tmp/oos-usb.closed"), None);
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Open, "the setup writer promotes again");
+        assert!(!f.ui.close_handed().load(Ordering::SeqCst), "owners write again");
+        f.frame(0.1);
+        assert!(!f.ui.closing(), "the next frame does not take it for a failed close");
+        f.ui.hold_save(1.0);
+        assert!(f.ui.close.held.is_some(), "a write is admitted");
+        f.ui.close.held = None;
+        // a later tap drains again
+        f.ui.close_begin(PowerAction::Restart);
+        assert!(matches!(f.ui.close.phase, Phase::Draining(PowerAction::Restart, _)));
+        assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""));
+    }
+
+    // Break it catches: a cancelled power action that admits writes again over an unclean state of its own: a drain that
+    // gave up on an owner, or a screen shut by an earlier close that did not come back.
+    #[test]
+    fn a_power_action_not_sent_keeps_an_unclean_state_shut() {
+        let mut f = Fixture::new("cancel-unclean");
+        let _held = f.hold();
+        f.ui.close_begin(PowerAction::Off);
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
+        f.frame(BOUND.as_secs_f64());
+        assert_eq!(f.ui.power.action.take(), Some(PowerAction::Off));
+        f.ui.close_cancel();
+        assert!(f.ui.closing(), "the drain gave up: writes stay refused");
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Shut);
+        assert!(f.ui.close_handed().load(Ordering::SeqCst));
+        assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""), "oos-usb stays blocked");
+        assert_eq!(f.file("tmp/oos-data.unclean").as_deref(), Some(""));
+        assert_eq!(f.file("oos/oos-close.report").as_deref(), Some("not finished: held save\n"));
+        // a tap from the shut screen, not sent either
+        f.ui.close_begin(PowerAction::Restart);
+        assert_eq!(f.ui.power.action.take(), Some(PowerAction::Restart));
+        let _ = std::fs::remove_file(f.dir.join("tmp/oos-data.unclean"));
+        f.ui.close_cancel();
+        assert!(f.ui.closing(), "shut before the action: shut after it");
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Shut);
+        assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""));
+        // only an action handed on and taken is cancelled
+        let mut g = Fixture::new("cancel-none");
+        g.ui.close_cancel();
+        assert!(!g.ui.closing());
+        g.ui.close_begin(PowerAction::Off);
+        g.ui.close_cancel();
+        assert!(matches!(g.ui.close.phase, Phase::Draining(..)), "a drain still running is not cancelled");
     }
 
     // Break it catches: a close that failed and left /oos writable (`oos-data-close close` exit 1, main.rs only syncs,

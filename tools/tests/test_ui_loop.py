@@ -3,6 +3,7 @@
 """oos-ui-loop and its exit ledger oos-ui-exits with a fake oos-ui that exits with scripted codes, injected uptime and
 boot id, and faults in the ledger's writes; the crash archive before the first start (oos-crash-save, its own tests in
 test_crash_save.py). No card, no scope."""
+import fcntl
 import hashlib
 import os
 import shutil
@@ -20,6 +21,7 @@ BIN = ROOT / "rootfs/initramfs/bin"
 FAKE_UI = r"""#!/bin/sh
 PATH=$HOST_PATH
 echo "ui $*" >> "$DIR/trace"
+echo "$$ ${OOS_UI_GENERATION-none}" >> "$DIR/launches"
 line=$(head -n 1 "$DIR/codes")
 tail -n +2 "$DIR/codes" > "$DIR/codes.next"; mv "$DIR/codes.next" "$DIR/codes"
 if [ -n "$WAIT_STABLE" ]; then echo $$ > "$DIR/ui.pid"; fi
@@ -56,6 +58,8 @@ echo "sleep $1" >> "$DIR/trace"
 """
 # The n-th rename of the ledger (FAIL_MV_AT) fails.
 FAKE_MV = r"""#!/bin/sh
+# only the ledger's renames count, not those of the loop's launch record
+case "$*" in *oos-ui.exits*) ;; *) PATH=$HOST_PATH; exec mv "$@" ;; esac
 n=$(($(cat "$DIR/mv.count" 2>/dev/null || echo 0) + 1)); echo $n > "$DIR/mv.count"
 [ "$n" = "${FAIL_MV_AT:-0}" ] && exit 1
 PATH=$HOST_PATH
@@ -314,6 +318,190 @@ class Loop(Unit):
             (self.d / "release").touch()
             (self.d / "tmp/oos-ui.off").touch()
             p.wait(timeout=30)
+
+
+class Launches(Unit):
+    """What the loop publishes for a caller that changes the screen (oos-mho-live): each launch, its end, and two locks
+    that only the loop holds. Neither touches the exit ledger, its restarts or --safe."""
+
+    def launches(self):
+        f = self.d / "launches"
+        return [line.split() for line in f.read_text().splitlines()] if f.exists() else []
+
+    def ended(self):
+        f = self.d / "tmp/oos-ui.ended"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def started(self, count):
+        for _ in range(200):
+            if len(self.launches()) >= count:
+                return self.launches()
+            time.sleep(0.05)
+        self.fail("no launch %d" % count)
+
+    def stop(self, p):
+        (self.d / "tmp/oos-ui.off").touch()
+        (self.d / "release").touch()
+        try:
+            p.wait(timeout=30)
+        finally:
+            try:
+                os.killpg(p.pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_each_launch_and_its_end_are_published_beside_the_ledger_in_tmp(self):
+        # no writable /oos: the ledger is /tmp/oos-ui.exits, the launches' ends a file of their own
+        self.mounts(None)
+        sleeps, trace = self.loop([1, 1, 1, "0 off"])
+        self.assertEqual(sleeps, ["sleep 2", "sleep 2", "sleep 10"])
+        self.assertEqual([t for t in trace if t.startswith("ui")], ["ui --hw --afe"] * 3 + ["ui --hw --afe --safe"])
+        launches = self.launches()
+        self.assertEqual([g for _, g in launches], ["1", "2", "3", "4"])
+        self.assertEqual(self.ended(), ["%s %s %s" % (g, pid, s) for (pid, g), s in zip(launches, (1, 1, 1, 0))])
+        self.assertEqual((self.d / "tmp/oos-ui.launch").read_text(), "4 %s --hw --afe --safe\n" % launches[-1][0])
+        self.assertEqual([e[0] for e in self.ledger("tmp")], ["exit"] * 3, "the stop on purpose is not counted")
+        # a new loop (oos-update's after a failed kexec start) goes on with the generation of the boot
+        self.loop(["0 off"])
+        self.assertEqual(self.launches()[-1][1], "5")
+        self.assertEqual(self.ended()[-1], "5 %s 0" % self.launches()[-1][0])
+        self.assertEqual(len(self.ledger("tmp")), 3)
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
+    def test_no_launch_while_a_caller_holds_the_launch_lock_and_none_once_off(self):
+        (self.d / "codes").write_text("0\n")
+        with open(self.d / "tmp/oos-ui.launch.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = subprocess.Popen(["sh", str(BIN / "oos-ui-loop")], env=self.env, start_new_session=True)
+            try:
+                time.sleep(1)
+                self.assertEqual(self.launches(), [], "launched while the launch lock was held")
+                (self.d / "tmp/oos-ui.off").touch()
+                fcntl.flock(held, fcntl.LOCK_UN)
+                self.assertEqual(p.wait(timeout=10), 0)
+            finally:
+                self.stop(p)
+        self.assertEqual(self.launches(), [])
+        self.assertFalse((self.d / "tmp/oos-ui.launch").exists())
+
+    def test_a_sigterm_during_a_run_ends_the_loop_after_oos_ui_with_its_end_published(self):
+        (self.d / "codes").write_text("7 hold\n")
+        p = subprocess.Popen(["sh", str(BIN / "oos-ui-loop")], env=self.env, start_new_session=True)
+        try:
+            pid, _ = self.started(1)[0]
+            os.kill(p.pid, 15)
+            time.sleep(0.5)
+            self.assertIsNone(p.poll(), "the loop ended before oos-ui")
+            (self.d / "release").touch()
+            self.assertEqual(p.wait(timeout=10), 0)
+            self.assertEqual(self.ended(), ["1 %s 7" % pid])
+            self.assertEqual(self.ledger(), [], "nothing counted, as for a stop on purpose")
+            self.assertEqual(len(self.launches()), 1)
+        finally:
+            self.stop(p)
+
+    def hooks(self, **fakes):
+        """Test doubles in front of the loop's PATH, each a shell script body; the environment that uses them."""
+        hook = self.d / "hook"
+        hook.mkdir(exist_ok=True)
+        for name, body in fakes.items():
+            (hook / name).write_text("#!/bin/sh\n" + body + "\n")
+            (hook / name).chmod(0o755)
+        return {"PATH": f"{hook}:{self.env['PATH']}"}
+
+    # the N-th `flock -u 7` (UNLOCK_AT) first stops oos-ui (`off`) or sends the loop a SIGTERM (`term`): the first is
+    # the launch's, just before oos-ui would start, the second the loop's own after oos-ui ended
+    UNLOCK_HOOK = r"""if [ "$*" = "-u 7" ]; then
+    n=$(($(cat "$DIR/unlock.count" 2>/dev/null || echo 0) + 1)); echo $n > "$DIR/unlock.count"
+    if [ "$n" = "$UNLOCK_AT" ]; then
+        case $HOOK in off) : > "$OOS_TMP/oos-ui.off" ;; term) kill -TERM $PPID ;; esac
+    fi
+fi
+PATH=$HOST_PATH
+exec flock "$@"
+"""
+
+    def test_a_launch_that_cannot_be_published_starts_no_oos_ui(self):
+        # the pause after it stops the loop; the stable timer's never passes
+        env = self.hooks(sleep='[ "$1" = 600 ] && exit 1\necho "sleep $1" >> "$DIR/trace"; : > "$OOS_TMP/oos-ui.off"')
+        for blocked in ("oos-ui.launch.new", "oos-ui.launch"):
+            with self.subTest(blocked=blocked):
+                (self.d / "tmp" / blocked).mkdir()
+                (self.d / "trace").unlink(missing_ok=True)
+                (self.d / "tmp/oos-ui.log").unlink(missing_ok=True)
+                sleeps, trace = self.loop(["0"], **env)
+                self.assertEqual(trace, ["sleep 2"], "oos-ui started without its launch published")
+                self.assertEqual((self.launches(), self.ended(), self.ledger()), ([], [], []))
+                self.assertIn("oos-ui-loop: launch 1 could not be published in %s/tmp/oos-ui.launch: oos-ui did not "
+                              "start, nothing counted" % self.d, self.log())
+                (self.d / "tmp" / blocked).rmdir()
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
+    def test_a_stop_after_the_locked_check_starts_no_oos_ui(self):
+        env = self.hooks(flock=self.UNLOCK_HOOK)
+        sleeps, trace = self.loop(["0"], UNLOCK_AT="1", HOOK="off", **env)
+        self.assertEqual((trace, self.launches()), ([], []), "oos-ui started after /tmp/oos-ui.off")
+        g, pid, _ = (self.d / "tmp/oos-ui.launch").read_text().split(" ", 2)
+        self.assertEqual(self.ended(), ["1 %s 1" % pid], "the launch's end is published")
+        self.assertEqual((g, self.ledger()), ("1", []))
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
+    def test_a_sigterm_before_the_end_is_recorded_waits_for_its_record(self):
+        env = self.hooks(flock=self.UNLOCK_HOOK)
+        sleeps, trace = self.loop([7], UNLOCK_AT="2", HOOK="term", **env)
+        pid, _ = self.launches()[0]
+        self.assertEqual(self.ended(), ["1 %s 7" % pid])
+        self.assertEqual((len(self.launches()), sleeps, self.ledger()), (1, [], []))
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
+    def test_a_sigterm_ends_the_wait_for_the_run_lock_at_once(self):
+        (self.d / "codes").write_text("0\n")
+        with open(self.d / "tmp/oos-ui.run.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_SH)
+            p = subprocess.Popen(["sh", str(BIN / "oos-ui-loop")], env=self.env, start_new_session=True)
+            try:
+                with open(self.d / "tmp/oos-ui.launch.lock", "a") as launch:
+                    for _ in range(200):
+                        try:
+                            fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(launch, fcntl.LOCK_UN)
+                        except OSError:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("the loop never took its launch lock")
+                    os.kill(p.pid, 15)
+                    self.assertEqual(p.wait(timeout=5), 0)
+                    fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                self.stop(p)
+        self.assertEqual(self.launches(), [])
+
+    def test_no_lock_is_passed_on(self):
+        if not Path("/proc/self/fd").exists():
+            self.skipTest("no /proc on this host")
+        (self.d / "codes").write_text("0 hold\n")
+        p = subprocess.Popen(["sh", str(BIN / "oos-ui-loop")], env=dict(self.env, REAL_SLEEP="1"),
+                             start_new_session=True)
+        try:
+            self.started(1)
+            time.sleep(0.5)
+            locks = {str(self.d / "tmp/oos-ui.launch.lock"), str(self.d / "tmp/oos-ui.run.lock")}
+            holders = {}
+            for e in Path("/proc").iterdir():
+                if not e.name.isdigit():
+                    continue
+                try:
+                    if os.getsid(int(e.name)) != p.pid:
+                        continue
+                    held = {os.readlink(fd) for fd in (e / "fd").iterdir()} & locks
+                except OSError:
+                    continue
+                if held:
+                    holders[int(e.name)] = held
+            self.assertEqual(holders, {p.pid: locks}, "only the loop holds its locks (oos-ui, the timer, a sleep not)")
+        finally:
+            self.stop(p)
 
 
 PANIC = b"Panic#1 Part1\n<0>[   41.250000] Kernel panic - not syncing: sysrq triggered crash\n"

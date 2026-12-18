@@ -87,7 +87,7 @@ OWN_FOLDER = ("main", "lib", "mod")  # files that are the module of their folder
 UI_LAYERS = (
     ("base", "ui-base-up", "",
      "base64 bootcard clock clockfloor drm ethlink font gadget gfx hid hostname json layout mdns net net6 netacl pacing"
-     " placement remote report scanout shots shutdown sntp ssh stages sysconf system usbtmc vpu"),
+     " placement remote report retirement scanout shots shutdown sntp ssh stages sysconf system usbtmc vpu"),
     ("model", "ui-model-up", "base", "decode logic math model words zone"),
     ("settings", "ui-settings-up", "base model", "settings"),
     ("board", "ui-board-up", "base model", "board"),

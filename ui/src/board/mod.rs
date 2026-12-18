@@ -122,6 +122,13 @@ pub trait Board: Sync + 'static {
     /// starts the acquisition thread
     #[cfg(target_os = "linux")]
     fn spawn(&self, o: Spawn) -> HwShared;
+    /// The orderly end of the acquisition thread `spawn` started, before oos-ui exits or the panel's MCU powers off or
+    /// restarts: asked, acknowledged and joined. None where the board's thread needs none; Err where the release
+    /// failed or could not be confirmed.
+    #[cfg(target_os = "linux")]
+    fn retire(&self, _: &HwShared) -> Option<Result<String, String>> {
+        None
+    }
     /// the read-out-only debug source (`--fpga-live`), if the board has one
     #[cfg(target_os = "linux")]
     fn live(&self, args: &[String]) -> Option<LiveShared>;

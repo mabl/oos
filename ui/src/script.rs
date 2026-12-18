@@ -20,7 +20,7 @@ pub(super) fn run(ui: &mut Ui, args: &[String], script: &str) {
             None => {
                 let min = ui::Screen::PANEL;
                 eprintln!("oos-ui: --size {}: give WIDTHxHEIGHT, at least {}x{}", s, min.w, min.h);
-                std::process::exit(2);
+                exit_released(ui, 2);
             }
         }
     }
@@ -28,11 +28,11 @@ pub(super) fn run(ui: &mut Ui, args: &[String], script: &str) {
     let gpu = arg(args, "--gpu").map(|h| {
         let mut g = gpu::Gpu::start(&h).unwrap_or_else(|e| {
             eprintln!("oos-ui: --gpu: {}", e);
-            std::process::exit(2)
+            exit_released(ui, 2)
         });
         g.target_memory(0, ui.scr.w, ui.scr.h).unwrap_or_else(|e| {
             eprintln!("oos-ui: --gpu: {}", e);
-            std::process::exit(2)
+            exit_released(ui, 2)
         });
         g
     });
@@ -40,7 +40,10 @@ pub(super) fn run(ui: &mut Ui, args: &[String], script: &str) {
 }
 
 fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
-    let text = std::fs::read_to_string(path).expect("script");
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("oos-ui: --script {}: {}", path, e);
+        exit_released(ui, 2)
+    });
     let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
     let mut gl = GpuLayers::new(ui.scr.w, ui.scr.h);
     // with --gpu, `OOS_GPU_HDMI=1920x1080 OOS_GPU_HDMI_MODE=Mirror|Waveform|Layout`: each shot also writes the
@@ -54,7 +57,10 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
     }
     let (mut gl_view, mut gl_head, mut hdmi_cv) = (GpuLayers::new(1, 1), None, hdmi.map(|s| Canvas::new(s.w, s.h)));
     if let (Some(g), Some(s)) = (gpu.as_mut(), hdmi) {
-        g.target_memory(2, s.w, s.h).expect("HDMI target");
+        if let Err(e) = g.target_memory(2, s.w, s.h) {
+            eprintln!("oos-ui: GPU HDMI target: {}", e);
+            exit_released(ui, 3);
+        }
     }
     ui.info = "host test run".into();
     let mut shot_n = 0;
@@ -68,7 +74,7 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
             Some(g) => {
                 if let Err(e) = gl.compose(ui, g, cv, 0, true) {
                     eprintln!("oos-ui: GPU frame: {}", e);
-                    std::process::exit(3);
+                    exit_released(ui, 3);
                 }
             }
             None => ui.render(cv),
@@ -81,16 +87,26 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
         }
     }
     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
-    for line in text.lines() {
+    // SIGTERM or SIGINT ends the script before its next command or frame; the caller releases the acquisition
+    'script: for line in text.lines() {
+        if ui.asks.quit || stop_signalled() {
+            break;
+        }
         match cmd::run(ui, line) {
             cmd::Out::Frames(n) => {
                 for _ in 0..n {
+                    if stop_signalled() {
+                        break 'script;
+                    }
                     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
                 }
             }
             cmd::Out::Shot(p) => {
                 frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
-                cmd::write_ppm(&cv, &p).expect("write shot");
+                if let Err(e) = cmd::write_ppm(&cv, &p) {
+                    eprintln!("oos-ui: shot {}: {}", p, e);
+                    exit_released(ui, 3);
+                }
                 println!("shot {}", p);
                 if let (Some(g), Some(hc)) = (gpu.as_mut(), hdmi_cv.as_mut()) {
                     let (w, h) = (hc.w, hc.h);
@@ -98,9 +114,13 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                         .and_then(|t| g.collect(t, Some(hc)))
                     {
                         eprintln!("oos-ui: GPU HDMI: {}", e);
-                        std::process::exit(3);
+                        exit_released(ui, 3);
                     }
-                    cmd::write_ppm(hc, &p.replace(".ppm", "-hdmi.ppm")).expect("write shot");
+                    let hdmi_shot = p.replace(".ppm", "-hdmi.ppm");
+                    if let Err(e) = cmd::write_ppm(hc, &hdmi_shot) {
+                        eprintln!("oos-ui: shot {}: {}", hdmi_shot, e);
+                        exit_released(ui, 3);
+                    }
                     // OOS_GPU_TIMES=<file>: the helper's time of the last panel frame and of this monitor frame, a
                     // line per shot (gpu/test-host.sh: the monitor's cost per pixel against the panel's)
                     if let Some(f) = std::env::var_os("OOS_GPU_TIMES") {
@@ -123,6 +143,9 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                     if answer.is_some() {
                         break;
                     }
+                    if stop_signalled() {
+                        break 'script;
+                    }
                     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
                     answer = scpi.poll_program(ui, &cv, &mut program);
                 }
@@ -135,12 +158,12 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
                     out.push(b'\n');
                 }
                 let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
-                file.and_then(|mut f| f.write_all(&out)).expect("write scpi answers");
+                if let Err(e) = file.and_then(|mut f| f.write_all(&out)) {
+                    eprintln!("oos-ui: scpi answers {}: {}", path, e);
+                    exit_released(ui, 3);
+                }
             }
             cmd::Out::None => {}
-        }
-        if ui.asks.quit {
-            break;
         }
     }
 }

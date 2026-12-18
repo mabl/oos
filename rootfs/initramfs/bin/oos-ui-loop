@@ -12,6 +12,18 @@
 #   - the process is called oos-ui-loop, not oos-ui: the watcher and oos-update's stop follow oos-ui by that name
 #   - once, before the first start: oos-crash-save keeps a kernel panic of the last start in /oos/crash and counts it in
 #     the ledger (docs/boot.md, "Crash archive"); at most 20 s, and whatever it ends with, oos-ui starts after it
+#   - as oos-ui's parent it alone knows which oos-ui it launched and how that one ended; it publishes both for a caller
+#     that changes the screen (oos-mho-live, docs/mho.md "OOS's own start"), in files of this boot:
+#       /tmp/oos-ui.launch.lock  held while it reads the arguments, launches and publishes the launch; a caller holds
+#                                it over its change, and the next launch waits for it (a SIGTERM ends that wait)
+#       /tmp/oos-ui.launch       the last launch, `GENERATION PID ARGS`, published before that lock is let go
+#       /tmp/oos-ui.run.lock     held from a launch until its exit status is published
+#       /tmp/oos-ui.ended        `GENERATION PID STATUS` for every published launch that ended, its status from the
+#                                wait, also for a stop on purpose (not the exit ledger: that one counts abnormal exits)
+#     GENERATION counts the launches of the boot, on from the last one published; oos-ui gets it in OOS_UI_GENERATION.
+#     Neither lock is passed on to oos-ui, the timer or a helper, so that nothing left behind holds one. oos-ui runs
+#     only once its launch is published: one that cannot be, ends without oos-ui, is logged and not counted, and the
+#     next launch follows 2 s later. /tmp/oos-ui.off is looked at again immediately before oos-ui is started.
 T=${OOS_TMP:-/tmp}
 D=${OOS_DATA:-/oos}
 UI=${OOS_UI:-/bin/oos-ui}
@@ -21,14 +33,15 @@ LIMIT=3
 STABLE_S=600
 log() { echo "oos-ui-loop: $*" >> "$T/oos-ui.log"; }
 now() {
-	u=$(cut -d' ' -f1 "${OOS_UPTIME:-${OOS_PROC:-/proc}/uptime}" 2>/dev/null)
+	u=$(cut -d' ' -f1 "${OOS_UPTIME:-${OOS_PROC:-/proc}/uptime}" 2>/dev/null 6>&- 7>&-)
 	case "${u%%.*}" in '' | *[!0-9]*) ;; *) echo "${u%%.*}" ;; esac
 }
 # the ledger, bounded in time: a card that hangs must not keep oos-ui down. Prints a count, or nothing after a failure
 ledger() {
-	c=$(timeout 10 "$EXITS" "$@" 2>> "$T/oos-ui.log") && case "$c" in '' | *[!0-9]*) ;; *) echo "$c" ;; esac
+	c=$(timeout 10 "$EXITS" "$@" 2>> "$T/oos-ui.log" 6>&- 7>&-) &&
+		case "$c" in '' | *[!0-9]*) ;; *) echo "$c" ;; esac
 }
-on_trial() { grep -q '^trial [0-9]' "$D/update/state" 2>/dev/null; }
+on_trial() { grep -q '^trial [0-9]' "$D/update/state" 2>/dev/null 6>&- 7>&-; }
 # The arguments added to a start once the limit is reached outside a trial: oos-ui starts with default settings and
 # sets the saved setup aside (`--safe`, docs/architecture.md, "Automatic startup setup storage")
 limit_args() { echo --safe; }
@@ -38,9 +51,20 @@ timer() {
 	sleep $STABLE_S & s=$!
 	wait $s && ledger stable "$1" > /dev/null
 }
-
-tp= sp= cp=
-trap 'kill $tp $sp $cp 2>/dev/null; exit 0' TERM
+# The launch, run as oos-ui's own process: it publishes the launch with its process ID and reads it back, lets the
+# launch lock go and becomes oos-ui without either lock, unless /tmp/oos-ui.off came meanwhile. A launch that cannot be
+# published, or is stopped, ends with status 1 without oos-ui. Its arguments: the record, the stop marker, then oos-ui
+# and oos-ui's arguments.
+LAUNCH='f=$1 off=$2 ui=$3
+shift 3
+printf "%s %s %s\n" "$OOS_UI_GENERATION" "$$" "$*" > "$f.new" && mv -fT "$f.new" "$f" &&
+	IFS=" " read -r g p _ < "$f" && [ "$g $p" = "$OOS_UI_GENERATION $$" ] || exit 1
+flock -u 7
+[ ! -e "$off" ] || exit 1
+exec "$ui" "$@" 6>&- 7>&-'
+tp= sp= cp= fp= up= term=
+# a SIGTERM while oos-ui runs ends the loop once oos-ui ended (its exit status still published), else at once
+trap 'term=1; kill $tp $sp $cp $fp 2>/dev/null; [ -n "$up" ] || exit 0' TERM
 # in the background: a TERM ends it at once, and the next start finishes what it left
 timeout 20 "$CRASH" >> "$T/oos-ui.log" 2>&1 & cp=$!
 wait $cp
@@ -53,27 +77,60 @@ case $rc in
 *) log "oos-crash-save ended with status $rc; oos-ui starts as without it" ;;
 esac
 n=$(ledger count)
+exec 7>> "$T/oos-ui.launch.lock" 6>> "$T/oos-ui.run.lock" || { log "its locks in $T cannot be opened"; exit 1; }
 while [ ! -e "$T/oos-ui.off" ]; do
-	set -- $(cat "$T/oos-ui.args")
+	# in the background: a TERM ends the wait for a caller's change at once
+	flock 7 6>&- & fp=$!
+	wait $fp || { log "its launch lock cannot be taken"; exit 1; }
+	flock 6 7>&- & fp=$!
+	wait $fp || { log "its run lock cannot be taken"; exit 1; }
+	fp=
+	if [ -e "$T/oos-ui.off" ]; then
+		flock -u 6
+		flock -u 7
+		break
+	fi
+	gen=0
+	IFS=' ' read -r gen _ 2>/dev/null < "$T/oos-ui.launch"
+	case "$gen" in '' | *[!0-9]* | ??????????*) gen=0 ;; esac
+	gen=$((gen + 1))
+	set -- $(cat "$T/oos-ui.args" 6>&- 7>&-)
 	[ "${n:-0}" -ge $LIMIT ] && ! on_trial && set -- "$@" $(limit_args)
 	t0=$(now) tp=
-	if [ -n "$t0" ]; then timer "$t0" & tp=$!; fi
-	"$UI" "$@" >> "$T/oos-ui.log" 2>&1
+	# the locks closed for good (a function's redirections keep copies of them)
+	if [ -n "$t0" ]; then (exec 6>&- 7>&- && timer "$t0") & tp=$!; fi
+	up=1
+	OOS_UI_GENERATION=$gen sh -c "$LAUNCH" oos-ui-launch "$T/oos-ui.launch" "$T/oos-ui.off" "$UI" "$@" \
+		>> "$T/oos-ui.log" 2>&1
 	rc=$?
+	flock -u 7
 	[ -z "$tp" ] || kill "$tp" 2>/dev/null
 	tp=
+	l= p=
+	IFS=' ' read -r l p _ 2>/dev/null < "$T/oos-ui.launch"
+	if [ "$l" = "$gen" ]; then
+		echo "$gen $p $rc" >> "$T/oos-ui.ended"
+	else
+		log "launch $gen could not be published in $T/oos-ui.launch: oos-ui did not start, nothing counted"
+	fi
+	flock -u 6
+	# a SIGTERM up to here waited for the end's record
+	up=
+	[ -z "$term" ] || exit 0
 	# stopped on purpose: nothing written, so a kexec start or a power-off that follows finds /oos idle
 	[ -e "$T/oos-ui.off" ] && break
-	if [ -n "$t0" ]; then n=$(ledger end $rc "$t0"); else n=; fi
-	[ -n "$n" ] || log "status $rc; the exit ledger is not available, the next start follows as without it"
+	if [ "$l" = "$gen" ]; then
+		if [ -n "$t0" ]; then n=$(ledger end $rc "$t0"); else n=; fi
+		[ -n "$n" ] || log "status $rc; the exit ledger is not available, the next start follows as without it"
+	fi
 	delay=2
-	if [ "$rc" != 0 ] && [ "${n:-0}" -ge $LIMIT ] && ! on_trial; then
+	if [ "$l" = "$gen" ] && [ "$rc" != 0 ] && [ "${n:-0}" -ge $LIMIT ] && ! on_trial; then
 		delay=10
 		[ "$n" -gt $LIMIT ] && delay=30
 		log "status $rc, abnormal exit $n since the last run of $STABLE_S s: the next start waits $delay s"
 	fi
 	# in the background: a TERM ends the wait at once
-	sleep $delay & sp=$!
+	sleep $delay 6>&- 7>&- & sp=$!
 	wait $sp
 	sp=
 done
