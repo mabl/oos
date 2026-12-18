@@ -14,9 +14,7 @@ impl<I: Io> Seq<'_, I> {
         } else {
             delay_code(v.rate)
         };
-        let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
-        let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
-        self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
+        self.s.s1328 = AcquisitionDelay(self.s.s1328).select(code);
         self.w(spu::ACQUISITION_DELAY, self.s.s1328);
         // The covered ceiling is below both lane maxima; every admitted Peak view sets bit 1.
         let mode = match v.processing {
@@ -54,7 +52,7 @@ impl<I: Io> Seq<'_, I> {
 impl Scope {
     /// End the acquisition session, clearing an active Average after the full stop.
     /// Capture rearm and indexed playback use the internal stop without the Average clear.
-    pub fn stop(&mut self, io: &mut impl Io) {
+    pub(super) fn stop(&mut self, io: &mut impl Io) {
         self.with(io, |s| {
             s.stop();
             if s.s.s1004 & spu::AVERAGE != 0 {
@@ -64,7 +62,7 @@ impl Scope {
     }
 
     /// Reset the FPGA accumulator at a state boundary, never on a RUN-only rearm.
-    pub fn clear_average(&mut self, io: &mut impl Io) {
+    pub(super) fn clear_average(&mut self, io: &mut impl Io) {
         self.with(io, |s| s.clear_average());
     }
 }

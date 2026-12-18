@@ -26,6 +26,9 @@ use oos_hal::dho::gpio::Line;
 use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
 use std::time::{Duration, Instant};
 
+mod fpga;
+pub(super) use fpga::fpga;
+
 /// The quiet report of the start at boot (`mho-start --own`, whose report `oos-mho-live` keeps in /oos, where
 /// `oos-mho-report` collects it for posting): set, the steps print no word read from the ADCs, no tap, SYNC code or
 /// line run, and no census word; counts, pass or fail and the registers' addresses only (the own start adds its margin
@@ -77,7 +80,7 @@ fn steps_for(until: &str) -> Option<Vec<&'static str>> {
 
 /// The options of a run, checked (`options`).
 struct Opts<'a> {
-    channel: ff::SingleChannel,
+    channel: ff::AnalogChannel,
     code: u32,
     until: &'a str,
     plan: Vec<&'static str>,
@@ -110,7 +113,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
     let channel = if until == "first-frame" {
         first_frame_channel(args).map_err(fail)?
     } else {
-        ff::SingleChannel::Ch1
+        ff::AnalogChannel::Ch1
     };
     let overrides = afe_overrides(args, until == "first-frame", channel).map_err(fail)?;
     if twice && until != "census" {
@@ -137,7 +140,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
     Ok(Opts { code, until, plan, twice, values, settings, overrides, repeat, line_check_us, channel })
 }
 
-fn first_frame_channel(args: &[String]) -> Result<ff::SingleChannel, String> {
+fn first_frame_channel(args: &[String]) -> Result<ff::AnalogChannel, String> {
     use oos_hal::mho::start_inputs;
     if args.iter().filter(|arg| *arg == "--channel").count() > 1 {
         return Err("--channel given twice".into());
@@ -509,65 +512,6 @@ fn level(l: &Line) -> String {
     l.get().map_or_else(|e| format!("? ({})", e), |v| (v as u8).to_string())
 }
 
-/// Waits up to `ms` for line `l` to read `level` (a line that cannot be read waits until the time is up).
-fn wait(l: &Line, level: bool, ms: u64) -> bool {
-    let t = Instant::now();
-    while l.get().ok() != Some(level) {
-        if t.elapsed() > Duration::from_millis(ms) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
-}
-
-/// The FPGA in slave serial mode (Xilinx UG470): PROGRAM_B low, INIT_B high again, the bitstream over spi5, then
-/// DONE. Then the 5 s the script waits.
-pub(super) fn fpga(image: &str) -> Result<(), String> {
-    use std::io::Write;
-    let path = format!("{}/{}", b::FPGA_DIR, image);
-    let file = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))?;
-    let (part, data) = b::bit_payload(&file).map_err(|e| format!("{}: {}", path, e))?;
-    println!("bringup: {} for part {:?}, {} bytes", path, part, data.len());
-    let e = |e: std::io::Error| e.to_string();
-    // a second run: the FPGA must not reconfigure behind a bound endpoint
-    crate::pcie::pcie_down().map_err(e)?;
-    let init = Line::input(b::line::INIT_B).map_err(e)?;
-    let done = Line::input(b::line::DONE).map_err(e)?;
-    println!("bringup: before: INIT_B {} DONE {}", level(&init), level(&done));
-    let prog = Line::output(b::line::PROGRAM_B, false).map_err(e)?;
-    std::thread::sleep(Duration::from_millis(1));
-    if !wait(&init, false, 100) {
-        println!("bringup: INIT_B did not go low with PROGRAM_B low (going on)");
-    }
-    prog.set(true).map_err(e)?;
-    if !wait(&init, true, 1000) {
-        return Err("INIT_B stayed low after PROGRAM_B: the FPGA is not ready for its image (supply?)".into());
-    }
-    let mut spi = std::fs::OpenOptions::new()
-        .write(true)
-        .open(b::FPGA_SPI)
-        .map_err(|e| format!("{}: {} (spidevs here: {})", b::FPGA_SPI, e, spidevs()))?;
-    let t = Instant::now();
-    for c in data.chunks(b::SPI_CHUNK) {
-        spi.write_all(c).map_err(|e| format!("{}: {}", b::FPGA_SPI, e))?;
-    }
-    println!(
-        "bringup: image sent in {:.1} s; INIT_B {} DONE {}",
-        t.elapsed().as_secs_f32(),
-        level(&init),
-        level(&done)
-    );
-    // extra clocks for the start-up sequence
-    let _ = spi.write_all(&[0xff; 64]);
-    if !wait(&done, true, 1000) {
-        return Err(format!("DONE stayed low (INIT_B {}: low means a CRC error in the stream)", level(&init)));
-    }
-    println!("bringup: DONE high, waiting 5 s");
-    std::thread::sleep(Duration::from_secs(5));
-    Ok(())
-}
-
 /// The spidevs there are and the CPU each belongs to (spi5 of the RK3399 is ff200000.spi), for the error when
 /// the FPGA's port is missing.
 fn spidevs() -> String {
@@ -894,7 +838,7 @@ pub(super) fn offset_level(args: &[String], sweep: ff::Sweep, vertical: ff::Vert
 
 /// The bench overrides of the front-end words from `--afe-words FILE` (`first_frame::parse_overrides`), read and
 /// checked before anything is switched on; none without the option, which needs `--until first-frame`.
-fn afe_overrides(args: &[String], acquires: bool, channel: ff::SingleChannel) -> Result<ff::Overrides, String> {
+fn afe_overrides(args: &[String], acquires: bool, channel: ff::AnalogChannel) -> Result<ff::Overrides, String> {
     match super::opt(args, "--afe-words") {
         None => Ok(ff::Overrides::default()),
         Some(_) if !acquires => Err("--afe-words needs --until first-frame".into()),
@@ -948,7 +892,7 @@ fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<St
 /// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
 /// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
 /// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
-pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str], channel: ff::SingleChannel) -> Result<(ff::Cal, String), String> {
+pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str], channel: ff::AnalogChannel) -> Result<(ff::Cal, String), String> {
     first_frame_files(model, dirs, &ff::FIRST, channel.index()).map(|(c, what, _, _)| (c, what))
 }
 
@@ -1030,8 +974,8 @@ pub(super) fn first_frame_files_for(
         from.join(", "),
         channel + 1,
         vertical.scale_nv as f64 / 1e6,
-        c.selection.bank,
-        c.selection.slot
+        c.selection().bank,
+        c.selection().slot
     );
     Ok(FirstFrameFiles { first: c, other, description: what, model: name, paths: from })
 }
@@ -1042,13 +986,6 @@ pub(super) struct FirstIo {
     pub(super) adc: AdcIo,
     pub(super) afe: afe_init::GpioBus,
     pub(super) gear: [Option<[Line; 3]>; 4],
-}
-
-/// Gear outputs must fall before any rises, including when the prior code is unknown.
-fn gear_order(code: u8) -> [usize; 3] {
-    let mut order = [0, 1, 2];
-    order.sort_by_key(|&k| code >> k & 1);
-    order
 }
 
 impl oos_hal::dho::bus::Bus for FirstIo {
@@ -1079,21 +1016,17 @@ impl ff::Io for FirstIo {
         use acq::afe::{select_name, SELECT_A, SELECT_B, SELECT_C};
         let lines = [SELECT_A[chip], SELECT_B[chip], SELECT_C[chip]];
         let names: Vec<String> = lines.iter().map(|&g| select_name(g).unwrap_or_default()).collect();
-        let level = |k: usize| code >> k & 1 != 0;
-        if code > 7 || code.count_ones() > 1 {
-            return Err("not a valid gear code".into());
-        }
-        let order = gear_order(code);
+        let gear = ff::Gear::try_from(code)?;
         match &self.gear[chip] {
             Some(held) => {
-                for k in order {
-                    held[k].set(level(k)).map_err(|e| format!("{}: {}", names[k], e))?;
+                for (k, on) in gear.steps(None) {
+                    held[k].set(on).map_err(|e| format!("{}: {}", names[k], e))?;
                 }
             }
             None => {
                 let mut held = [None, None, None];
-                for k in order {
-                    held[k] = Some(Line::output(&names[k], level(k)).map_err(|e| format!("{}: {}", names[k], e))?);
+                for (k, on) in gear.steps(None) {
+                    held[k] = Some(Line::output(&names[k], on).map_err(|e| format!("{}: {}", names[k], e))?);
                 }
                 let [Some(a), Some(b), Some(c)] = held else { return Err("a gear line was not requested".into()) };
                 self.gear[chip] = Some([a, b, c]);
@@ -1123,7 +1056,7 @@ fn first_frame_step(
     overrides: &ff::Overrides,
 ) -> Result<(), String> {
     let (s, frames) = settings;
-    let channel = cal.selection.channel + 1;
+    let channel = cal.selection().channel + 1;
     if overrides.writes() > 0 || overrides.gear.is_some() {
         println!(
             "bringup: bench overrides of the front-end words (--afe-words): {} before the range, {} after it, gear {}",
@@ -1470,11 +1403,11 @@ mod tests {
 
     #[test]
     fn startup_gear_requests_low_lines_before_high_lines() {
-        for from in [0, 1, 2, 4] {
-            for to in [0, 1, 2, 4] {
+        for from in [0u8, 1, 2, 4] {
+            for to in [0u8, 1, 2, 4] {
                 let mut current = from;
-                for k in gear_order(to) {
-                    current = (current & !(1 << k)) | (to & (1 << k));
+                for (k, on) in ff::Gear::try_from(to).unwrap().steps(None) {
+                    current = (current & !(1 << k)) | (u8::from(on) << k);
                     assert!(current.count_ones() <= 1);
                 }
                 assert_eq!(current, to);
@@ -1925,13 +1858,13 @@ mod tests {
         std::fs::write(&good, "pre 2e 003f 000b\n").unwrap();
         std::fs::write(&bad, "pre 08 ffff 0\n").unwrap();
         let p = |f: &std::path::Path| f.to_str().unwrap().to_string();
-        assert_eq!(afe_overrides(&a(&[]), false, ff::SingleChannel::Ch4), Ok(ff::Overrides::default()));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, ff::SingleChannel::Ch4)
+        assert_eq!(afe_overrides(&a(&[]), false, ff::AnalogChannel::Ch4), Ok(ff::Overrides::default()));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false, ff::AnalogChannel::Ch4)
             .unwrap_err()
             .contains("needs --until first-frame"));
-        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, ff::SingleChannel::Ch4).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
-        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, ff::SingleChannel::Ch4).unwrap_err().contains("override line 1"));
-        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, ff::SingleChannel::Ch4).is_err());
+        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true, ff::AnalogChannel::Ch4).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
+        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true, ff::AnalogChannel::Ch4).unwrap_err().contains("override line 1"));
+        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true, ff::AnalogChannel::Ch4).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(code_stats(&[10, 10, 10]), "min 10 max 10 mean 10.0 sd 0.0");
     }
@@ -1962,14 +1895,14 @@ mod tests {
         for n in ["cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"] {
             write(n, &vec![0u8; size(n)]);
         }
-        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], ff::SingleChannel::Ch4).unwrap();
-        assert_eq!((c.selection.slot, c.record.gain), (430, 1.25));
+        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], ff::AnalogChannel::Ch4).unwrap();
+        assert_eq!((c.selection().slot, c.record.gain), (430, 1.25));
         assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
-        let e = first_frame_inputs(Some("MHO934"), &[&d], ff::SingleChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO934"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
         assert!(e.contains("bank 2 record 430 holds another key"), "the MHO934's bank: {}", e);
-        assert!(first_frame_inputs(Some("XYZ"), &[&d], ff::SingleChannel::Ch4).is_err());
+        assert!(first_frame_inputs(Some("XYZ"), &[&d], ff::AnalogChannel::Ch4).is_err());
         std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
-        let e = first_frame_inputs(Some("MHO984"), &[&d], ff::SingleChannel::Ch4).unwrap_err();
+        let e = first_frame_inputs(Some("MHO984"), &[&d], ff::AnalogChannel::Ch4).unwrap_err();
         assert!(e.starts_with("no cal_lsb.hex passed"), "{}", e);
         let _ = std::fs::remove_dir_all(&dir);
     }

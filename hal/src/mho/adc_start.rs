@@ -553,11 +553,19 @@ pub struct Mode0 {
 }
 
 mod calibration;
-pub use calibration::{ch1_ch4_fields, mode0, mode_fields};
+pub use calibration::{
+    apply_pair, apply_quad_mode, apply_single_mode, mode0, mode_fields, pair_fields, quad_fields, PairMode, QuadMode,
+    SingleMode,
+};
 
-/// The input mux of a single channel, logical words of registers 0x54 and 0x55. The acquisition writes
-/// the selected channel's code to both units. These are selector codes, not a physical pin map.
-const SINGLE_MUX: [[u16; 2]; 4] = [[0x8421, 0x0000], [0x0842, 0x0001], [0x2108, 0x0004], [0x1084, 0x0002]];
+struct LogicalWord(u16);
+struct WireWord(u16);
+
+impl LogicalWord {
+    fn on_wire(self, register: u8) -> WireWord {
+        WireWord(self.0 ^ invert(register))
+    }
+}
 
 /// What the mode-3 application did: its bridge writes and reads, its FPGA writes, and the clock-delay read-back per
 /// unit (diagnostic only, as in the start).
@@ -567,24 +575,6 @@ pub struct Mode3 {
     pub adc_reads: usize,
     pub fpga_writes: usize,
     pub clock_delay: [Option<u16>; UNITS],
-}
-
-/// Apply a single channel's mode (physical index 0–3), at a prepared rate at or below 500 MSa/s.
-/// `m` must be the checked fields of that mode. Both ADCs' kept core bits must agree before any write.
-pub fn apply_single_mode(
-    io: &mut impl Io,
-    shadows: &mut Shadows,
-    fpga: &mut Fpga,
-    mode: usize,
-    m: &Mode0,
-) -> Result<Mode3, String> {
-    let mux = *SINGLE_MUX.get(mode).ok_or("not a single-channel ADC mode")?;
-    apply_channel_mode(io, shadows, fpga, [mux; UNITS], mode, m)
-}
-
-/// Apply only CH1+CH4, at a prepared rate of at most 500 MSa/s.
-pub fn apply_ch1_ch4(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &Mode0) -> Result<Mode3, String> {
-    apply_channel_mode(io, shadows, fpga, [SINGLE_MUX[0], SINGLE_MUX[3]], 6, m)
 }
 
 fn apply_channel_mode(
@@ -624,7 +614,7 @@ fn apply_channel_mode(
                 st.logical(u, reg, word)?;
             }
         }
-        st.corrections(m, mode == 6)
+        st.corrections(m, mode)
     })();
     // A partial application is fatal to the caller, not a new applied mode.
     res.map_err(|e| format!("ADC channel mode {}: {}", mode, e))?;
@@ -674,12 +664,12 @@ pub const SELECT_START: u32 = BIT_RANGE;
 pub const OFFSET_BYPASS: u32 = 1;
 pub const BYPASS_WAIT_US: u64 = 20_000;
 
-/// At ≤500 MSa/s the CPU clears bypass for a pair without writing correction slots or
+/// At ≤500 MSa/s the CPU clears bypass for grouped inputs without writing correction slots or
 /// waiting (G-ACQ-25). A single sets bypass and waits. Neither changes bits 4 or 8.
-pub fn stray_low_rate(io: &mut impl Io, adjust: &mut u32, pair: bool) {
-    *adjust = if pair { *adjust & !OFFSET_BYPASS } else { *adjust | OFFSET_BYPASS };
+pub fn stray_low_rate(io: &mut impl Io, adjust: &mut u32, grouped: bool) {
+    *adjust = if grouped { *adjust & !OFFSET_BYPASS } else { *adjust | OFFSET_BYPASS };
     io.wr(ADJUST, *adjust);
-    if !pair {
+    if !grouped {
         io.sleep_us(BYPASS_WAIT_US);
     }
 }
@@ -785,62 +775,38 @@ pub fn feedback(r1024: u32, r1028: u32) -> u32 {
     (r1024 & 0xffff).wrapping_add((r1028 & 0xffff) << 14)
 }
 
-/// Reference search on bit `bit` of 32 feedback words: the first run of one level with a change at each
-/// end (a run at
-/// either end of the scan does not count) and at least `datalines::MIN_RUN` wide. None without one.
+/// The shared reference search on bit `bit` of the feedback, with start's report vocabulary.
 pub fn reference(words: &[u32; TAPS], bit: u32) -> Option<Reference> {
-    let bits: Vec<bool> = words.iter().map(|w| w >> bit & 1 != 0).collect();
-    let edges: Vec<usize> = (1..TAPS).filter(|&i| bits[i] != bits[i - 1]).collect();
-    edges.windows(2).find_map(|p| {
-        let (start, end) = (p[0], p[1]);
-        let width = end - start;
-        (width >= dl::MIN_RUN).then(|| {
-            let center = end - width.div_ceil(2);
-            Reference { center, polarity: bits[center], left: start + 1, right: end - 1, width, end }
-        })
+    let r = dl::reference(words, bit as usize)?;
+    Some(Reference {
+        center: r.centre,
+        polarity: r.value,
+        left: r.first,
+        right: r.last,
+        width: r.width,
+        end: r.last + 1,
     })
 }
 
-/// A line's tap and the window it was taken from: the reference's width (left-only) or the count of matching taps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub tap: u32,
-    pub width: usize,
+impl Reference {
+    fn probes(self) -> dl::RefWindow {
+        dl::RefWindow {
+            centre: self.center,
+            value: self.polarity,
+            first: self.left,
+            last: self.right,
+            width: self.width,
+        }
+    }
 }
 
-/// Window search for the 14 lines from bit `base` (0 or 14) of 32 feedback words, against `r`: each line must
-/// hold the reference's level at its center, else its left, else its right; a line with none fails the group, which
-/// then gives no tap at all. A center match (and a right-only one) counts back from the center and forward from the
-/// next tap; a left-only one forward from the left. The tap is the last matching tap less half the window (the
-/// reference's width for left-only, the count otherwise), at least 0. Err names the first line that fails.
+pub use dl::Window;
+
+/// Pick taps for the 14 lines starting at bit `base` (0 or 14). Err names the first line that fails the probes.
 pub fn windows(words: &[u32; TAPS], base: usize, r: &Reference) -> Result<[Window; GROUP], usize> {
     let mut taps = [Window { tap: 0, width: 0 }; GROUP];
     for (i, tap) in taps.iter_mut().enumerate() {
-        let line = base + i;
-        let bits: Vec<bool> = words.iter().map(|w| w >> line & 1 != 0).collect();
-        let at = |t: usize| bits[t] == r.polarity;
-        if !(at(r.center) || at(r.left) || at(r.right)) {
-            return Err(line);
-        }
-        let left_only = !at(r.center) && at(r.left);
-        let (mut last, mut count) = (if left_only { r.left } else { r.center }, 0usize);
-        if !left_only {
-            for t in (0..=r.center).rev() {
-                if !at(t) {
-                    break;
-                }
-                count += 1;
-            }
-        }
-        for t in (if left_only { r.left } else { r.center + 1 })..TAPS {
-            if !at(t) {
-                break;
-            }
-            count += 1;
-            last = t;
-        }
-        let width = if left_only { r.width } else { count };
-        *tap = Window { tap: last.saturating_sub(width / 2) as u32, width };
+        *tap = dl::select_window(words, base + i, &r.probes()).ok_or(base + i)?;
     }
     Ok(taps)
 }
@@ -878,6 +844,25 @@ pub struct Lines {
     pub taps: [[Option<[Window; GROUP]>; 2]; UNITS],
 }
 
+impl Lines {
+    /// Old and selected taps from the same scan for the bench log. A refused group has no selected tap.
+    fn tap_comparison(&self) -> impl Iterator<Item = String> + '_ {
+        self.reference.into_iter().flat_map(|r| {
+            self.reads.iter().zip(&self.taps).enumerate().map(move |(u, (scan, taps))| {
+                let grid = scan.map(|(a, b)| feedback(a, b));
+                let pairs: Vec<_> = (0..LINES)
+                    .map(|i| {
+                        let old = dl::previous_tap(&grid, i, &r.probes());
+                        let new = taps[i / GROUP].map(|group| group[i % GROUP].tap as usize);
+                        let show = |tap: Option<usize>| tap.map_or("-".into(), |tap| tap.to_string());
+                        format!("{}/{}", show(old), show(new))
+                    })
+                    .collect();
+                format!("ADC {u} taps old/new, lines 0 to 27: {}", pairs.join(" "))
+            })
+        })
+    }
+}
 /// The check of every line at its applied tap (`line_check`): per unit the reads of 0x1024 and 0x1028, and per line
 /// whether its feedback bit holds the reference's level.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -992,8 +977,10 @@ impl<'a, I: Io> Start<'a, I> {
 
     /// Sets the logical word of `reg` on unit `unit` and writes it (its `invert` bits inverted).
     fn logical(&mut self, unit: usize, reg: u8, word: u16) -> Result<(), String> {
-        self.s.logical[unit][reg as usize] = word;
-        self.adc(unit, reg, word ^ invert(reg), None)
+        let word = LogicalWord(word);
+        self.s.logical[unit][reg as usize] = word.0;
+        let WireWord(wire) = word.on_wire(reg);
+        self.adc(unit, reg, wire, None)
     }
 
     /// One bridge read of register `reg` of unit `unit`, after `check_read`: its 16 bits; Err without the valid bit.
@@ -1126,29 +1113,29 @@ impl<'a, I: Io> Start<'a, I> {
     /// quarters, the offset bypass and 20 ms, core offsets, sample clocks (A, C, B, D, every intermediate word), clock
     /// delay with a read-back each, synchronization.
     fn mode0(&mut self, m: &Mode0) -> Result<(), String> {
-        self.corrections(m, false)
+        self.corrections(m, 0)
     }
 
-    fn corrections(&mut self, m: &Mode0, pair: bool) -> Result<(), String> {
+    fn corrections(&mut self, m: &Mode0, mode: usize) -> Result<(), String> {
         for u in 0..UNITS {
             let w = (self.s.logical[u][0x09] & 0xffc0) | (m.refs[u] as u16 & 0x3f);
             self.logical(u, 0x09, w)?;
         }
         let fine = m.fine_gain.iter().enumerate().fold(0u32, |w, (i, &c)| w | (c & 3) << (2 * i));
         self.fpga(FINE_GAIN, fine);
-        for q in if pair { [0, 2, 1, 3] } else { [0, 1, 2, 3] } {
+        for q in if (4..=9).contains(&mode) { [0, 2, 1, 3] } else { [0, 1, 2, 3] } {
             for (u, c) in [(0, q), (0, q + 4), (1, q), (1, q + 4)] {
                 let reg = (0x15 + 8 * c) as u8;
                 let w = (self.s.logical[u][reg as usize] & 0xff80) | (m.gains[8 * u + c] as u16 & 0x7f);
                 self.logical(u, reg, w)?;
             }
         }
-        stray_low_rate(self.io, &mut self.adjust, pair);
+        stray_low_rate(self.io, &mut self.adjust, mode >= 4);
         self.r.fpga_writes += 1;
         for (i, &o) in m.offsets.iter().enumerate() {
             let (u, c) = (i / CORES, i % CORES);
             let reg = (0x14 + 8 * c) as u8;
-            let w = (self.s.logical[u][reg as usize] & 0xf800) | (o as u16 & 0x7ff);
+            let w = (self.s.logical[u][reg as usize] & 0xf800) | calibration::CoreOffset(o).logical_bits();
             self.logical(u, reg, w)?;
         }
         for u in 0..UNITS {
@@ -1503,6 +1490,7 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
         out.push(format!("SYNC delay: ADC 0 code {}, ADC 1 code {}", a, c));
     }
     if let Some(l) = &r.lines {
+        out.extend(l.tap_comparison());
         if let Some(rf) = l.reference {
             out.push(format!(
                 "data lines: reference on ADC 0's feedback bit 2: {} run of {} taps from {} to {} (center {})",
@@ -2220,7 +2208,8 @@ mod tests {
     }
 
     #[test]
-    fn ch1_ch4_uses_calibration_banks_order_and_bypass() {
+    fn ch1_ch4_use_calibration_banks_order_and_bypass() {
+        use crate::mho::first_frame::PairInputs;
         let mut payload = vec![0; 0x790];
         let put = |buf: &mut [u8], at, value: i16| buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
         for i in 0..16 {
@@ -2233,17 +2222,18 @@ mod tests {
         for (at, code) in [(0x040, 71), (0x190, 81), (0x200, 201), (0x350, 301), (0x050, 21)] {
             put(&mut payload, at, code);
         }
-        let mode = ch1_ch4_fields(&payload).unwrap();
-        assert_eq!((mode.offsets[0], mode.offsets[15]), (310, 325));
-        assert_eq!(mode.gains, [10, 41, 12, 43, 14, 45, 16, 47, 18, 49, 20, 51, 22, 53, 24, 55]);
-        assert_eq!((mode.clocks[0], mode.delay[0], mode.refs[0]), (71, 201, 21));
-        assert_eq!(mode.fine_gain, [1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3]);
+        let mode = pair_fields(&payload, PairInputs::Ch1Ch4).unwrap();
+        let fields = &mode.fields;
+        assert_eq!((fields.offsets[0], fields.offsets[15]), (310, 325));
+        assert_eq!(fields.gains, [10, 41, 12, 43, 14, 45, 16, 47, 18, 49, 20, 51, 22, 53, 24, 55]);
+        assert_eq!((fields.clocks[0], fields.delay[0], fields.refs[0]), (71, 201, 21));
+        assert_eq!(fields.fine_gain, [1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3]);
         let mut io = Board::new();
         let r = started(&mut io);
         let (mut shadows, mut fpga) = (r.shadows, r.fpga);
         fpga.adjust = 0x11;
         let (at, log) = (io.adc_writes.len(), io.log.len());
-        apply_ch1_ch4(&mut io, &mut shadows, &mut fpga, &mode).unwrap();
+        apply_pair(&mut io, &mut shadows, &mut fpga, &mode).unwrap();
         let writes = &io.adc_writes[at..];
         assert_eq!(&writes[..4], &[(0, 0x54, 0x9460), (0, 0x55, 4), (1, 0x54, 0x00c5), (1, 0x55, 6)]);
         assert_eq!(
@@ -2277,9 +2267,66 @@ mod tests {
         io.invalid_at = Some(0x01);
         let before = (shadows.clone(), fpga);
         let mut changed = mode;
-        changed.gains[0] += 1;
-        assert!(apply_ch1_ch4(&mut io, &mut shadows, &mut fpga, &changed).is_err());
+        changed.fields.gains[0] += 1;
+        assert!(apply_pair(&mut io, &mut shadows, &mut fpga, &changed).is_err());
         assert_eq!((shadows, fpga), before, "a partial mode never becomes applied state");
+    }
+
+    #[test]
+    fn grouped_modes_select_checked_coefficients_and_write_mux_in_unit_order() {
+        use crate::mho::first_frame::PairInputs;
+        let mut payload = vec![0; 0x790];
+        for i in 0..16 {
+            for bank in 0..=10 {
+                let at = 0x70 * bank + 2 * i;
+                payload[at..at + 2].copy_from_slice(&(bank as i16 * 50 + i as i16).to_le_bytes());
+            }
+            for bank in 0..=4 {
+                payload[0x20 + 0x70 * bank + 2 * i] = 10 * bank as u8 + i as u8;
+            }
+            for bank in 0..4 {
+                payload[0x4d0 + 0x40 * bank + 4 * i] = bank as u8;
+            }
+        }
+        payload[0x040] = 79;
+        payload[0x200] = 84;
+        let mux = [[0x9460, 4], [0x1803, 5], [0x3149, 0], [0x00c5, 6]];
+        let mut io = Board::new();
+        let r = started(&mut io);
+        let (mut shadows, mut fpga) = (r.shadows, r.fpga);
+        for (index, (mask, [a, b])) in
+            [(3, [0, 1]), (5, [0, 2]), (9, [0, 3]), (6, [1, 2]), (10, [1, 3]), (12, [2, 3])].into_iter().enumerate()
+        {
+            let inputs = PairInputs::from_mask(mask).unwrap();
+            assert_eq!(inputs.selector(), index + 4);
+            let mode = pair_fields(&payload, inputs).unwrap();
+            assert_eq!(mode.fields.offsets[15], (index as i16 + 4) * 50 + 15);
+            assert_eq!(mode.fields.gains, std::array::from_fn(|i| (10 * [a, b][i % 2] + i) as i16));
+            assert_eq!(mode.fields.fine_gain, std::array::from_fn(|i| [a, b][i / 8] as u32));
+            assert_eq!((mode.fields.clocks[0], mode.fields.delay[0]), (79, 84));
+            let at = io.adc_writes.len();
+            apply_pair(&mut io, &mut shadows, &mut fpga, &mode).unwrap();
+            assert_eq!(
+                &io.adc_writes[at..at + 4],
+                &[(0, 0x54, mux[a][0]), (0, 0x55, mux[a][1]), (1, 0x54, mux[b][0]), (1, 0x55, mux[b][1]),]
+            );
+        }
+        let mode = quad_fields(&payload).unwrap();
+        assert_eq!(mode.0.offsets[15], 515);
+        assert_eq!(mode.0.gains, std::array::from_fn(|i| (10 * (i % 4) + i) as i16));
+        assert_eq!(mode.0.fine_gain, std::array::from_fn(|i| (i / 4) as u32));
+        assert_eq!((mode.0.clocks[0], mode.0.delay[0]), (79, 84));
+        fpga.adjust = 0x111;
+        let (at, log) = (io.adc_writes.len(), io.log.len());
+        apply_quad_mode(&mut io, &mut shadows, &mut fpga, &mode).unwrap();
+        let writes = &io.adc_writes[at..];
+        assert_eq!(&writes[..4], &[(0, 0x54, 0x1860), (0, 0x55, 5), (1, 0x54, 0x0149), (1, 0x55, 6)]);
+        assert_eq!([6, 10, 14, 18].map(|i| writes[i].1), [0x15, 0x1d, 0x25, 0x2d]);
+        assert_eq!(fpga.adjust, 0x110);
+        assert!(!io.log[log..]
+            .iter()
+            .any(|e| e == &('s', BYPASS_WAIT_US as u32, 0) || (0x155c..=0x1570).contains(&e.1)));
+        assert!(!writes.iter().any(|&(_, r, _)| OTP_REGS.contains(&r)));
     }
 
     #[test]
@@ -2308,7 +2355,9 @@ mod tests {
             payload[d + 4..d + 6].copy_from_slice(&(30 * mode as i16 + 1).to_le_bytes());
         }
         for (mode, mux) in [[0x9460, 4], [0x1803, 5], [0x3149, 0], [0x00c5, 6]].into_iter().enumerate() {
-            let m = mode_fields(&payload, mode as u8).unwrap();
+            let channel = crate::mho::first_frame::AnalogChannel::from_index(mode).unwrap();
+            let single = mode_fields(&payload, channel).unwrap();
+            let m = &single.fields;
             assert_eq!(m.offsets[15], 100 * mode as i16 + 15);
             assert_eq!(m.gains[15], 10 * mode as i16 + 15);
             assert_eq!(m.clocks[0], 20 * mode as i16);
@@ -2323,7 +2372,7 @@ mod tests {
             let mut fpga = r.fpga;
             let n = board.adc_writes.len();
             let l = board.log.len();
-            apply_single_mode(&mut board, &mut shadows, &mut fpga, mode, &m).unwrap();
+            apply_single_mode(&mut board, &mut shadows, &mut fpga, &single).unwrap();
             assert_eq!(
                 board.adc_writes[n..n + 4],
                 [(0, 0x54, mux[0]), (0, 0x55, mux[1]), (1, 0x54, mux[0]), (1, 0x55, mux[1])]
@@ -2331,9 +2380,6 @@ mod tests {
             assert_eq!(fpga.adjust & OFFSET_BYPASS, OFFSET_BYPASS);
             assert!(board.log[l..].contains(&('s', BYPASS_WAIT_US as u32, 0)));
             assert!(board.adc_writes[n..].iter().all(|w| !OTP_REGS.contains(&w.1)));
-            let n = board.log.len();
-            assert!(apply_single_mode(&mut board, &mut shadows, &mut fpga, 4, &m).is_err());
-            assert_eq!(board.log.len(), n);
         }
     }
 
@@ -2484,17 +2530,16 @@ mod tests {
         assert_eq!((last.1, last.2), (0x43, 0), "the last write clears core 6 of ADC 1, not core 7");
     }
 
-    // Break it catches: the window search taking the longest eye, the right-only branch counted from the right, a
-    // left-only tap from the count, a group that writes part of its taps.
     #[test]
-    fn the_window_search_uses_the_reference_run() {
+    fn startup_window_search_uses_the_matching_run() {
         // fixed tap patterns: a reference from highs 8..=19
         let run_of = |lo: u32, hi: u32| -> [u32; TAPS] {
             std::array::from_fn(|t| if (lo..hi).contains(&(t as u32)) { 0x3fff } else { 0 })
         };
         let r = reference(&run_of(8, 20), 2).unwrap();
         assert_eq!(r, Reference { center: 14, polarity: true, left: 9, right: 19, width: 12, end: 20 });
-        for (lo, hi, tap) in [(8, 20, Some(13)), (15, 20, Some(17)), (18, 22, Some(14)), (8, 13, Some(6)), (0, 0, None)]
+        for (lo, hi, tap) in
+            [(8, 20, Some(13)), (15, 20, Some(17)), (18, 22, Some(19)), (8, 13, Some(10)), (0, 0, None)]
         {
             assert_eq!(
                 windows(&run_of(lo, hi), 0, &r).ok().map(|g| g.map(|w| w.tap)),
@@ -2635,6 +2680,9 @@ mod tests {
         let lines = r.lines.unwrap();
         assert_eq!(lines.taps[1][1].unwrap()[13].tap, 15);
         assert_eq!(lines.taps[0][0].unwrap()[3].tap, 14);
+        let comparisons: Vec<_> = lines.tap_comparison().collect();
+        assert!(comparisons[0].contains("13/13 13/13 13/13 14/14"));
+        assert!(comparisons[1].ends_with("13/13 15/15"));
         for u in 0..UNITS {
             for l in 0..LINES {
                 let tap = match (u, l) {
@@ -2908,8 +2956,7 @@ mod tests {
         assert!(!never.log.iter().any(|x| x.0 == 'w' && x.1 == DDR_STATUS), "no block-RAM selection");
     }
 
-    // Break it catches: the S4 window taken from the width the tap was chosen with (a left-only match takes the
-    // reference's), not the line's own run at its tap; a tap off the run counted.
+    // Measure the line's own run at its tap, including a narrower left-only run.
     #[test]
     fn the_s4_window_is_each_lines_own_run_at_its_tap() {
         let w: [u32; TAPS] = std::array::from_fn(|t| if (8..13).contains(&t) { 1 } else { 0 });
@@ -2925,8 +2972,8 @@ mod tests {
         });
         let r = reference(&words, 2).unwrap();
         let g = windows(&words, 0, &r).unwrap();
-        assert_eq!(g[5].width, 12, "chosen with the reference's width");
-        assert_eq!(run_at(&words, 5, g[5].tap, r.polarity), 0, "its own run does not reach its tap");
+        assert_eq!(g[5].width, 5);
+        assert_eq!(run_at(&words, 5, g[5].tap, r.polarity), 5);
         let mut board = Board::new();
         let st = started(&mut board);
         assert_eq!(applied_runs(st.lines.as_ref().unwrap()), [Some(12), Some(12)]);

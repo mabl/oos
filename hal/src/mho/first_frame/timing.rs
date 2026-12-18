@@ -4,7 +4,7 @@
 //! The own edge trigger's holdoff and AUTO timers.
 
 use super::{
-    auto_ticks, trig, Io, Scope, Seq, Sweep, View, CLOCK_CYCLE_FS, HOLDOFF_FS, POLL_WAIT_US, TRIGGER_LIMIT_US,
+    auto_ticks, trig, Femtoseconds, Io, Scope, Seq, Sweep, TimerTicks, View, HOLDOFF_FS, POLL_WAIT_US, TRIGGER_LIMIT_US,
 };
 
 /// The holdoff range is 8 ns to 10 s (MHO900 data sheet).
@@ -30,7 +30,7 @@ impl<I: Io> Seq<'_, I> {
     pub(super) fn holdoff(&mut self, time_fs: i64) {
         self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_TYPE_FIELD) | super::HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
         self.w(trig::HOLDOFF, self.s.s2088);
-        let q = time_fs / CLOCK_CYCLE_FS;
+        let TimerTicks(q) = TimerTicks::from_fs(Femtoseconds(time_fs));
         self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_HIGH) | ((q >> 32) as u32 & trig::HOLDOFF_HIGH);
         self.w(trig::HOLDOFF_LOW, q as u32);
         self.w(trig::HOLDOFF, self.s.s2088);
@@ -50,9 +50,15 @@ impl<I: Io> Seq<'_, I> {
 
 impl Scope {
     /// Set holdoff with nothing armed, then refresh both AUTO timers at the current time base.
-    pub fn set_holdoff(&mut self, io: &mut impl Io, time_fs: i64, sweep: Sweep, v: &View) -> Result<(), &'static str> {
+    pub(super) fn set_holdoff(
+        &mut self,
+        io: &mut impl Io,
+        time_fs: i64,
+        sweep: Sweep,
+        v: &View,
+    ) -> Result<(), &'static str> {
         check_holdoff(time_fs)?;
-        let time_fs = time_fs / CLOCK_CYCLE_FS * CLOCK_CYCLE_FS;
+        let Femtoseconds(time_fs) = TimerTicks::from_fs(Femtoseconds(time_fs)).to_fs();
         if time_fs != self.holdoff.unwrap_or(HOLDOFF_FS) {
             self.with(io, |q| {
                 q.holdoff(time_fs);

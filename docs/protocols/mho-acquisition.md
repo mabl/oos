@@ -242,8 +242,11 @@ After the front ends initialize the ADCs in this order (step 12):
    (0x1024, 0x1028, combined by adding the low halfwords, the second shifted by 14); both ADCs to data mode 4;
 7. **the taps**: the reference is the first run of ADC 0's feedback bit 2 that has a change at each end and is at
    least 9 taps wide; for each group of 14 lines (two per ADC) every line must hold the reference's level at its
-   center, left or right tap, and takes the last matching tap less half the window (the window search); per ADC
-   its selection, then each line's tap (three writes); OOS then checks every line at its tap (below, "What OOS adds");
+   center, left or right tap, in that order. The left probe is the second tap of the reference. The first matching
+   probe selects its contiguous run, and the tap is the lower middle of that run unless a left-only match can keep
+   the tap inside the run. A right-only search can select a tap outside the run by counting from the
+   centre. Per ADC the start writes its selection and each line's tap (three writes), then checks every line at its
+   applied tap (below, "What OOS adds"). The selection correction has synthetic coverage only;
 8. **the core alignment** (0x1014's configuration byte 0x14, data mode 4, a synchronization; per ADC the alignment
    word 0x1020 disabled; per ADC four observations from 0x1030 at 0x1014 bits 9:8 = 0 to 3; selections from bytes 0
    and 2 of the first, each modulo 4, a 2 that has a larger code than the other ADC's becoming 4 everywhere; per ADC
@@ -354,19 +357,29 @@ hardware step (a restart, the first acquisition). The comparison with the stock 
 3, warm): a start and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid;
 ADC 1's narrowest run 9 taps. `--line-check-seconds` has not run.
 
-The CH1+CH4 acquisition mode is 6. The two ADCs take CH1's and CH4's mux
-selectors respectively (`0x54`, then `0x55` on each ADC, unit 0 first).
-The reference codes are shared. The core offsets come from bank 6, the clock
-codes and the clock delays from bank 0. Core gain quarter calls run in order
-0, 2, 1, 3, using banks 0, 0, 3, 3 respectively. Fine-gain positions 0 to 7
-come from bank 0; positions 8 to 15 come from bank 3.
+The six pairs CH1+2, CH1+3, CH1+4, CH2+3, CH2+4 and CH3+4 take ADC selectors
+4 through 9, respectively. Three or four active inputs take selector 10.
+Each ADC gets logical `0x54` then `0x55`, unit 0 first. Pairs use the
+first input's mux on unit 0 and the second's on unit 1. Selector 10 uses
+the composite mux words `0821/0001` and `1108/0002`.
 
-At or below 500 MSa/s the preliminary correction call in mode application
-and the final call after the rate write both clear `0x1574` bit 0 for the
-pair, without a reset, slot write or wait. For one input both calls set that
+The reference codes are shared, offsets follow the ADC selector, and all
+grouped modes use clock codes and delays from bank 0. Pairs write core-gain
+quarters 0, 2, 1, 3 in that order. The first input supplies the banks for
+quarters 0 and 2, and the second supplies quarters 1 and 3. Bank 4 has no valid gain for
+CH3+4's last quarter: gain calibration only fills banks
+0 through 3. OOS uses CH4's calibrated bank 3 for both odd quarters.
+Selector 10 writes quarters 0 through 3 in order, from banks 0 through 3.
+Each pair input supplies eight successive fine-gain positions at `0x1058`;
+selector 10 takes four successive positions from each bank.
+
+At or below 500 MSa/s the preliminary correction call in grouped mode
+application clears `0x1574` bit 0 without a reset, slot write or wait. The
+final call after the rate write does the same for CH1+CH4. For one input both calls set that
 bit and wait 20 ms. The correction-slot reset and retention on the FPGA are
 not established (G-ACQ-25). A failed mode application does not publish an
-applied state. These are CPU sequences, not pair measurements.
+applied state. These are software sequences; the new grouped modes have not
+run on hardware.
 
 ### 1.4 The first acquisition (hardware code 3)
 
@@ -491,6 +504,24 @@ the board and the lane inversion flags the start set. The next capture starts at
 depth). The nominal trigger index on the transfer grid is `(5 S - T) / (dt * c)`; it can be negative or beyond the
 last point. A compressed transfer describes a view, not native sample timing. The physical selection within each
 compression bin is not established.
+
+In OOS, only horizontal preparation constructs a `View`; its fields are read-only to callers. Capture, gate
+validation and indexed playback use an inclusive range whose count is nonzero and whose end fits in the same bank.
+A readable prefix keeps the original base and cannot extend past the armed end. The gate and the two indices are
+still separate reads, not an atomic sample or an acknowledgment that DMA has drained.
+
+The selected input or CH1+CH4 pair determines the capture mask and frame layout. Pair words remain in CH1,
+CH4 order regardless of which input drives the comparator. The single-input ADC decoder binds its payload to
+that input's mux; the pair decoder instead checks the mode-6 banks. These decoders neither supply nor expose OTP
+access. Each front-end range update checks that its physical input and calibration agree. A gear request sets
+the low lines before the high line, including on the first GPIO claim.
+
+The own session holds the board lock. The copied register snapshot cannot submit settings or acquisition commands.
+The session distinguishes a requested stop, an armed range and a playback request; only an unarmed, configured
+session may change settings. Neither a requested stop nor successful cleanup proves that the board has drained.
+The startup session owes cleanup from the first supply attempt until it publishes the hand-over. A failed
+front-end or gear write retires the session. Failure cleanup requests a stop when the configured mapping is
+available, attempts both ADC and front-end supply requests and reports failures along with the original error.
 
 What is covered, and why the rest is refused before a write: Auto or stock Normal explicit selectors 1k, 10k, 100k,
 1M, 10M, 25M, 50M and 100M (100M only with one lane); rates up to

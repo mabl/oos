@@ -66,11 +66,11 @@ fn pair_delays(master: SingleChannel, channel_fs: [i64; 4], probe_fs: [i32; 4]) 
 /// source changed. Playback with bit 30 clear moved each lane by its fine code
 /// in whole samples. Rounding keeps the centred codes equal at these rates.
 fn pair_fine_code(v: &View, residual: i64) -> u32 {
-    let numerator = 7 * v.dt + v.post_fine + residual;
-    let remainder = numerator % v.dt;
+    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
+    let remainder = numerator % period;
     let magnitude = remainder.abs();
-    let adjustment = if magnitude >= v.dt - magnitude { remainder.signum() } else { 0 };
-    (numerator / v.dt + adjustment) as u32
+    let adjustment = if magnitude >= period - magnitude { remainder.signum() } else { 0 };
+    (numerator / period + adjustment) as u32
 }
 
 impl<I: Io> Seq<'_, I> {
@@ -93,14 +93,12 @@ impl<I: Io> Seq<'_, I> {
     }
 
     pub(super) fn delay_word(&mut self, register: u32, selector: u32, code: u32) {
-        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE))
-            | selector << spu::DELAY_SELECTOR_SHIFT
-            | (code & spu::DELAY_CODE);
+        self.s.delay = ReadoutDelay(self.s.delay).select(selector, code);
         self.w(register, self.s.delay);
     }
 
     pub(super) fn fine_delay(&mut self, v: &View, residual: [i64; 2]) {
-        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
+        self.s.delay = ReadoutDelay(self.s.delay).enable(0);
         self.w(spu::FINE_DELAY_MAIN, self.s.delay);
         if self.s.pair() {
             for (i, r) in residual.into_iter().enumerate() {
@@ -152,13 +150,13 @@ impl<I: Io> Seq<'_, I> {
 
 /// Configure the admitted pair with the selected comparator. The two AFE shadows and calibration
 /// records are in physical channel order. Publish no scope or AFE state on a failure.
-pub fn start_pair(
+pub(super) fn start_pair(
     io: &mut impl Io,
-    (source, channels): (SingleChannel, [(&Cal, &Settings); 2]),
+    (source, channels): (AnalogChannel, [(&Cal, &Settings); 2]),
     h: &Horizontal,
     adc: (&mut Shadows, &mut Fpga),
-    afe: &mut [[u16; 0x40]; 2],
-    mode: &Mode0,
+    afe: &mut [AfeShadow; 2],
+    mode: &PairMode,
 ) -> Result<(Scope, View), String> {
     let lane = PAIR_CHANNELS
         .iter()
@@ -170,15 +168,19 @@ pub fn start_pair(
         r: Report::default(),
         s: Scope { fpga: *adc.1, shape: AcquisitionShape::from_mask(9, source)?, ..Scope::default() },
     };
+    // The front ends and timing here are CH1+CH4's alone; another pair's ADC mode would not match them.
+    if seq.s.shape.pair_inputs() != Some(mode.inputs()) {
+        return Err("the ADC mode is not of the CH1+CH4 pair".into());
+    }
     let mut next = *afe;
     let mut prepare = |i: usize| {
         let (cal, settings) = channels[i];
-        if cal.selection.channel != PAIR_CHANNELS[i].index() {
+        if next[i].channel != PAIR_CHANNELS[i] || cal.selection.channel != next[i].channel.index() {
             return Err("wrong calibration input for CH1+CH4".into());
         }
         check_start(cal, settings)?;
         let dac = OffsetDac::of(cal).code(settings.offset_nv);
-        let ops = afe_input(&mut next[i], cal, dac)?;
+        let ops = afe_input(&mut next[i].words, cal, dac)?;
         check_before(&seq.s.fpga, &ops)?;
         Ok::<_, String>((ops, (wpu(cal.record.gain), settings.vertical.band)))
     };
@@ -194,7 +196,7 @@ pub fn start_pair(
     let settings = channels[lane].1;
     let (x, y) = levels(settings, waves[lane].0.effective);
     seq.trigger(x, y, settings.sweep, h.timebase_fs);
-    seq.adc_mode(adc.0, mode, false)?;
+    start::apply_pair(seq.io, adc.0, &mut seq.s.fpga, mode)?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
     seq.configuration(&v, first, Some(second), inversion);
     seq.scu(settings.sweep, h.timebase_fs);
@@ -218,19 +220,20 @@ impl Scope {
     /// acquisition on a trigger demand change even if the capture mask stays
     /// the same. Apply the channel, coarse and fine delay writers in that pass
     /// at the requested horizontal setting, not a fine-only update at the old rate.
-    pub fn pair_trigger(
+    #[cfg(test)]
+    pub(super) fn pair_trigger(
         &mut self,
         io: &mut impl Io,
-        (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
+        (channel, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
         h: &Horizontal,
         waves: [Wave; 2],
         sweep: Sweep,
     ) -> Result<View, String> {
-        self.pair_trigger_mode(io, (source, slope, filter, settings), (h, Processing::Normal), waves, sweep)
+        self.pair_trigger_mode(io, (channel, slope, filter, settings), (h, Processing::Normal), waves, sweep)
     }
 
     /// Change the pair's trigger source while retaining the requested acquisition processing.
-    pub fn pair_trigger_mode(
+    pub(super) fn pair_trigger_mode(
         &mut self,
         io: &mut impl Io,
         (source, slope, filter, settings): (AnalogChannel, Slope, EdgeFilter, [&Settings; 2]),
@@ -245,13 +248,13 @@ impl Scope {
         let lane = route.wire_lane(source).expect("active trigger");
         let v = view_for_mode(h, true, processing)?;
         check_before(&self.fpga, &[])?;
-        let (a, b) = filter.levels(settings[lane], waves[lane].0.effective);
+        let (a, b) = filter.levels(settings[lane], waves[lane].0.effective).words();
         let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
         self.with(io, |q| {
             // The previous bank is dormant, not cleared: restore its default edge words at its own vertical setting.
             if q.s.channel() != source && q.s.edge_filter != EdgeFilter::default() {
                 let prev = 1 - lane;
-                let (old_a, old_b) = EdgeFilter::default().levels(settings[prev], waves[prev].0.effective);
+                let (old_a, old_b) = EdgeFilter::default().levels(settings[prev], waves[prev].0.effective).words();
                 q.levels(old_a, old_b);
             }
             q.s.shape = route;

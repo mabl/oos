@@ -91,6 +91,9 @@ pub fn spread_warning(u: usize, thin: &[&[(usize, usize)]]) -> Option<String> {
 /// The ADC register whose bits 11:8 choose the output: test pattern while scanning, normal data otherwise.
 pub const ADC_MODE: u32 = 0x0d;
 
+/// One ADC's scan: `grid[tap]` holds the 28 check bits at that tap, line 0 in bit 0.
+pub type Grid = [u32; TAPS];
+
 fn delay_word(tap: u32, lines: u32, groups: u32) -> u32 {
     (tap & 0x1ff) | (lines & 0xffff) << 12 | groups
 }
@@ -109,6 +112,79 @@ pub fn load_line(line: usize, tap: u32) -> [(u32, u32); 2] {
 /// 0x1014 `word` with ADC `adc` (0 or 1) selected and every other bit kept.
 pub fn with_adc(word: u32, adc: usize) -> u32 {
     (word & !SELECT_ADC) | ((adc as u32 + 1) << 12)
+}
+
+/// The runs of equal bits in `bits` (taps 0..TAPS) with a change on both sides: (first tap, length, bit).
+fn bounded_runs(bits: &[bool; TAPS]) -> Vec<(usize, usize, bool)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for t in 1..=TAPS {
+        if t == TAPS || bits[t] != bits[start] {
+            if start > 0 && t < TAPS {
+                runs.push((start, t - start, bits[start]));
+            }
+            start = t;
+        }
+    }
+    runs
+}
+
+fn line_bits(grid: &Grid, line: usize) -> [bool; TAPS] {
+    std::array::from_fn(|t| grid[t] >> line & 1 != 0)
+}
+
+/// The reference line's window: the first run of equal check bits, either value, of at least `MIN_RUN` taps with a
+/// change on both sides, counted from tap 1. `centre` is its middle (the upper of two), `value` its bit, `first` its
+/// second tap, `last` its last tap, `width` its length. All zero (value clear) when the line has no such run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RefWindow {
+    pub centre: usize,
+    pub value: bool,
+    pub first: usize,
+    pub last: usize,
+    pub width: usize,
+}
+
+/// The window of `line` in `grid` as `Rule::Reference` takes it; `None` when the line has none.
+pub fn reference(grid: &Grid, line: usize) -> Option<RefWindow> {
+    let (start, width, value) = bounded_runs(&line_bits(grid, line)).into_iter().find(|&(_, n, _)| n >= MIN_RUN)?;
+    Some(RefWindow { centre: start + width / 2, value, first: start + 1, last: start + width - 1, width })
+}
+
+/// The selected tap and the observed width of its contiguous run, including runs cut off by a scan boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub tap: u32,
+    pub width: usize,
+}
+
+/// Use the first matching probe (centre, left, right) to find its actual run. Keep the left-only tap if it
+/// belongs to that run, to avoid moving an already matching choice. Otherwise take the lower middle of the
+/// observed run. In particular, counting right-only matches from the centre can select a non-match.
+pub(super) fn select_window(grid: &Grid, line: usize, r: &RefWindow) -> Option<Window> {
+    let at = |t: usize| (grid[t] >> line & 1 != 0) == r.value;
+    let probe = [r.centre, r.first, r.last].into_iter().find(|&t| at(t))?;
+    let start = (0..probe).rev().take_while(|&t| at(t)).last().unwrap_or(probe);
+    let last = (probe + 1..TAPS).take_while(|&t| at(t)).last().unwrap_or(probe);
+    let middle = start + (last - start) / 2;
+    let left_choice = last.saturating_sub(r.width / 2);
+    let tap = if probe == r.first && (start..=last).contains(&left_choice) { left_choice } else { middle };
+    Some(Window { tap: tap as u32, width: last - start + 1 })
+}
+
+/// Previous tap, for comparison in the start report only. Never used to apply a tap.
+pub(super) fn previous_tap(grid: &Grid, line: usize, r: &RefWindow) -> Option<usize> {
+    let at = |t: usize| (grid[t] >> line & 1 != 0) == r.value;
+    if !at(r.centre) && at(r.first) {
+        let last = (r.first..TAPS).take_while(|&t| at(t)).last()?;
+        return Some(last.saturating_sub(r.width / 2));
+    }
+    if !at(r.centre) && !at(r.last) {
+        return None;
+    }
+    let left = (0..=r.centre).rev().take_while(|&t| at(t)).count();
+    let right = (r.centre + 1..TAPS).take_while(|&t| at(t)).count();
+    Some((r.centre + right).saturating_sub((left + right) / 2))
 }
 
 /// The ADC's preamble code (protocols/mho-acquisition.md, "ADC core alignment"): one code in bits 7:0, the other in
@@ -268,6 +344,9 @@ pub fn line_check_count_lines(c: &LineCheckCount) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The training sequence's reference line (ADC 0's feedback bit 2).
+    const REF_LINE: usize = 2;
+
     // Break it catches: a field taken from another bit than the code's low two, the enable bits missing, the rule for
     // a field of 2 left out, applied to that field alone or in the wrong order.
     #[test]
@@ -372,6 +451,59 @@ mod tests {
         let c = core_align(&mut Codes { sel: 0, writes: vec![], codes: [0x65, 0x67] }, &mut sel, &mut align);
         assert_eq!(c.words, [0x1111, 0x1313]);
         assert!(c.line().contains("0x1313"));
+    }
+
+    // Break it catches: the reference taken as the widest run or only a clear one, a run at the scan's ends taken, the
+    // middle of an even run rounded down, the second tap of the run off by one.
+    #[test]
+    fn the_reference_is_the_first_closed_run_of_either_value() {
+        let mut g: Grid = [0; TAPS];
+        // line 2: set from 0 to 3 (open at the start), clear 4 to 15 (12, closed: the reference), set 16 to 31
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if !(4..16).contains(&t) { 1 << REF_LINE } else { 0 };
+        }
+        let r = reference(&g, REF_LINE).unwrap();
+        assert_eq!(r, RefWindow { centre: 10, value: false, first: 5, last: 15, width: 12 });
+        // set from 2 to 12 (11) comes first and wins although the clear run after it is wider
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if (2..13).contains(&t) { 1 << REF_LINE } else { 0 };
+        }
+        assert_eq!(
+            reference(&g, REF_LINE).unwrap(),
+            RefWindow { centre: 7, value: true, first: 3, last: 12, width: 11 }
+        );
+        // only runs touching an end: none
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if t < 20 { 1 << REF_LINE } else { 0 };
+        }
+        assert_eq!(reference(&g, REF_LINE), None);
+    }
+
+    #[test]
+    fn probes_select_contiguous_runs_of_either_polarity() {
+        let grid = |in_run: &dyn Fn(usize) -> bool, polarity| {
+            std::array::from_fn(|t| if in_run(t) == polarity { (1 << LINES) - 1 } else { 0 })
+        };
+        for polarity in [false, true] {
+            let r = reference(&grid(&|t| (8..20).contains(&t), polarity), REF_LINE).unwrap();
+            for (lo, hi, old, tap) in [
+                (17, 25, Some(14), Some(20)),
+                (9, 11, Some(4), Some(9)),
+                (8, 9, None, None),        // The reference probes its second tap, not its first.
+                (0, 10, Some(3), Some(3)), // Keep a valid left-only tap in a censored run.
+                (19, 32, Some(14), Some(25)),
+                (8, 20, Some(13), Some(13)),
+                (0, 0, None, None),
+            ] {
+                let g = grid(&|t| (lo..hi).contains(&t), polarity);
+                assert_eq!(previous_tap(&g, 0, &r), old);
+                assert_eq!(select_window(&g, 0, &r), tap.map(|tap| Window { tap, width: hi - lo }));
+            }
+            let eyes = |t| (8..11).contains(&t) || (13..16).contains(&t) || (18..21).contains(&t);
+            assert_eq!(select_window(&grid(&eyes, polarity), 0, &r), Some(Window { tap: 14, width: 3 }));
+            let side_eyes = |t| (8..11).contains(&t) || (18..21).contains(&t);
+            assert_eq!(select_window(&grid(&side_eyes, polarity), 0, &r), Some(Window { tap: 9, width: 3 }));
+        }
     }
 
     // Break it catches: the group bit or the one-hot mask of a line wrong, the load not ended, the ADC select field

@@ -37,13 +37,23 @@ impl AnalogChannel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PairInputs {
-    Ch1Ch4 = 6,
+    Ch1Ch2 = 4,
+    Ch1Ch3,
+    Ch1Ch4,
+    Ch2Ch3,
+    Ch2Ch4,
+    Ch3Ch4,
 }
 
 impl PairInputs {
     pub fn from_mask(mask: u32) -> Option<Self> {
         Some(match mask {
+            3 => Self::Ch1Ch2,
+            5 => Self::Ch1Ch3,
             9 => Self::Ch1Ch4,
+            6 => Self::Ch2Ch3,
+            10 => Self::Ch2Ch4,
+            12 => Self::Ch3Ch4,
             _ => return None,
         })
     }
@@ -53,8 +63,14 @@ impl PairInputs {
     }
 
     pub fn channels(self) -> [AnalogChannel; 2] {
+        use AnalogChannel::*;
         match self {
-            Self::Ch1Ch4 => [AnalogChannel::Ch1, AnalogChannel::Ch4],
+            Self::Ch1Ch2 => [Ch1, Ch2],
+            Self::Ch1Ch3 => [Ch1, Ch3],
+            Self::Ch1Ch4 => [Ch1, Ch4],
+            Self::Ch2Ch3 => [Ch2, Ch3],
+            Self::Ch2Ch4 => [Ch2, Ch4],
+            Self::Ch3Ch4 => [Ch3, Ch4],
         }
     }
 
@@ -84,6 +100,10 @@ pub struct PairRoute(PairInputs, AnalogChannel);
 
 impl PairRoute {
     pub fn new(inputs: PairInputs, trigger: AnalogChannel) -> Result<Self, &'static str> {
+        // The acquisition path configures CH1+CH4 alone until the grouped layouts are in place.
+        if inputs != PairInputs::Ch1Ch4 {
+            return Err("unsupported pair");
+        }
         if inputs.mask() & trigger.mask() == 0 {
             return Err("the trigger source must be in the analog capture mask");
         }
@@ -112,7 +132,9 @@ impl AcquisitionShape {
         }
         Ok(match mask.count_ones() {
             1 => Self::Single(trigger),
-            2 => Self::Pair(PairRoute::new(PairInputs::from_mask(mask).ok_or("unsupported pair")?, trigger)?),
+            2 if mask == 9 => {
+                Self::Pair(PairRoute::new(PairInputs::from_mask(mask).ok_or("unsupported pair")?, trigger)?)
+            }
             _ => return Err("unsupported capture mask"),
         })
     }

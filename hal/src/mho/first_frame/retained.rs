@@ -43,7 +43,7 @@ impl Scope {
     /// Read one native page (zero-based per-lane indices), without arming another capture. `slot`
     /// must be an accepted frame of `view` in the current, stopped generation, with unchanged
     /// configuration. On a DMA error the caller must retire the stream and publish no data.
-    pub fn read_retained(
+    pub(super) fn read_retained(
         &mut self,
         io: &mut impl Io,
         view: &View,
@@ -66,14 +66,15 @@ impl Scope {
         let lanes = self.lanes();
         let window = aligned_window(view.depth, lanes, &page)?;
         let points = window.end - window.start;
+        let range = CaptureRange::new(view.cap, slot, NonZeroU32::MIN)?;
         self.with(io, |s| {
             s.main_window(window.start, points, points, 1);
-            s.play(slot, slot);
+            s.play(range);
             let data = s.io.c2h(frame_bytes(points, lanes))?;
             let mut frame = decode_lanes(&data, 1, points, lanes)?.pop().ok_or("no retained frame")?;
             s.stop();
             s.main_window(view.memory_start, view.memory_length, view.points, view.compression);
-            let word = |p| ((p - window.start) * lanes) as usize;
+            let word = |p| PerLanePoints(p - window.start).aggregate(lanes).0 as usize;
             frame.codes.copy_within(word(page.start)..word(page.end), 0);
             frame.codes.truncate(word(page.end) - word(page.start));
             Ok(frame)

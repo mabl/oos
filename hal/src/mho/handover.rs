@@ -19,7 +19,7 @@
 
 use super::adc_start::{Fpga, Shadows, UNITS};
 use super::first_frame::{
-    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, AcquisitionShape, Band, Coupling,
+    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, AcquisitionShape, Band, Coupling, Gear,
     Horizontal, OffsetDac, Scope, Settings, SingleChannel, Sweep, Vertical, OFFSET_DAC,
 };
 use std::path::Path;
@@ -61,7 +61,7 @@ pub struct State {
     /// per front end, CH1 first, the words of `AFE_REGS`
     pub afe: [[u16; 26]; 4],
     /// per channel the gear code last set, None where the start set none
-    pub gear: [Option<u8>; 4],
+    pub gear: [Option<Gear>; 4],
     /// the process ID of the oos-ui that took the state
     pub taken: Option<u32>,
 }
@@ -246,7 +246,7 @@ pub fn text(s: &State) -> String {
     for (c, words) in s.afe.iter().enumerate() {
         out.push(format!("afe {} {}", c, hex_words(*words, 4)));
     }
-    let g: Vec<String> = s.gear.iter().map(|x| x.map_or("-".into(), |v| v.to_string())).collect();
+    let g: Vec<String> = s.gear.iter().map(|x| x.map_or("-".into(), |v| v.code().to_string())).collect();
     out.push(format!("gear {}", g.join(" ")));
     if let Some(p) = s.taken {
         out.push(format!("taken {}", p));
@@ -374,14 +374,14 @@ pub fn parse(text: &str) -> Result<State, String> {
                 st.afe[c] = words16(26)?.try_into().map_err(|_| e("not 26 words"))?;
             }
             "gear" => {
-                let v: Option<Vec<Option<u8>>> = t
+                let v: Option<Vec<Option<Gear>>> = t
                     .iter()
-                    .map(|x| if *x == "-" { Some(None) } else { x.parse::<u8>().ok().filter(|&g| g < 8).map(Some) })
+                    .map(|x| if *x == "-" { Some(None) } else { Gear::try_from(x.parse::<u8>().ok()?).ok().map(Some) })
                     .collect();
                 st.gear = v
                     .filter(|v| v.len() == 4)
                     .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| e("not four gear codes 0 to 7 or -"))?;
+                    .ok_or_else(|| e("not four valid gear codes or -"))?;
             }
             "taken" => st.taken = Some(one()?.parse().map_err(|_| e("not a process ID"))?),
             _ => return Err(e("an unknown key")),
@@ -658,7 +658,7 @@ mod tests {
             afe: std::array::from_fn(|c| {
                 std::array::from_fn(|i| if (c, i) == (3, 10) { 30_310 } else { (c * 100 + i) as u16 })
             }),
-            gear: [None, None, None, Some(0)],
+            gear: [None, None, None, Some(Gear::Released)],
             taken: None,
         }
     }
@@ -673,7 +673,7 @@ mod tests {
             let a = 2 * ch as u32;
             s.scope.s201c = (s.scope.s201c & !trig::SOURCE) | trig::source(a, 0, a + 1, 1);
             s.scope.s208c = (s.scope.s208c & trig::IIR_KEEP) | trig::iir(0, ch as u32, 0x800);
-            s.gear = std::array::from_fn(|i| (i == ch).then_some(0));
+            s.gear = std::array::from_fn(|i| (i == ch).then_some(Gear::Released));
             s.afe[ch][10] = s.dac.code(s.settings.offset_nv);
             let parsed = parse(&text(&s)).unwrap();
             assert_eq!(parsed, s);
@@ -757,7 +757,7 @@ mod tests {
         s.dac.zero += 100;
         s.extra_cal[3] = Some((1.2, dac4));
         s.afe[0][10] = s.dac.code(s.settings.offset_nv);
-        s.gear[0] = Some(0);
+        s.gear[0] = Some(Gear::Released);
         let line =
             selected_result_line(s.serial, s.settings.vertical.scale_nv, &s.horizontal, SingleChannel::Ch1, true);
         assert_eq!(parse(&text(&s)).unwrap(), s);
@@ -767,7 +767,7 @@ mod tests {
         bad.afe[3][10] ^= 1;
         assert!(parse(&text(&bad)).unwrap_err().contains("CH4's offset DAC word"));
         let mut bad = s.clone();
-        bad.gear[1] = Some(0);
+        bad.gear[1] = Some(Gear::Released);
         assert!(parse(&text(&bad)).unwrap_err().contains("gear states"));
         let mut bad = s.clone();
         bad.scope.fpga.adjust |= 1;
@@ -790,7 +790,7 @@ mod tests {
         a.settings.vertical = Vertical { scale_nv: 100_000_000, coupling: Coupling::Gnd, band: Band::Limit20 };
         a.dac = OffsetDac { key: 100_000_000, zero: 32_768, lsb: -1.0 / 1024.0, input: 1 };
         a.afe[3][10] = a.dac.code(a.settings.offset_nv);
-        a.gear[3] = Some(4);
+        a.gear[3] = Some(Gear::C);
         assert_eq!(parse(&text(&a)).unwrap(), a, "another scale, coupling and bandwidth");
         assert!(text(&a).contains("settings -150000000 0 auto 100000000 gnd 20mhz\nhorizontal 200000000000 10000 0\n"));
         a.horizontal = Horizontal { timebase_fs: 2_000_000_000, depth: 1_000, delay_fs: 0 };

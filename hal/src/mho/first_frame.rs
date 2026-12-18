@@ -56,27 +56,36 @@
 //! **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides), with 0x4020 written 0: the specified
 //! word (`spu::SCU_MASK_OFF`) has not run.
 
-use super::adc_start::{self as start, Fpga, Mode0, Shadows};
+use super::adc_start::{self as start, Fpga, PairMode, Shadows, SingleMode};
 pub use super::horizontal::*;
 pub use super::range::*;
 use super::{acq, afe_init};
+use std::num::NonZeroU32;
 
+mod capture_range;
+pub use capture_range::CaptureRange;
 mod edge;
-pub use edge::{EdgeCoupling, EdgeFilter};
+pub use edge::{level_code, level_words, ComparatorLevels, EdgeCoupling, EdgeFilter, LevelClip, LevelCode};
 mod fir;
+mod gear;
+pub use gear::Gear;
 mod mode;
 mod pair;
 mod retained;
 pub use retained::check_retained_page;
+mod session;
+pub use session::{Armed, Configured, Session};
 mod shape;
 #[cfg(test)]
 use shape::test_shape;
 pub use shape::AnalogChannel as SingleChannel;
 pub use shape::{AcquisitionShape, AnalogChannel, PairInputs, PairRoute};
 mod timing;
-use pair::{pair_filter_mask, pair_filters};
-pub use pair::{start_pair, Wave, PAIR_CHANNELS, PAIR_MASK};
+mod words;
+use pair::{pair_filter_mask, pair_filters, start_pair};
+pub use pair::{Wave, PAIR_CHANNELS, PAIR_MASK};
 pub use timing::{check_holdoff, HOLDOFF_LIVE_MAX_FS, HOLDOFF_STOCK_MAX_FS};
+use words::{AcquisitionDelay, ProcessingPulse, ReadoutDelay, ScuControl};
 
 /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
 /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
@@ -99,7 +108,7 @@ pub const NOISE_OFF_DIV: f32 = 0.3;
 pub const HOLDOFF_FS: i64 = 8_000_000;
 pub const HOLDOFF_TYPE: u32 = 4;
 pub const AVERAGE_COUNT: u32 = 2;
-/// The reset time the mask configuration requests with mask testing off (15 s... in fs: 15 * 10^12).
+/// The reset time the mask configuration requests with mask testing off (15 ms).
 pub const MASK_OFF_RESET_FS: i64 = 15_000_000_000_000;
 /// The pass number of the census right after the ADC channel-mode writes (census 3 follows the ADC start).
 pub const CENSUS: u32 = 4;
@@ -169,59 +178,27 @@ pub fn channel_delay_code(coarse_fs: i64) -> u32 {
 /// The main fine-delay code of CH4 (ordinary configuration: Normal, FIR off, Sinc 1, linear 1:1, fractional start 0):
 /// `(7 * dt + post_fine + residual) / dt`.
 pub fn fine_code(v: &View, residual: i64) -> u32 {
-    let numerator = 7 * v.dt + v.post_fine + residual;
+    let (numerator, SamplePeriod(period)) = fine_numerator(v, SignedResidual(residual));
     // At these rates the bandwidth-specific filter fraction is zero. HighRes
     // still subtracts half the main point period before assigning fine codes.
-    let numerator =
-        if matches!(v.processing, Processing::HighRes(_)) { ((numerator - v.dt / 2) as f32) as i64 } else { numerator };
-    (numerator / v.dt) as u32
+    let numerator = if matches!(v.processing, Processing::HighRes(_)) {
+        ((numerator - period / 2) as f32) as i64
+    } else {
+        numerator
+    };
+    (numerator / period) as u32
 }
 
-/// The AUTO interval and timeout in timer ticks.
-pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
-    let span = timebase_fs.wrapping_mul(20).min(1_000_000_000_000_000);
-    let timeout = span.max(200_000_000_000_000);
-    let interval = (span / 2).max(5_000_000_000_000).max(holdoff_fs);
-    ((interval / CLOCK_CYCLE_FS) as u32, (timeout / CLOCK_CYCLE_FS) as u32)
+struct SamplePeriod(i64);
+struct SignedResidual(i64);
+
+fn fine_numerator(v: &View, residual: SignedResidual) -> (i64, SamplePeriod) {
+    (7 * v.dt + v.post_fine + residual.0, SamplePeriod(v.dt))
 }
 
 // ---- the unit's calibration (S1's reader)
 
 // ---- vertical arithmetic (sample conversion)
-
-/// The waveform gain stage of a ready acquisition from the record's gain: the ADC gain code (1 below 2, else 2 with
-/// half the gain), the saved effective gain (binary64), the binary32 gain capped at 508, the Q10 gain word and the
-/// offset word.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Wpu {
-    pub code: u8,
-    pub effective: f64,
-    pub gain_word: u32,
-    pub offset_word: u32,
-}
-
-pub fn wpu(gamma: f64) -> Wpu {
-    let (code, effective) = if gamma < 2.0 { (1, gamma) } else { (2, gamma / 2.0) };
-    let g = (effective as f32).min(508.0);
-    let gain_word = (g * 1024.0) as i32 as u32;
-    let product = g * 32768.0;
-    let offset_word = (32768.0 - product) as i32 as u32;
-    Wpu { code, effective, gain_word, offset_word }
-}
-
-/// The waveform gain stage with the coupling: `wpu` for DC and AC; for GND the waveform setting's substitution,
-/// the ADC gain code and the saved effective gain as `wpu`, the gain word 0 and the offset word the ground code of the
-/// offset, `i32(f32(f32(O) / f32(S)) * 7500 + 32768)` in binary32: with the ground within the 16-bit codes every sample
-/// reads it, 0 V at the input; with 0 V beyond the codes' range (an offset of more than about 4.4 divisions) what the
-/// FPGA returns for an offset word outside 0..65535 is not established (the trace is off the screen either way).
-pub fn wpu_of(gamma: f64, coupling: Coupling, offset_nv: i64, scale_nv: i64) -> Wpu {
-    let w = wpu(gamma);
-    if coupling != Coupling::Gnd {
-        return w;
-    }
-    let ground = (offset_nv as f32 / scale_nv as f32) * 7500.0f32 + 32768.0f32;
-    Wpu { gain_word: 0, offset_word: ground as i32 as u32, ..w }
-}
 
 /// 0x105c for code 1 or 2 in lane mode 1 (the sample packer: the byte 85 * code in all four bytes).
 pub fn coarse_gain_word(code: u8) -> u32 {
@@ -260,19 +237,6 @@ pub fn increment(scale: i64) -> f32 {
     (base * m as f32) / n as f32
 }
 
-/// The trigger comparator's code of `nv`.
-pub fn level_code(nv: i64, scale: i64, gain: f64) -> u32 {
-    let x = 32768.0 + ((nv as f64 * 7500.0) / scale as f64) / gain;
-    (x as u32).clamp(1, 65534)
-}
-
-/// The level words of bank A and bank B of an edge (types other than 2 and 8: bank A direction 1, bank B direction
-/// 0) at centre `centre` with the noise width `delta`.
-pub fn level_words(centre: i64, delta: i64, scale: i64, gain: f64) -> (u32, u32) {
-    let c = |nv: i64| level_code(nv, scale, gain);
-    (c(centre) | c(centre.wrapping_sub(delta)) << 16, c(centre.wrapping_add(delta)) | c(centre) << 16)
-}
-
 /// The noise width in nV: `FCVTZS64(f32(scale) * width)`.
 pub fn noise_delta(scale: i64, width: f32) -> i64 {
     (scale as f32 * width) as i64
@@ -281,7 +245,7 @@ pub fn noise_delta(scale: i64, width: f32) -> i64 {
 /// The level words of the setting's edge with the waveform gain's effective gain `gain`: centred on the level plus the
 /// offset (the comparator compares codes, whose ground the offset moves), with the default DC filter and noise off.
 pub fn levels(s: &Settings, gain: f64) -> (u32, u32) {
-    EdgeFilter::default().levels(s, gain)
+    EdgeFilter::default().levels(s, gain).words()
 }
 
 /// The trigger level's range at the offset `offset_nv` and the scale `scale_nv`, nV at the input: `LEVEL_LIMIT_TENTHS`
@@ -416,8 +380,11 @@ pub fn parse_overrides_for(text: &str, selected: SingleChannel) -> Result<Overri
         let t: Vec<&str> = line.split_whitespace().collect();
         match (t[0], t.len()) {
             ("gear", 2) => {
-                let g =
-                    t[1].parse::<u8>().ok().filter(|&g| GEAR_HIZ.contains(&g)).ok_or_else(|| e("not a gear code"))?;
+                let g = t[1]
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&g| Gear::try_from(g).is_ok())
+                    .ok_or_else(|| e("not a gear code"))?;
                 o.gear = Some(g);
             }
             ("pre" | "post", 4 | 5) => {
@@ -987,11 +954,8 @@ pub struct Report {
     pub census: Option<[super::bringup::CensusReads; start::UNITS]>,
 }
 
-/// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
-/// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
-/// from it with another capture, a stop, another sweep, offset, trigger level, vertical or horizontal setting
-/// (`Scope::capture`, `gate`, `read`, `stop`, `sweep`, `set_offset`, `set_level`, `change`, `horizontal`), in this
-/// process or, handed over (`handover`), in another.
+/// Copyable register snapshot: the ADC start's FPGA words (`Fpga`) and the acquisition, trigger and SCU shadows.
+/// It carries whole words and the settings used to compose them, not ownership of the board (`Session`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub shape: AcquisitionShape,
@@ -1091,8 +1055,7 @@ impl<I: Io> Seq<'_, I> {
                     self.r.afe_writes += 1;
                 }
                 AfeOp::Bracket(on) => {
-                    let v = if on { self.s.fpga.s1000 | BRACKET } else { self.s.fpga.s1000 & !BRACKET };
-                    self.w1000(v);
+                    self.processing_pulse(ProcessingPulse::AfeBracket, on);
                 }
                 AfeOp::Gear(code) => self.io.gear(ch, code).map_err(|e| format!("CH{} gear: {}", ch + 1, e))?,
                 AfeOp::WriteChip(chip, reg, v) => {
@@ -1194,14 +1157,8 @@ impl<I: Io> Seq<'_, I> {
     }
 
     /// Apply the selected single-channel ADC mode at the prepared rate (bypass branch), then census 4 when asked.
-    fn adc_mode(&mut self, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
-        let mut fpga = self.s.fpga;
-        let done = if self.s.pair() {
-            start::apply_ch1_ch4(&mut *self.io, s, &mut fpga, m3)?
-        } else {
-            start::apply_single_mode(&mut *self.io, s, &mut fpga, self.s.channel().index(), m3)?
-        };
-        self.s.fpga = fpga;
+    fn single_adc(&mut self, s: &mut Shadows, mode: &SingleMode, census: bool) -> Result<(), String> {
+        let done = start::apply_single_mode(self.io, s, &mut self.s.fpga, mode)?;
         self.r.fpga_writes += done.fpga_writes;
         self.r.mode3 = Some(done);
         // census 4 (OOS's addition, read only): the ADCs as the channel mode leaves them, before anything is armed
@@ -1227,8 +1184,8 @@ impl<I: Io> Seq<'_, I> {
         let average_sinc = if v.rate < lane_max / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
         self.w1004((self.s.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
         let residual = self.channel_delays();
-        self.w1000(self.s.fpga.s1000 | PREPROCESSING_RESET);
-        self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
+        self.processing_pulse(ProcessingPulse::PreprocessingReset, true);
+        self.processing_pulse(ProcessingPulse::PreprocessingReset, false);
         self.w1004((self.s.s1004 & !spu::INVERSION) | (inversion << spu::INVERSION_SHIFT & spu::INVERSION));
         let filters = other.map_or(filter_flags(wave.1), |(_, band)| pair_filters(wave.1, band));
         self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filters);
@@ -1279,10 +1236,9 @@ impl<I: Io> Seq<'_, I> {
         // 7: early control (both codes 8), the FIR output count, the main coarse and fine delays
         self.w(spu::EARLY, EARLY_HIGH | spu::early(spu::EARLY_CODE, spu::EARLY_CODE));
         self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
-        let all_lanes = spu::ALL_LANES << spu::DELAY_SELECTOR_SHIFT;
-        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION | all_lanes;
+        self.s.delay = ReadoutDelay(self.s.delay).enable(spu::ALL_LANES);
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
-        self.s.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
+        self.s.delay = ReadoutDelay(self.s.delay).clear();
         self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
         let coarse_select = if self.s.pair() { &[1, 2][..] } else { &[self.s.mask()][..] };
         for &selector in coarse_select {
@@ -1304,7 +1260,7 @@ impl<I: Io> Seq<'_, I> {
         }
         // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
         self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
-        self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
+        self.w(SCU_INTERVAL, TimerTicks::from_fs(Femtoseconds(MASK_OFF_RESET_FS)).0 as u32);
         self.s.s4020 = (self.s.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
         self.w(spu::SCU_MASK, self.s.s4020);
         self.s.s611c &= !spu::MASK_OUTPUT_SELECT;
@@ -1322,9 +1278,13 @@ impl<I: Io> Seq<'_, I> {
 
     /// The stop operation: bits 31 and 0 cleared, bit 31 to `level`, bits 31 and 2 cleared; a write each.
     fn stop_op(&mut self, level: bool) {
-        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | SCU_RUN));
-        self.w4004(self.s.fpga.s4004 | if level { start::SCU_INIT } else { 0 });
-        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | start::PLAY_LAST));
+        self.w4004(ScuControl(self.s.fpga.s4004).clear_run());
+        self.w4004(ScuControl(self.s.fpga.s4004).init(level));
+        self.w4004(ScuControl(self.s.fpga.s4004).clear_init_and_play_last());
+    }
+
+    fn processing_pulse(&mut self, pulse: ProcessingPulse, on: bool) {
+        self.w1000(pulse.level(self.s.fpga.s1000, on));
     }
 
     /// The full stop sequence.
@@ -1343,12 +1303,12 @@ impl<I: Io> Seq<'_, I> {
             self.s.s4080 = v;
             self.w(PLAY_CONTROL, v);
         }
-        self.w1000(self.s.fpga.s1000 | start::RESET);
-        self.w1000(self.s.fpga.s1000 & !start::RESET);
+        self.processing_pulse(ProcessingPulse::AcquisitionReset, true);
+        self.processing_pulse(ProcessingPulse::AcquisitionReset, false);
         self.io.sleep_us(1);
-        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
-        self.w1000(self.s.fpga.s1000 | start::TX_RESET);
-        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
+        self.processing_pulse(ProcessingPulse::TransmitReset, false);
+        self.processing_pulse(ProcessingPulse::TransmitReset, true);
+        self.processing_pulse(ProcessingPulse::TransmitReset, false);
         self.io.sleep_us(1);
         self.stop_op(false);
         self.io.sleep_us(1);
@@ -1371,19 +1331,19 @@ impl<I: Io> Seq<'_, I> {
         self.w4008(self.s.s4008 & !SCAN);
         op(self);
         self.w4008((self.s.s4008 & !CHANNEL_MASK) | self.s.mask());
-        self.w4004(self.s.fpga.s4004 | SCU_RUN);
+        self.w4004(ScuControl(self.s.fpga.s4004).run());
     }
 
     /// A capture of `frames` from frame index `base` (run code 2 or 3: record sequence, timeout 0, interval 0), after
     /// the status clear and the full stop.
-    fn capture(&mut self, base: u32, frames: u32) {
+    fn capture(&mut self, range: CaptureRange) {
         self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
         self.w(acq::scu::STATUS, self.s.s4034);
         self.stop();
         self.dispatch(|s| {
             s.w(SCU_TIMEOUT, 0);
             s.w(SCU_INTERVAL, 0);
-            s.range(base, base, base.wrapping_add(frames - 1), RECORD_SEQUENCE | RANGE_SELECT, 0);
+            s.range(range.base(), range.base(), range.end(), RECORD_SEQUENCE | RANGE_SELECT, 0);
         });
     }
 
@@ -1391,13 +1351,13 @@ impl<I: Io> Seq<'_, I> {
     /// for the capture armed at `base` with `frames` frames: the frames readable (at most `frames`); Err after
     /// `TRIGGER_LIMIT_US` (checked before the gate is taken), or when the base read is not `base` or the current index
     /// lies outside the armed range (a gate of another capture).
-    fn poll(&mut self, base: u32, frames: u32) -> Result<(u32, u64), String> {
+    fn poll(&mut self, range: CaptureRange) -> Result<(u32, u64), String> {
         let t0 = self.io.now_us();
         loop {
             let g = self.gate_read();
             let us = self.io.now_us().saturating_sub(t0);
             if g.0 && us <= TRIGGER_LIMIT_US {
-                return Ok((self.readable(base, frames, g)?.unwrap_or(0), us));
+                return Ok((Self::readable(range, g)?.unwrap_or(0), us));
             }
             if us > TRIGGER_LIMIT_US {
                 return Err(format!(
@@ -1422,16 +1382,16 @@ impl<I: Io> Seq<'_, I> {
     /// The frames readable for the capture armed at `base` with `frames` from a look at the gate `(gate, current,
     /// base read)`: None while the gate is clear; Err when the base read is not `base` or the current index lies
     /// outside the armed range (a gate of another capture).
-    fn readable(&self, base: u32, frames: u32, (gate, current, seen): (bool, u32, u32)) -> Result<Option<u32>, String> {
+    fn readable(range: CaptureRange, (gate, current, seen): (bool, u32, u32)) -> Result<Option<u32>, String> {
         if !gate {
             return Ok(None);
         }
-        let upper = base.wrapping_add(frames - 1);
-        if seen != base || current < base || current > upper {
+        let base = range.base();
+        if seen != base || !range.contains(current) {
             return Err(format!(
                 "the readable-frame gate is set with indices outside the armed range (base {:#x}, current {:#x}; armed \
                  {:#x} to {:#x})",
-                seen, current, base, upper
+                seen, current, base, range.end()
             ));
         }
         Ok(Some(current - base + 1))
@@ -1439,24 +1399,22 @@ impl<I: Io> Seq<'_, I> {
 
     /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
     /// one read of the n frames.
-    fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
-        let last = n.checked_sub(1).and_then(|n| base.checked_add(n)).ok_or("invalid playback range")?;
+    fn read(&mut self, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
+        let n = range.count();
         let lanes = self.s.lanes();
-        let frame = 16 + 2 * u64::from(points) * u64::from(lanes);
-        if points == 0 || u64::from(n) > READ_MAX as u64 / frame {
-            return Err("playback frames do not fit one read".into());
-        }
+        let frame = PerLanePoints(points).aggregate(lanes).framed_bytes();
+        let bytes = frame.read_len(n).filter(|_| points != 0).ok_or("playback frames do not fit one read")?;
         self.stop();
-        self.play(base, last);
-        let data = self.io.c2h((frame * u64::from(n)) as usize)?;
+        self.play(range);
+        let data = self.io.c2h(bytes)?;
         decode_lanes(&data, n as usize, points, lanes)
     }
 
-    fn play(&mut self, base: u32, last: u32) {
+    fn play(&mut self, range: CaptureRange) {
         self.dispatch(|s| {
             s.w(SCU_INTERVAL, 0);
             s.w(SCU_TIMEOUT, 0);
-            s.range(base, base, last, RANGE_SELECT | PLAYBACK, BIT26);
+            s.range(range.base(), range.base(), range.end(), RANGE_SELECT | PLAYBACK, BIT26);
         });
     }
 }
@@ -1500,7 +1458,7 @@ pub fn run(
 /// with `census`), at `h`'s view. The report, and the shadows with the view to go on from (`Scope`), or Err with the
 /// reason after a failure (a horizontal setting that `view` refuses before any write). `fpga` follows the start's
 /// words as `run` updates them.
-pub fn start(
+fn start(
     io: &mut impl Io,
     cal: &Cal,
     settings: &Settings,
@@ -1528,7 +1486,7 @@ impl Scope {
     }
 
     /// Change the edge slope with no capture armed, retaining the current trigger coupling and levels.
-    pub fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
+    fn slope(&mut self, io: &mut impl Io, slope: crate::mho::tpu::Slope) {
         self.with(io, |s| s.edge(slope));
     }
 
@@ -1542,29 +1500,26 @@ impl Scope {
 
     /// A capture of `frames` from frame index `base` (the status clear, the full stop, then the record sequence and
     /// run), as each capture of `run`.
-    pub fn capture(&mut self, io: &mut impl Io, base: u32, frames: u32) {
-        self.with(io, |s| s.capture(base, frames))
+    fn capture(&mut self, io: &mut impl Io, range: CaptureRange) {
+        self.with(io, |s| s.capture(range))
     }
 
     /// One look at the readable-frame gate for the capture armed at `base` with `frames`: the frames readable (Some,
     /// at most `frames`), None while the gate is clear, Err for a gate with indices outside the armed range (`poll`'s
     /// check, without its wait or limit).
-    pub fn gate(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<Option<u32>, String> {
-        self.with(io, |s| {
-            let g = s.gate_read();
-            s.readable(base, frames, g)
-        })
+    fn gate<I: Io>(&mut self, io: &mut I, range: CaptureRange) -> Result<Option<u32>, String> {
+        self.with(io, |s| Seq::<I>::readable(range, s.gate_read()))
     }
 
     /// The poll of `run`: the gate looked at every `POLL_WAIT_US` until frames are readable, Err after
     /// `TRIGGER_LIMIT_US`.
-    pub fn poll(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<(u32, u64), String> {
-        self.with(io, |s| s.poll(base, frames))
+    fn poll(&mut self, io: &mut impl Io, range: CaptureRange) -> Result<(u32, u64), String> {
+        self.with(io, |s| s.poll(range))
     }
 
     /// The full stop, the playback of frames `base` to `base + n - 1` and one read of them, as `run` reads.
-    pub fn read(&mut self, io: &mut impl Io, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
-        self.with(io, |s| s.read(base, n, points))
+    fn read(&mut self, io: &mut impl Io, range: CaptureRange, points: u32) -> Result<Vec<Frame>, String> {
+        self.with(io, |s| s.read(range, points))
     }
 
     /// Whether these shadows are those of a stopped first target with its rising edge, as the start hands them over
@@ -1602,7 +1557,7 @@ impl Scope {
 
     /// The sweep: AUTO's enable (0x226c bit 0) and its interval and timeout at the view `v`'s time base, as the
     /// configuration writes them before an arm.
-    pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep, v: &View) {
+    fn sweep(&mut self, io: &mut impl Io, sweep: Sweep, v: &View) {
         self.with(io, |s| s.auto(sweep, v.h.timebase_fs))
     }
 
@@ -1615,7 +1570,8 @@ impl Scope {
     /// the shadow of 0x1000 holds bit 8 or a bit the start does not own (`check_before`). Call it with no capture
     /// armed. The view of `h`, to capture and read with from then on (its frame cap and frames per capture change with
     /// the depth: the next capture starts at bank 0), or Err with the reason.
-    pub fn horizontal(
+    #[cfg(test)]
+    fn horizontal(
         &mut self,
         io: &mut impl Io,
         h: &Horizontal,
@@ -1626,7 +1582,8 @@ impl Scope {
         self.horizontal_for(io, h, (*w, band), None, sweep)
     }
 
-    pub fn horizontal_for(
+    #[cfg(test)]
+    fn horizontal_for(
         &mut self,
         io: &mut impl Io,
         h: &Horizontal,
@@ -1638,7 +1595,7 @@ impl Scope {
     }
 
     /// Apply a prepared horizontal setting with the requested processing.
-    pub fn horizontal_for_mode(
+    fn horizontal_for_mode(
         &mut self,
         io: &mut impl Io,
         (h, processing): (&Horizontal, Processing),
@@ -1666,13 +1623,14 @@ impl Scope {
     /// is not the DAC record's or bit 8 is set. Call it with no capture armed: 0x1000 is the acquisition's word too.
     /// The DAC code, or Err with the reason: after a failed DAC write the bracket is closed again (0x1000 as before the
     /// change) and no level is written, and the caller stops the board.
-    pub fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
+    #[cfg(test)]
+    fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
         if dac.key != s.vertical.scale_nv {
             return Err("the offset DAC's record is not of the setting's scale".into());
         }
         self.edge_filter.coupling.check(s, dac.limit_nv())?;
         let code = dac.code(s.offset_nv);
-        let (a, b) = self.edge_filter.levels(s, gain);
+        let (a, b) = self.edge_filter.levels(s, gain).words();
         self.with(io, |q| {
             q.bracketed(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])?;
             q.levels(a, b);
@@ -1683,15 +1641,10 @@ impl Scope {
     /// The trigger level `s.level_nv` at the offset `s.offset_nv`: CH4's level pairs (`levels`, with the effective gain
     /// `gain`). Nothing is written when `s` is outside its limits
     /// (`check_settings` with `limit_nv`). The words written.
-    pub fn set_level(
-        &mut self,
-        io: &mut impl Io,
-        gain: f64,
-        limit_nv: i64,
-        s: &Settings,
-    ) -> Result<(u32, u32), String> {
+    #[cfg(test)]
+    fn set_level(&mut self, io: &mut impl Io, gain: f64, limit_nv: i64, s: &Settings) -> Result<(u32, u32), String> {
         self.edge_filter.coupling.check(s, limit_nv)?;
-        let (a, b) = self.edge_filter.levels(s, gain);
+        let (a, b) = self.edge_filter.levels(s, gain).words();
         self.with(io, |q| q.levels(a, b));
         Ok((a, b))
     }
@@ -1710,7 +1663,8 @@ impl Scope {
     /// and bandwidth, the range application refuses or a front-end write would be refused by `check_before` (bit 8 of
     /// 0x1000 set among them). Call it with no capture armed. Err with the reason: after a failed front-end write or
     /// gear line the bracket is closed again, nothing more is written, and the caller stops the board.
-    pub fn change(
+    #[cfg(test)]
+    fn change(
         &mut self,
         io: &mut impl Io,
         afe: &mut [u16; 0x40],
@@ -1721,7 +1675,8 @@ impl Scope {
     }
 
     /// As `change`, for one of the configured inputs. Pair writes preserve the other input's vertical words.
-    pub fn change_channel(
+    #[cfg(test)]
+    fn change_channel(
         &mut self,
         io: &mut impl Io,
         channel: SingleChannel,
@@ -1733,9 +1688,20 @@ impl Scope {
         self.change_channel_filtered(io, channel, afe, (from, from_cal), (to, to_cal, filter))
     }
 
+    /// Apply a vertical change to the physical input that owns the AFE shadow.
+    fn change_input(
+        &mut self,
+        io: &mut impl Io,
+        afe: &mut AfeShadow,
+        from: (&Settings, &Cal),
+        to: (&Settings, &Cal, EdgeFilter),
+    ) -> Result<(), String> {
+        self.change_channel_filtered(io, afe.channel, &mut afe.words, from, to)
+    }
+
     /// Apply a vertical change in the destination trigger's coordinates. The caller follows with the trigger update
     /// if its source or filter changed; it alone refreshes the comparator words in that case.
-    pub fn change_channel_filtered(
+    fn change_channel_filtered(
         &mut self,
         io: &mut impl Io,
         channel: SingleChannel,
@@ -1755,6 +1721,7 @@ impl Scope {
             return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
         }
         filter.coupling.check(to, to_cal.offset_limit_nv())?;
+        to_cal.check_gain(vt.coupling)?;
         let dac = OffsetDac::of(to_cal).code(to.offset_nv);
         let mut s = *afe;
         let mut ops = if vf.scale_nv != vt.scale_nv || vf.band != vt.band {
@@ -1771,10 +1738,11 @@ impl Scope {
         check_before(&self.fpga, &ops)?;
         let w_from = wpu_of(from_cal.record.gain, vf.coupling, from.offset_nv, vf.scale_nv);
         let w_to = wpu_of(to_cal.record.gain, vt.coupling, to.offset_nv, vt.scale_nv);
-        let (a, b) = filter.levels(to, w_to.effective);
+        let (a, b) = filter.levels(to, w_to.effective).words();
         let dac_written = ops.iter().any(|o| matches!(o, AfeOp::Write(OFFSET_DAC, _)));
         let old_filter = if channel == self.channel() { self.edge_filter } else { EdgeFilter::default() };
-        let level_words = filter == old_filter && (dac_written || (a, b) != filter.levels(from, w_from.effective));
+        let level_words =
+            filter == old_filter && (dac_written || (a, b) != filter.levels(from, w_from.effective).words());
         self.with(io, |q| {
             q.bracketed_for(channel, &ops)?;
             if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
@@ -1864,6 +1832,7 @@ fn check_start(cal: &Cal, s: &Settings) -> Result<(), String> {
     if v.coupling != Coupling::Dc {
         return Err("the start configures DC coupling; AC and GND are a change after it".into());
     }
+    cal.check_gain(v.coupling)?;
     check_settings(s, cal.offset_limit_nv())
 }
 
@@ -1878,6 +1847,7 @@ fn configure_first_target<I: Io>(
     census: bool,
 ) -> Result<View, String> {
     let channel = SingleChannel::from_index(cal.selection.channel)?;
+    let adc = cal.single_adc(channel)?;
     seq.s.shape = AcquisitionShape::Single(channel);
     seq.r.channel = channel;
     let v = view(h)?;
@@ -1901,7 +1871,7 @@ fn configure_first_target<I: Io>(
     seq.tail();
     seq.bracketed(&ops)?;
     seq.trigger(levels.0, levels.1, settings.sweep, h.timebase_fs);
-    seq.adc_mode(shadows, &cal.mode3, census)?;
+    seq.single_adc(shadows, adc, census)?;
     let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
     seq.configuration(&v, (w, settings.vertical.band), None, inversion);
     seq.scu(settings.sweep, h.timebase_fs);
@@ -1919,19 +1889,21 @@ fn acquire<I: Io>(
 ) -> Result<Acquired, String> {
     let v = configure_first_target(seq, cal, settings, &FIRST_HORIZONTAL, shadows, afe, overrides, true)?;
     // Single: one frame from frame 0
-    seq.capture(0, 1);
-    let (n, us) = seq.poll(0, 1)?;
+    let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN)?;
+    seq.capture(range);
+    let (n, us) = seq.poll(range)?;
     seq.r.captures.push((1, n, us));
-    let single = seq.read(0, n, v.points)?;
+    let single = seq.read(range.prefix(n)?, v.points)?;
     // Run: captures of `run_frames` frames, the banks alternating
     let mut run = Vec::new();
     let mut bank = 0;
     while run.len() < run_frames {
         let base = if bank == 0 { 0 } else { v.cap };
-        seq.capture(base, v.run_frames);
-        let (n, us) = seq.poll(base, v.run_frames)?;
+        let range = CaptureRange::new(v.cap, base, NonZeroU32::new(v.run_frames).ok_or("empty capture")?)?;
+        seq.capture(range);
+        let (n, us) = seq.poll(range)?;
         seq.r.captures.push((v.run_frames, n, us));
-        run.extend(seq.read(base, n, v.points)?);
+        run.extend(seq.read(range.prefix(n)?, v.points)?);
         bank ^= 1;
     }
     run.truncate(run_frames);
@@ -2108,10 +2080,10 @@ mod tests {
     fn the_trigger_levels_are_the_formulas() {
         let d = noise_delta(SCALE_NV, NOISE_OFF_DIV);
         assert_eq!(d, 15_000_001);
-        assert_eq!(level_words(0, d, SCALE_NV, 1.0), (0x7735_8000, 0x8000_88ca));
-        assert_eq!(level_words(0, d, SCALE_NV, 1.01816), (0x775e_8000, 0x8000_88a1));
-        assert_eq!(level_code(-1_000_000_000, SCALE_NV, 1.0), 1, "saturated at 0, then 1");
-        assert_eq!(level_code(1_000_000_000, SCALE_NV, 1.0), 65_534);
+        assert_eq!(level_words(0, d, SCALE_NV, 1.0).words(), (0x7735_8000, 0x8000_88ca));
+        assert_eq!(level_words(0, d, SCALE_NV, 1.01816).words(), (0x775e_8000, 0x8000_88a1));
+        assert_eq!(level_code(-1_000_000_000, SCALE_NV, 1.0).word, 1, "saturated at 0, then 1");
+        assert_eq!(level_code(1_000_000_000, SCALE_NV, 1.0).word, 65_534);
     }
 
     /// OOS's front-end image after a set-up with made-up efuse words, as the bring-up leaves CH4.
@@ -2134,14 +2106,18 @@ mod tests {
             lsb: 1e-4,
             zero: [1, 0x155, 0x2a, 0x11, 0x22, 0x33, 0x44],
             bandwidth: [0x123, 0x0ff, 0, 0, 0],
-            mode3: Mode0 {
-                offsets: [5; 16],
-                gains: [-3; 16],
-                clocks: [90; 8],
-                refs: [20, 21],
-                delay: [400, 2, 0, 0],
-                fine_gain: [2; 16],
-            },
+            adc: ChannelAdc::Single(SingleMode::fixture(SingleChannel::Ch4, test_adc_fields())),
+        }
+    }
+
+    fn test_adc_fields() -> start::Mode0 {
+        start::Mode0 {
+            offsets: [5; 16],
+            gains: [-3; 16],
+            clocks: [90; 8],
+            refs: [20, 21],
+            delay: [400, 2, 0, 0],
+            fine_gain: [2; 16],
         }
     }
 
@@ -2361,6 +2337,57 @@ mod tests {
     }
 
     #[test]
+    fn only_ground_can_use_a_gain_outside_the_waveform_encoding() {
+        let mut p = payloads(SCALE_NV, Band::Full, [0, 1, 1, 1, 0, 3, 0]);
+        let at = calfiles::vertical_offset(3, CHANNEL, calfiles::slot(SCALE_NV).unwrap()).unwrap();
+        for (raw, word) in
+            [(2f64.powi(-20), None), (1016.25, None), (2f64.powi(-10), Some(1)), (1016.0, Some(508 * 1024))]
+        {
+            p[0][at + 40..at + 48].copy_from_slice(&raw.to_le_bytes());
+            for coupling in [Coupling::Dc, Coupling::Ac] {
+                let result = cal_of(&p, 17, &Vertical { coupling, ..FIRST });
+                if let Some(word) = word {
+                    let c = result.unwrap();
+                    assert_eq!(c.record.gain, raw);
+                    assert_eq!(wpu(c.record.gain).gain_word, word);
+                } else {
+                    assert!(result.unwrap_err().contains("cannot be encoded"));
+                }
+            }
+            let c = cal_of(&p, 17, &Vertical { coupling: Coupling::Gnd, ..FIRST }).unwrap();
+            assert_eq!(wpu_of(c.record.gain, Coupling::Gnd, 0, SCALE_NV).gain_word, 0);
+            assert_eq!(c.check_gain(Coupling::Dc).is_ok(), word.is_some());
+            if word.is_none() {
+                let mut board = Board::default();
+                let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+                let mut fpga = Fpga::default();
+                let (_, result) =
+                    run(&mut board, &c, &settings(), &mut shadows, &mut fpga, &[], 1, &Overrides::default());
+                assert!(result.unwrap_err().contains("cannot be encoded"));
+                assert!(board.log.is_empty() && board.afe.is_empty() && board.gears.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn binary32_origin_and_ground_quantization_are_distinct_from_the_cpu_codes() {
+        let w = wpu(1.000976);
+        assert_eq!((w.gain_word, w.offset_word as i32), (1024, -31));
+        // Model the affine transform, not a claim about FPGA rounding or clipping.
+        let affine = |raw| raw * w.gain_word as i32 / 1024 + w.offset_word as i32;
+        assert_eq!([32668, 32768, 32868].map(affine), [32637, 32737, 32837]);
+        for (offset, cpu, wpu) in
+            [(-10_000, 32767, 32767), (-5_000, 32768, 32767), (5_000, 32768, 32768), (10_000, 32769, 32769)]
+        {
+            let scale = 75_000_000;
+            assert_eq!(ground(offset, scale), cpu);
+            assert_eq!(wpu_of(1.0, Coupling::Gnd, offset, scale).offset_word, wpu);
+        }
+        assert_eq!(ground(-1_000_000, 66_000_000), 32655);
+        assert_eq!(wpu_of(1.0, Coupling::Gnd, -1_000_000, 66_000_000).offset_word, 32654);
+    }
+
+    #[test]
     fn a_channel_book_reads_only_that_channels_records_and_blocks() {
         let mut p = payloads(SCALE_NV, Band::Full, [0, 1, 1, 1, 0, 3, 0]);
         let slot = calfiles::slot(SCALE_NV).unwrap();
@@ -2386,7 +2413,7 @@ mod tests {
                 assert_eq!(c.lsb, 1e-4 * (ch + 1) as f64);
                 assert_eq!(c.zero[0], ((zero::BLOCK * ch + zero::at(0, 1).unwrap().0) / 4) as u32);
                 assert_eq!(c.bandwidth[0], 0x100 + ((BANDWIDTH_BLOCK * ch + bandwidth_at(0).0) / 4) as u32);
-                assert_eq!(c.mode3.offsets[0], ch as i16);
+                assert!(c.single_adc(SingleChannel::from_index(ch).unwrap()).is_ok());
             }
         }
         assert!(channel_book(&p[0], &p[1], &p[2], &p[3], &p[4], 17, 4).is_err());
@@ -2958,21 +2985,23 @@ mod tests {
         let (mut scope, v) = res.unwrap();
         assert!(r.census.is_some() && r.captures.is_empty());
         assert_eq!(scope.fpga, fpga);
-        scope.capture(&mut board, 0, 1);
-        let (n, _) = scope.poll(&mut board, 0, 1).unwrap();
-        assert_eq!(scope.read(&mut board, 0, n, v.points).unwrap().len(), 1);
-        scope.capture(&mut board, 0, v.run_frames);
+        let single = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+        scope.capture(&mut board, single);
+        let (n, _) = scope.poll(&mut board, single).unwrap();
+        assert_eq!(scope.read(&mut board, single.prefix(n).unwrap(), v.points).unwrap().len(), 1);
+        let run = CaptureRange::new(v.cap, 0, NonZeroU32::new(v.run_frames).unwrap()).unwrap();
+        scope.capture(&mut board, run);
         let before = board.log.len();
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
-        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), Some(3));
+        assert_eq!(scope.gate(&mut board, run).unwrap(), None);
+        assert_eq!(scope.gate(&mut board, run).unwrap(), None);
+        assert_eq!(scope.gate(&mut board, run).unwrap(), Some(3));
         let looks: Vec<u32> = board.log[before..].iter().map(|x| x.1).collect();
         assert_eq!(looks, [0x4080, 0x4010, 0x4014].repeat(3), "three reads a look, nothing written");
         // the same reads as `run`'s poll makes, with its waits, for the comparison below
         board.log.truncate(before);
         board.polls = 0;
-        scope.poll(&mut board, 0, v.run_frames).unwrap();
-        assert_eq!(scope.read(&mut board, 0, 3, v.points).unwrap().len(), 3);
+        scope.poll(&mut board, run).unwrap();
+        assert_eq!(scope.read(&mut board, run.prefix(3).unwrap(), v.points).unwrap().len(), 3);
         scope.stop(&mut board);
         assert_eq!(board.log, whole.log, "the same bus events as the whole run");
         // without census 4: the whole run's events less the census's bridge transfers
@@ -3035,6 +3064,8 @@ mod tests {
             let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
             let mut cal = test_cal();
             cal.selection.channel = ch;
+            cal.adc =
+                ChannelAdc::Single(SingleMode::fixture(SingleChannel::from_index(ch).unwrap(), test_adc_fields()));
             let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
             let s = settings();
             let (mut scope, v) = start(
@@ -3064,16 +3095,17 @@ mod tests {
             assert!(scope.check_handover().unwrap_err().contains("capture mask"), "no mask before the first capture");
             // the capture: the status clear, the full stop, the record sequence, the mask, run
             let at = board.log.len();
-            scope.capture(&mut board, 0, 1);
+            let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+            scope.capture(&mut board, range);
             assert_eq!(scope.s4008 & CHANNEL_MASK, 1 << ch);
             assert_eq!(writes_to_from(&board, at, 0x400c).last(), Some(&(RECORD_SEQUENCE | RANGE_SELECT)));
             assert_eq!(writes_to_from(&board, at, acq::scu::CTRL).last().map(|w| w & SCU_RUN), Some(SCU_RUN));
             assert!(scope.check_handover().unwrap_err().contains("run request"), "a running capture is no hand-over");
-            let (n, _) = scope.poll(&mut board, 0, 1).unwrap();
+            let (n, _) = scope.poll(&mut board, range).unwrap();
             assert_eq!(n, 1);
             // the read: the full stop, the playback of the frame, run, one read of its bytes
             let at = board.log.len();
-            assert_eq!(scope.read(&mut board, 0, n, v.points).unwrap().len(), 1);
+            assert_eq!(scope.read(&mut board, range.prefix(n).unwrap(), v.points).unwrap().len(), 1);
             let ctrl = writes_to_from(&board, at, acq::scu::CTRL);
             assert_eq!(ctrl[0] & SCU_RUN, 0, "the stop before the playback");
             assert_eq!(ctrl.last().map(|w| w & SCU_RUN), Some(SCU_RUN));
@@ -3114,15 +3146,23 @@ mod tests {
         let mut b = test_cal();
         b.record.gain = 2.75;
         b.record.zero += 100;
-        let mut afe = [shadows(), shadows()];
+        let mut afe = PAIR_CHANNELS.map(|ch| AfeShadow::new(ch, shadows()));
         let h = Horizontal { timebase_fs: 2_000_000_000, ..FIRST_HORIZONTAL };
+        assert_eq!(PairRoute::new(PairInputs::Ch2Ch3, AnalogChannel::Ch2), Err("unsupported pair"));
+        let other = PairMode::fixture(PairInputs::Ch2Ch3, test_adc_fields());
+        let pair = (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]);
+        let (adc0, fpga0, afe0) = (adc.clone(), fpga, afe);
+        assert!(start_pair(&mut io, pair, &h, (&mut adc, &mut fpga), &mut afe, &other).is_err());
+        assert!(io.log.is_empty() && io.afe.is_empty(), "another pair's ADC mode writes nothing");
+        assert_eq!((adc.clone(), fpga, afe), (adc0, fpga0, afe0));
+        let mode = PairMode::fixture(PairInputs::Ch1Ch4, test_adc_fields());
         let (mut scope, v) = start_pair(
             &mut io,
             (SingleChannel::Ch1, [(&a, &s1), (&b, &s4)]),
             &h,
             (&mut adc, &mut fpga),
             &mut afe,
-            &a.mode3,
+            &mode,
         )
         .unwrap();
         assert_eq!((v.rate, v.q, v.points, v.trigger_index()), (500_000_000, 1024, 10_000, 5000));
@@ -3142,15 +3182,16 @@ mod tests {
             [(0, OffsetDac::of(&a).code(s1.offset_nv)), (3, OffsetDac::of(&b).code(s4.offset_nv))],
         );
         assert_ne!(writes_to(&io, 0x2004), writes_to(&io, 0x20c0));
-        scope.capture(&mut io, 0, 1);
-        assert_eq!(scope.poll(&mut io, 0, 1).unwrap().0, 1);
+        let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+        scope.capture(&mut io, range);
+        assert_eq!(scope.poll(&mut io, range).unwrap().0, 1);
         let mut wire = vec![0xdb; 16];
         for i in 0..10_000u16 {
             wire.extend(i.to_le_bytes());
             wire.extend((60_000 - i).to_le_bytes());
         }
         io.stream = Some(wire);
-        let frames = scope.read(&mut io, 0, 1, v.points).unwrap();
+        let frames = scope.read(&mut io, range, v.points).unwrap();
         scope.stop(&mut io);
         scope.check_handover().unwrap();
         assert_eq!(io.reads, [40_016]);
@@ -3165,7 +3206,7 @@ mod tests {
         scope
             .pair_trigger(
                 &mut io,
-                (SingleChannel::Ch4, crate::mho::tpu::Slope::Rising, EdgeFilter::default(), [&s1, &s4]),
+                (AnalogChannel::Ch4, crate::mho::tpu::Slope::Rising, EdgeFilter::default(), [&s1, &s4]),
                 &h,
                 waves,
                 s1.sweep,
@@ -3660,6 +3701,196 @@ mod tests {
         assert!(scope.change(&mut b, &mut afe, (&first, &test_cal()), (&to, &to_cal)).is_err());
         assert_eq!(b.log.last(), Some(&('w', 0x1000, s1000)));
         assert!(!b.log[n..].iter().any(|x| x.1 == trig::LEVEL_A[3] || x.1 == 0x14c8 || (x.0 == 'a' && x.1 == 0x28)));
+    }
+
+    fn with_lock<T>(name: &str, run: impl FnOnce(crate::mho::lock::Lock, &std::path::Path) -> T) -> T {
+        let dir = std::env::temp_dir().join(format!("oos-mho-session-{name}-{}", std::process::id()));
+        let path = dir.join("board.lock");
+        let lock = crate::mho::lock::take(&path, name).unwrap();
+        let result = run(lock, &path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        result
+    }
+
+    fn stop_for_handover(scope: &mut Scope, board: &mut Board, view: &View) {
+        scope.capture(board, CaptureRange::new(view.cap, 0, NonZeroU32::MIN).unwrap());
+        scope.stop(board);
+    }
+
+    #[test]
+    fn cleanup_is_owed_before_configure_and_until_publication_succeeds() {
+        use crate::mho::{bringup, lock};
+        with_lock("cleanup", |board_lock, path| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let original = "the first rail request failed";
+            let mut rails = Vec::new();
+            let off = session.shutdown(None::<&mut Board>, || {
+                assert!(lock::take(path, "another writer").is_err());
+                bringup::power_down(
+                    &mut |rail, on| {
+                        assert!(!on);
+                        rails.push(rail.to_string());
+                        Err(format!("{rail} failure"))
+                    },
+                    &mut |_| {},
+                )
+            });
+            let detail = off.unwrap_err();
+            let outcome = format!("{original}; {detail}");
+            assert_eq!(rails, bringup::CYCLE_OFF);
+            for why in [original, bringup::CYCLE_OFF[0], bringup::CYCLE_OFF[1]] {
+                assert!(outcome.contains(why), "{outcome}");
+            }
+            assert!(session.shutdown(None::<&mut Board>, || panic!("no second shutdown")).is_err());
+            assert!(session.configured().is_err());
+        });
+
+        for publish in [false, true] {
+            with_lock("publish", |board_lock, path| {
+                let mut session = Session::new(board_lock);
+                session.require_power_cleanup().unwrap();
+                assert!(session.accept_handover(Scope::default(), &FIRST_HORIZONTAL).is_err());
+                let mut board = Board::default();
+                let mut scope = configured(&mut board, &settings());
+                stop_for_handover(&mut scope, &mut board, &view(&FIRST_HORIZONTAL).unwrap());
+                session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+                let result = session.publish(|_| {
+                    assert!(lock::take(path, "another writer").is_err());
+                    if publish {
+                        Ok(())
+                    } else {
+                        Err("publish failure".into())
+                    }
+                });
+                let mut board = Board::default();
+                let mut rails = Vec::new();
+                let off = session.shutdown(Some(&mut board), || {
+                    bringup::power_down(
+                        &mut |rail, _| {
+                            rails.push(rail.to_string());
+                            (rail != bringup::CYCLE_OFF[0]).then_some(()).ok_or("first off failure".into())
+                        },
+                        &mut |_| {},
+                    )
+                });
+                assert!(off.is_err());
+                if publish {
+                    assert!(result.is_ok() && rails.is_empty() && board.log.is_empty());
+                } else {
+                    assert_eq!(result.unwrap_err(), "publish failure");
+                    assert_eq!(rails, bringup::CYCLE_OFF);
+                    assert!(off.unwrap_err().contains("first off failure"));
+                    assert_eq!(writes_to(&board, acq::scu::CTRL).last(), Some(&0));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_afe_or_gear_error_retires_the_session_before_cleanup() {
+        use crate::mho::bringup;
+        let from = settings();
+        let to = Settings { vertical: Vertical { scale_nv: 100_000_000, ..FIRST }, ..from };
+        let cal = test_cal();
+        let to_cal = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [0; 7], [0; 5]);
+        for gear in [false, true] {
+            with_lock("failed-input", |board_lock, _| {
+                let mut board = Board::default();
+                let (mut scope, afe) = configured_afe(&mut board, &from);
+                stop_for_handover(&mut scope, &mut board, &view(&FIRST_HORIZONTAL).unwrap());
+                let mut afe = AfeShadow::new(AnalogChannel::Ch4, afe);
+                let mut session = Session::new(board_lock);
+                session.require_power_cleanup().unwrap();
+                session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+                board.afe_fail = (!gear).then_some(0x23);
+                board.gear_fail = gear;
+                let e = session
+                    .configured()
+                    .unwrap()
+                    .change_input(&mut board, &mut afe, (&from, &cal), (&to, &to_cal, EdgeFilter::default()))
+                    .unwrap_err();
+                assert!(e.contains(if gear { "gear:" } else { "register 0x23" }));
+                assert!(e.contains("the bracket closed again"));
+                assert!(session.configured().is_err());
+                assert!(session.publish(|_| panic!("no hand-over after a failed AFE or gear write")).is_err());
+                let mut rails = Vec::new();
+                let off = session.shutdown(Some(&mut board), || {
+                    bringup::power_down(
+                        &mut |rail, _| {
+                            rails.push(rail.to_string());
+                            Ok(())
+                        },
+                        &mut |_| {},
+                    )
+                });
+                assert!(off.is_ok());
+                assert_eq!(rails, bringup::CYCLE_OFF);
+                assert_eq!(writes_to(&board, acq::scu::CTRL).last(), Some(&0));
+            });
+        }
+    }
+
+    #[test]
+    fn owned_startup_io_is_stopped_and_released_before_rail_cleanup() {
+        struct OwnedIo<'a>(Board, &'a std::cell::Cell<bool>);
+        impl Bus for OwnedIo<'_> {
+            fn wr(&mut self, offset: u32, word: u32) {
+                self.0.wr(offset, word);
+            }
+            fn rd(&mut self, offset: u32) -> u32 {
+                self.0.rd(offset)
+            }
+        }
+        impl start::Io for OwnedIo<'_> {
+            fn sleep_us(&mut self, us: u64) {
+                self.0.sleep_us(us);
+            }
+            fn now_us(&mut self) -> u64 {
+                self.0.now_us()
+            }
+        }
+        impl Io for OwnedIo<'_> {
+            fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
+                self.0.afe_write(chip, reg, value)
+            }
+            fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
+                self.0.gear(chip, code)
+            }
+            fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+                self.0.c2h(bytes)
+            }
+        }
+        impl Drop for OwnedIo<'_> {
+            fn drop(&mut self) {
+                assert_eq!(writes_to(&self.0, acq::scu::CTRL).last(), Some(&0));
+                self.1.set(true);
+            }
+        }
+        with_lock("release-io", |board_lock, path| {
+            let mut session = Session::new(board_lock);
+            session.require_power_cleanup().unwrap();
+            let mut board = Board::default();
+            let mut scope = configured(&mut board, &settings());
+            let view = view(&FIRST_HORIZONTAL).unwrap();
+            stop_for_handover(&mut scope, &mut board, &view);
+            session.accept_handover(scope, &FIRST_HORIZONTAL).unwrap();
+            let mut board = Board::default();
+            let wrong_bank = CaptureRange::new(view.cap + 1, 0, NonZeroU32::MIN).unwrap();
+            assert!(session.arm(&mut board, wrong_bank).is_err());
+            assert!(board.log.is_empty());
+            let right = CaptureRange::new(view.cap, 0, NonZeroU32::MIN).unwrap();
+            session.arm(&mut board, right).unwrap();
+            assert!(session.configured().is_err());
+            let dropped = std::cell::Cell::new(false);
+            let cleanup = session.shutdown_releasing(Some(OwnedIo(board, &dropped)), || {
+                assert!(dropped.get());
+                assert!(crate::mho::lock::take(path, "another writer").is_err());
+                Ok("shutdown requested".into())
+            });
+            assert!(cleanup.is_ok());
+        });
     }
 
     // Break it catches: a smaller scale with an offset beyond its limit written (the range or the DAC), the clamped

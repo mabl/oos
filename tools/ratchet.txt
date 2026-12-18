@@ -4,5 +4,5 @@
 4 allow ui
 0 unsafe dsp
 3 unsafe fpgad
-26 unsafe hal
+24 unsafe hal
 65 unsafe ui

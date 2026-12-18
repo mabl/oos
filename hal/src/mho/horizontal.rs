@@ -17,7 +17,7 @@
 //! that is 2 µs/div to 20 ms/div; the other depths shift the range by their factor (1k from 200 ns/div, 1M from
 //! 200 µs/div), less the time bases whose substituted rate gives no whole number of samples per pixel.
 
-use super::first_frame::{auto_ticks, CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
+use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 
 /// Lane mode 1's maximum rate and lane count on the series 900 (CH4 alone).
 pub const LANE_MAX_RATE: u64 = 4_000_000_000;
@@ -65,6 +65,29 @@ pub const READ_MAX: usize = crate::dho::bus::MAX_READ;
 /// The time bases a screen's value may name: the 1-2-5 grid from 1 ns/div to 1000 s/div (fs/div).
 pub const TIMEBASE_MIN_FS: i64 = 1_000_000;
 pub const TIMEBASE_MAX_FS: i64 = 1_000_000_000_000_000_000;
+
+/// The AUTO interval and timeout in timer ticks. Limit before multiplying: 20 divisions can overflow signed
+/// femtoseconds on the slow end of the grid, but the curve stops rising at one second of span.
+pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
+    let span = timebase_fs.clamp(0, 50_000_000_000_000) * 20;
+    let interval = (span / 2).max(5_000_000_000_000).max(holdoff_fs);
+    let timeout = span.max(200_000_000_000_000);
+    let ticks = |fs| u32::try_from(TimerTicks::from_fs(Femtoseconds(fs)).0).unwrap_or(u32::MAX);
+    (ticks(interval), ticks(timeout))
+}
+
+pub(super) struct Femtoseconds(pub(super) i64);
+pub(super) struct TimerTicks(pub(super) u64);
+
+impl TimerTicks {
+    pub(super) const fn from_fs(time: Femtoseconds) -> Self {
+        Self((time.0 / CLOCK_CYCLE_FS) as u64)
+    }
+
+    pub(super) const fn to_fs(&self) -> Femtoseconds {
+        Femtoseconds(self.0 as i64 * CLOCK_CYCLE_FS)
+    }
+}
 
 /// CH4's horizontal setting: the time base (fs/div, a step of the 1-2-5 grid), the explicit depth (points) and the
 /// horizontal position (fs: the time at the screen's centre relative to the trigger, positive shows more after it).
@@ -247,7 +270,31 @@ pub fn peak_delay_code(rate: u64, pair: bool) -> u32 {
 
 /// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
 pub fn frame_bytes(points: u32, lanes: u32) -> usize {
-    16 + 2 * points as usize * lanes as usize
+    PerLanePoints(points).aggregate(lanes).framed_bytes().0 as usize
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PerLanePoints(pub(super) u32);
+pub(super) struct AggregateWords(pub(super) u64);
+pub(super) struct FrameBytes(pub(super) u64);
+
+impl PerLanePoints {
+    pub(super) fn aggregate(self, lanes: u32) -> AggregateWords {
+        AggregateWords(u64::from(self.0) * u64::from(lanes))
+    }
+}
+
+impl AggregateWords {
+    pub(super) fn framed_bytes(self) -> FrameBytes {
+        FrameBytes(16 + 2 * self.0)
+    }
+}
+
+impl FrameBytes {
+    pub(super) fn read_len(self, frames: u32) -> Option<usize> {
+        let bytes = self.0.checked_mul(u64::from(frames))?;
+        (bytes <= READ_MAX as u64).then_some(bytes as usize)
+    }
 }
 
 /// HighRes selectors; these are filter choices, not ADC bit counts.
@@ -291,8 +338,28 @@ pub fn average_depth_limit(pair: bool, entering: bool) -> u32 {
 /// whatever the position, with no fraction; Sinc 1, linear 1:1, transfer length P = memory length / compression;
 /// the post-trigger points `ceil((D * dt + T0) / dt)` (the span 0 taken as 1), the pre-trigger points the rest of D
 /// (at least 0), the post-fine delay `D * dt + T0 - post * dt`; the allocation, frame cap and frames of a capture.
+///
+/// Prepared fields can be read:
+///
+/// ```
+/// use oos_hal::mho::horizontal::{view, FIRST_HORIZONTAL};
+/// let v = view(&FIRST_HORIZONTAL).unwrap();
+/// assert!(v.compression > 0);
+/// ```
+///
+/// They cannot be assigned to, even with a nonzero divisor:
+///
+/// ```compile_fail
+/// use oos_hal::mho::horizontal::{view, FIRST_HORIZONTAL};
+/// let mut v = view(&FIRST_HORIZONTAL).unwrap();
+/// v.compression = 1;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct View {
+pub struct View(ViewFields);
+
+/// The values computed by view preparation, exposed by `View` for reads only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewFields {
     pub h: Horizontal,
     pub processing: Processing,
     pub depth: u32,
@@ -308,6 +375,14 @@ pub struct View {
     pub q: u32,
     pub cap: u32,
     pub run_frames: u32,
+}
+
+impl std::ops::Deref for View {
+    type Target = ViewFields;
+
+    fn deref(&self) -> &ViewFields {
+        &self.0
+    }
 }
 
 impl View {
@@ -430,10 +505,10 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
     if processing == Processing::Peak && (compression != 1 || memory_start % 2 != 0 || !points.is_multiple_of(2)) {
         return Err(format!("{}: Peak requires an uncompressed window of complete pairs", what()));
     }
-    if frames as usize * frame_bytes(points, lanes) > READ_MAX {
+    if PerLanePoints(points).aggregate(lanes).framed_bytes().read_len(frames).is_none() {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
-    Ok(View {
+    Ok(View(ViewFields {
         h: *h,
         processing,
         depth: d,
@@ -449,11 +524,32 @@ pub fn view_for_mode(h: &Horizontal, pair: bool, processing: Processing) -> Resu
         q,
         cap,
         run_frames: frames,
-    })
+    }))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_timers_match_the_wide_curve_across_the_grid() {
+        let boundaries = [500_000_000_000, 10_000_000_000_000, 50_000_000_000_000];
+        for fs in timebase_grid().chain(boundaries.into_iter().flat_map(|x| [x - 1, x, x + 1])) {
+            for holdoff in [HOLDOFF_FS, 5_000_000_000_000, 990_000_000_000_000] {
+                let span = (i128::from(fs) * 20).min(1_000_000_000_000_000);
+                let ticks = |fs: i128| u32::try_from(fs / i128::from(CLOCK_CYCLE_FS)).unwrap();
+                assert_eq!(
+                    auto_ticks(fs, holdoff),
+                    (
+                        ticks((span / 2).max(5_000_000_000_000).max(i128::from(holdoff))),
+                        ticks(span.max(200_000_000_000_000))
+                    )
+                );
+            }
+        }
+        let slow = 500_000_000_000_000_000;
+        assert_eq!(auto_ticks(slow, HOLDOFF_FS), (125_000_000, 250_000_000));
+        assert!(view(&Horizontal { timebase_fs: slow, ..FIRST_HORIZONTAL }).is_err());
+    }
+
     use super::*;
 
     #[test]
