@@ -14,6 +14,7 @@ oos_hal::if_board! { dho:
 }
 oos_hal::if_board! { mho:
     mod mho;
+    mod pcie;
     use mho as board;
 }
 

@@ -60,7 +60,7 @@ hardware='^(hal/src/dho/|hal/src/mho/|hal/src/panelframe\.rs$|hal/src/update/|ui
 # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
 live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/panelframe\.rs$|'
 live="${live}hal/src/dho/boot/|fpgad/build\.rs$|"
-live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/oos-update|main|mho/mod|"
+live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/oos-update|main|pcie|mho/(mod|bringup|calfiles|clocktable)|"
 live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|ui/system/src/|"
 live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
 # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop
