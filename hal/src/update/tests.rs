@@ -964,6 +964,20 @@ fn models_are_verified_per_hardware_variant() {
     assert!(check("MHO984", true).unwrap_err().contains("unknown model MHO984"));
 }
 
+/// The MHO900's first install takes with `--any-model` what it took before unconfirmed model labels were
+/// identified: the known models and the family's name, never a label.
+#[test]
+#[cfg(oos_board = "mho")]
+fn the_mho_install_envelope_excludes_the_labels() {
+    let check = |m: &str| first::check_model(Some(&crate::model::encode_vendor(&[(5, m)])), true);
+    for m in ["MHO934", "MHO954", "MHO984", "MHO98", "MHO900"] {
+        assert!(check(m).unwrap().contains("accepted by request"), "{m}");
+    }
+    for m in ["MHO982", "MHO994", "MHO984D", "MHO964"] {
+        assert!(check(m).unwrap_err().contains(&format!("unknown model {m}")), "{m}");
+    }
+}
+
 /// The variants of the board family: every model of the table in one at most, and the models of one variant differ
 /// in nothing but the bandwidth code (docs/models.md 2.1).
 #[test]

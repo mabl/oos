@@ -131,6 +131,16 @@ pub enum Source {
     Assumed,
 }
 
+/// The image's policy for the model's sold limits: `model_limits` in `UNIT_CONF`, on a board that takes it
+/// (`target::MODEL_LIMITS`, docs/models.md 4.2). `Model` when the key is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitsPolicy {
+    /// the sold model's bandwidth, rate and depth limits
+    Model,
+    /// the highest limits the hardware is shown to support; no wider than `Model` where nothing more is qualified
+    Hardware,
+}
+
 /// The unit OOS runs on: identity, capabilities, limits and the experimental overrides in effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Platform {
@@ -148,6 +158,20 @@ pub struct Platform {
     /// the vendor file names a model outside the DHO800/DHO900 family (an MHO900, a DHO1000, ...): another board,
     /// whose hardware OOS does not drive (`drives_hardware`, docs/porting.md). `--model` does not change it.
     pub foreign: Option<String>,
+    /// the model the vendor file names, as it names it; None without a readable file or a model in it
+    pub vendor_model: Option<String>,
+    /// every model name asked for (`--model`, each `model =` of the limits file), taken or not
+    pub requested: Vec<String>,
+    /// the image's `model_limits` (`UNIT_CONF`); Err when it is malformed, given twice differently or set in the
+    /// limits file, which may not choose it
+    pub model_limits: Result<LimitsPolicy, String>,
+    /// faults of the identity's inputs that an acquisition may not pass over: a file that is there but cannot be read
+    /// or is not UTF-8, an explicit limits file that is missing, a malformed line of the unit file, a line without
+    /// `=` or a malformed acquisition limit, an identity option given twice
+    pub faults: Vec<String>,
+    /// inputs taken from elsewhere than the unit's own places (`CAL_DIR`, `UNIT_CONF`, `LIMITS_CONF`, the DNA log):
+    /// fine for a plan or the demo, never for an acquisition
+    pub substituted: Vec<String>,
 }
 
 impl Default for Platform {
@@ -162,6 +186,11 @@ impl Default for Platform {
             unit: Vec::new(),
             warnings: Vec::new(),
             foreign: None,
+            vendor_model: None,
+            requested: Vec::new(),
+            model_limits: Ok(LimitsPolicy::Model),
+            faults: Vec::new(),
+            substituted: Vec::new(),
         }
     }
 }
@@ -187,6 +216,7 @@ impl Platform {
             Some(Ok(v)) => {
                 p.serial = v.serial.clone();
                 p.mac = v.mac.clone();
+                p.vendor_model = v.model.clone();
                 match v.model.as_deref().and_then(lookup) {
                     Some(c) => {
                         p.caps = c;
@@ -212,9 +242,15 @@ impl Platform {
             Some(Err(e)) => p.warnings.push(format!("vendor.bin: {}", e)),
             None => p.warnings.push("no vendor.bin".into()),
         }
+        let before = p.warnings.len();
         if let Some(text) = unit_conf {
+            let mut policy = None;
             for (n, k, v) in conf_lines(text, &mut p.warnings, UNIT_CONF) {
-                match set_cap(&mut p.caps, k, v) {
+                if crate::target::MODEL_LIMITS && k == "model_limits" {
+                    p.take_policy(&mut policy, n, v);
+                    continue;
+                }
+                match set_cap(&mut p.caps, k, v, false) {
                     Ok(true) => p.unit.push(format!("{} = {}", k, v)),
                     Ok(false) => p.warnings.push(format!(
                         "{}:{}: {} is not a capability key (channels, la, afg, ext_trig)",
@@ -224,16 +260,46 @@ impl Platform {
                 }
             }
         }
+        // every problem of the image's unit file is a fault: its lines are facts of the unit
+        p.faults.extend(p.warnings[before..].iter().cloned());
         let mut forced = force.map(str::to_string);
+        p.requested.extend(forced.clone());
         if let Some(text) = limits_conf {
-            for (n, k, v) in conf_lines(text, &mut p.warnings, "limits.conf") {
+            let mut unparsed = Vec::new();
+            let lines = conf_lines(text, &mut unparsed, "limits.conf");
+            p.faults.extend(unparsed.iter().cloned());
+            p.warnings.extend(unparsed);
+            let mut named = false;
+            for (n, k, v) in lines {
                 if k == "model" {
+                    if named {
+                        p.faults.push(format!("limits.conf:{}: model given twice", n));
+                    }
+                    named = true;
                     forced = forced.or(Some(v.to_string()));
+                    p.requested.push(v.to_string());
+                    continue;
+                }
+                if crate::target::MODEL_LIMITS && k == "model_limits" {
+                    let e = format!(
+                        "limits.conf:{}: model_limits is the image's alone ({}), not taken from here",
+                        n, UNIT_CONF
+                    );
+                    p.warnings.push(e.clone());
+                    if p.model_limits.is_ok() {
+                        p.model_limits = Err(e);
+                    }
                     continue;
                 }
                 match p.set(k, v) {
                     Ok(()) => p.overrides.push(format!("{} = {}", k, v)),
-                    Err(e) => p.warnings.push(format!("limits.conf:{}: {}", n, e)),
+                    Err(e) => {
+                        let e = format!("limits.conf:{}: {}", n, e);
+                        if !k.starts_with("afg.") {
+                            p.faults.push(e.clone());
+                        }
+                        p.warnings.push(e);
+                    }
                 }
             }
         }
@@ -241,9 +307,11 @@ impl Platform {
             match lookup(&name) {
                 Some(mut c) => {
                     // the unit defaults and the capability overrides of the file stay applied on top of the forced model
-                    for o in p.unit.iter().chain(&p.overrides) {
-                        if let Some((k, v)) = o.split_once(" = ") {
-                            let _ = set_cap(&mut c, k, v);
+                    for (lines, narrow) in [(&p.unit, false), (&p.overrides, crate::target::MODEL_LIMITS)] {
+                        for o in lines {
+                            if let Some((k, v)) = o.split_once(" = ") {
+                                let _ = set_cap(&mut c, k, v, narrow);
+                            }
                         }
                     }
                     p.caps = c;
@@ -255,25 +323,88 @@ impl Platform {
         if p.source == Source::Assumed {
             p.warnings.push(format!("model unknown: {} assumed", ACTIVE.assumed_model));
         }
+        crate::target::settle(&mut p);
         p
+    }
+
+    /// One `model_limits` line of the unit file: exactly `model` or `hardware`; a second line must say the same. The
+    /// first fault stays in `model_limits`.
+    fn take_policy(&mut self, seen: &mut Option<LimitsPolicy>, n: usize, v: &str) {
+        let at = format!("{}:{}: model_limits", UNIT_CONF, n);
+        let fault = match (v, *seen) {
+            ("model", None) => Ok(LimitsPolicy::Model),
+            ("hardware", None) => Ok(LimitsPolicy::Hardware),
+            ("model", Some(LimitsPolicy::Model)) | ("hardware", Some(LimitsPolicy::Hardware)) => return,
+            ("model" | "hardware", Some(_)) => Err(format!("{} = {} contradicts an earlier line", at, v)),
+            _ => Err(format!("{} {:?} is neither model nor hardware", at, v)),
+        };
+        match fault {
+            Ok(policy) => {
+                *seen = Some(policy);
+                self.unit.push(format!("model_limits = {}", v));
+                if self.model_limits.is_ok() {
+                    self.model_limits = Ok(policy);
+                }
+            }
+            Err(e) => {
+                self.warnings.push(e.clone());
+                if self.model_limits.is_ok() {
+                    self.model_limits = Err(e);
+                }
+            }
+        }
     }
 
     /// Reads `<cal_dir>/vendor.bin`, the unit defaults of the image (`UNIT_CONF`) and the limits file (all optional).
     pub fn detect(cal_dir: &str, limits_path: &str, force: Option<&str>) -> Platform {
-        let conf = std::fs::read_to_string(limits_path).ok();
-        Self::detect_with_limits(cal_dir, conf.as_deref(), force)
+        Self::detect_sources(cal_dir, limits_path, false, force)
     }
 
-    /// Like `detect`, with the exact limits text already read by a caller that requires an explicit file.
-    pub fn detect_with_limits(cal_dir: &str, conf: Option<&str>, force: Option<&str>) -> Platform {
-        let vendor = std::fs::read(format!("{}/vendor.bin", cal_dir)).ok();
-        let unit = std::fs::read_to_string(UNIT_CONF).ok();
-        Platform::build_unit(vendor.as_deref(), unit.as_deref(), conf, force)
+    /// `detect` with the limits file given explicitly (`explicit`: then a missing file is a fault too). A file that is
+    /// missing is absent; one that is there but cannot be read, or is not UTF-8, is a fault (`faults`), and every
+    /// place other than the unit's own is named in `substituted`.
+    pub fn detect_sources(cal_dir: &str, limits_path: &str, explicit: bool, force: Option<&str>) -> Platform {
+        let mut faults = Vec::new();
+        let conf = read_source(limits_path, explicit, &mut faults).and_then(|b| utf8(limits_path, b, &mut faults));
+        Self::detect_from(cal_dir, UNIT_CONF, limits_path, conf.as_deref(), faults, force)
+    }
+
+    /// Like `detect`, with the exact limits text of `limits_path` already read by a caller that requires an explicit
+    /// file.
+    pub fn detect_with_limits(cal_dir: &str, limits_path: &str, conf: Option<&str>, force: Option<&str>) -> Platform {
+        Self::detect_from(cal_dir, UNIT_CONF, limits_path, conf, Vec::new(), force)
+    }
+
+    pub(crate) fn detect_from(
+        cal_dir: &str,
+        unit_path: &str,
+        limits_path: &str,
+        conf: Option<&str>,
+        mut faults: Vec<String>,
+        force: Option<&str>,
+    ) -> Platform {
+        let vendor = read_source(&format!("{}/vendor.bin", cal_dir), false, &mut faults);
+        let unit = read_source(unit_path, false, &mut faults).and_then(|b| utf8(unit_path, b, &mut faults));
+        let mut p = Platform::build_unit(vendor.as_deref(), unit.as_deref(), conf, force);
+        faults.append(&mut p.faults);
+        p.faults = faults;
+        for (what, used, own) in [
+            ("vendor.bin", cal_dir, CAL_DIR),
+            ("the unit file", unit_path, UNIT_CONF),
+            ("the limits file", limits_path, LIMITS_CONF),
+        ] {
+            if used != own {
+                p.substituted.push(format!("{} from {}, not {}", what, used, own));
+            }
+        }
+        #[cfg(oos_board = "mho")]
+        p.substituted.extend(crate::vendorkeys::dna_log_substitute());
+        p
     }
 
     /// One override `key = value`.
     fn set(&mut self, k: &str, v: &str) -> Result<(), String> {
-        if set_cap(&mut self.caps, k, v)? {
+        if set_cap(&mut self.caps, k, v, crate::target::MODEL_LIMITS)? {
             return Ok(());
         }
         let f = || {
@@ -290,14 +421,21 @@ impl Platform {
             "4ch" => Some(2),
             _ => None,
         };
+        let depth = || {
+            let points = f()?;
+            if crate::target::MODEL_LIMITS && (points < 1000.0 || points.fract() != 0.0 || points >= u64::MAX as f64) {
+                return Err(format!("{k}: expected a whole number of points, at least 1000"));
+            }
+            Ok(points.max(1000.0) as u64)
+        };
         if k == "adc.clock_hz" {
             (ACTIVE.set_adc_clock)(l, f()?).map_err(|e| format!("{}: {}", k, e))?;
         } else if let Some(rest) = k.strip_prefix("mem.la_") {
             let ix = i(rest).ok_or(format!("unknown key {}", k))?;
-            l.max_mem_la[ix] = f()?.max(1000.0) as u64;
+            l.max_mem_la[ix] = depth()?;
         } else if let Some(rest) = k.strip_prefix("mem.") {
             let ix = i(rest).ok_or(format!("unknown key {}", k))?;
-            l.max_mem[ix] = f()?.max(1000.0) as u64;
+            l.max_mem[ix] = depth()?;
         } else if let Some(shape) = k.strip_prefix("afg.").and_then(|s| s.strip_suffix("_max_hz")) {
             // the DDS cannot produce anything above half its clock
             let hz = f()?.clamp(0.01, l.afg_clock_hz / 2.0);
@@ -371,8 +509,27 @@ fn conf_lines<'a>(text: &'a str, warnings: &mut Vec<String>, file: &str) -> Vec<
     out
 }
 
+/// The bytes of a source file: None when it is missing and not `required`; a fault when it is there but cannot be read,
+/// or required and missing.
+fn read_source(path: &str, required: bool, faults: &mut Vec<String>) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => None,
+        Err(e) => {
+            faults.push(format!("{}: {}", path, e));
+            None
+        }
+    }
+}
+
+/// The text of a source file; a fault when it is not UTF-8.
+fn utf8(path: &str, bytes: Vec<u8>, faults: &mut Vec<String>) -> Option<String> {
+    String::from_utf8(bytes).map_err(|_| faults.push(format!("{}: not UTF-8 text", path))).ok()
+}
+
 /// Capability keys of the limits file (`channels`, `afg`, `la`, `ext_trig`); Ok(false) = not a capability key.
-fn set_cap(c: &mut Caps, k: &str, v: &str) -> Result<bool, String> {
+/// With `narrow`, a mutable override may disable a peripheral but cannot establish it is fitted.
+fn set_cap(c: &mut Caps, k: &str, v: &str, narrow: bool) -> Result<bool, String> {
     let b = || match v.to_ascii_lowercase().as_str() {
         "1" | "yes" | "on" | "true" => Ok(true),
         "0" | "no" | "off" | "false" => Ok(false),
@@ -386,9 +543,9 @@ fn set_cap(c: &mut Caps, k: &str, v: &str) -> Result<bool, String> {
                 _ => return Err(format!("channels: {:?} (2 or 4)", v)),
             }
         }
-        "afg" => c.generators = if b()? { c.generators.max(1) } else { 0 },
-        "la" => c.la = b()?,
-        "ext_trig" => c.ext_trig = b()?,
+        "afg" => c.generators = if b()? { c.generators.max(usize::from(!narrow)) } else { 0 },
+        "la" => c.la = b()? && (!narrow || c.la),
+        "ext_trig" => c.ext_trig = b()? && (!narrow || c.ext_trig),
         _ => return Ok(false),
     }
     Ok(true)
@@ -405,6 +562,26 @@ pub fn init(p: Platform) -> bool {
 pub fn platform() -> &'static Platform {
     PLATFORM.get_or_init(Platform::default)
 }
+
+/// The value of option `name` (`--model`, `--limits`, `--cal`) in `args`: None when it is absent; refused when it is
+/// given twice, glued on as `name=value` or without its value, rather than one of them taken silently.
+pub fn identity_option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, String> {
+    if args.iter().any(|a| a.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))) {
+        return Err(format!("{} takes its value as the next word, not after =", name));
+    }
+    let at: Vec<usize> = args.iter().enumerate().filter(|(_, a)| *a == name).map(|(i, _)| i).collect();
+    match at[..] {
+        [] => Ok(None),
+        [i] => match args.get(i + 1) {
+            Some(v) if !v.starts_with("--") => Ok(Some(v.as_str())),
+            _ => Err(format!("{} needs a value", name)),
+        },
+        _ => Err(format!("{} given twice", name)),
+    }
+}
+
+/// Where the unit's vendor.bin and calibration files are (the stock partition, read only).
+pub const CAL_DIR: &str = "/rigol/data";
 
 /// Default location of the limits file (the OOS data partition).
 pub const LIMITS_CONF: &str = "/oos/limits.conf";
@@ -735,6 +912,23 @@ pub(crate) fn encode_vendor_with(items: &[(u32, &str)], k: &Keys) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    // Break it catches: a second `--model` or `--limits` silently dropped, `--model=X` taken as no option.
+    #[test]
+    fn an_identity_option_is_given_once_as_its_own_word() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(identity_option(&a(&["x", "--model", "MHO984"]), "--model"), Ok(Some("MHO984")));
+        assert_eq!(identity_option(&a(&["x", "--check"]), "--model"), Ok(None));
+        assert_eq!(
+            identity_option(&a(&["--model", "A", "--model", "A"]), "--model"),
+            Err("--model given twice".into())
+        );
+        assert!(identity_option(&a(&["--model=MHO984"]), "--model").unwrap_err().contains("not after ="));
+        assert!(identity_option(&a(&["--limits=", "f"]), "--limits").unwrap_err().contains("not after ="));
+        assert_eq!(identity_option(&a(&["--limits"]), "--limits"), Err("--limits needs a value".into()));
+        assert_eq!(identity_option(&a(&["--limits", "--yes"]), "--limits"), Err("--limits needs a value".into()));
+        assert_eq!(identity_option(&a(&["--models", "x"]), "--model"), Ok(None), "another option");
+    }
+
     #[test]
     fn xxtea_round_trip() {
         let mut v = vec![1u32, 2, 3, 4, 5, 6, 7];
@@ -955,5 +1149,19 @@ mod unit_defaults_tests {
         // adc.clock_hz, mem.1ch, model, la = maybe, nonsense; plus "no vendor.bin" and "model unknown"
         assert_eq!(p.warnings.iter().filter(|w| w.starts_with(UNIT_CONF)).count(), 5, "{:?}", p.warnings);
         assert_eq!(p.warnings.len(), 7, "{:?}", p.warnings);
+    }
+
+    // Break it catches: the MHO900's limits policy taken on the DHO800/DHO900, or a channel line narrowing it there.
+    #[test]
+    #[cfg(oos_board = "dho")]
+    fn the_dho_takes_no_limits_policy() {
+        let p =
+            Platform::build_unit(None, Some("model_limits = hardware\nchannels = 2\n"), Some("channels = 4\n"), None);
+        assert_eq!(p.model_limits, Ok(LimitsPolicy::Model));
+        assert_eq!(p.unit, vec!["channels = 2"]);
+        assert!(p.warnings.iter().any(|w| w.contains("model_limits is not a capability key")), "{:?}", p.warnings);
+        assert_eq!(p.caps.channels, 4, "limits.conf switches a capability on again, as before");
+        let p = Platform::build(None, Some("model_limits = model\n"), None);
+        assert!(p.warnings.iter().any(|w| w.contains("unknown key model_limits")), "{:?}", p.warnings);
     }
 }

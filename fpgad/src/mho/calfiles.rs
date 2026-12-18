@@ -7,6 +7,7 @@
 //! only with `--values`: they are the unit's calibration and stay on it.
 
 use oos_hal::mho::calfiles as c;
+use oos_hal::mho::identity;
 use std::io::Write;
 
 /// The setting whose record is shown: CH4 alone at 1 MOhm, 50 mV/div, full bandwidth (the first target of the
@@ -21,21 +22,34 @@ pub(super) fn run(args: &[String]) -> i32 {
     };
     let p = oos_hal::model::platform();
     let model = match super::opt(args, "--model") {
-        Some(m) => match oos_hal::mho::target::MODEL_TABLE.iter().find(|e| e.0.eq_ignore_ascii_case(m)) {
-            Some(e) => (e.0.to_string(), e.1, "given"),
+        Some(m) => match identity::profile(m).filter(|p| p.standing == identity::Standing::Known) {
+            Some(p) => (p.name.to_string(), p.rated_mhz, "given"),
             None => {
-                eprintln!("oos-fpgad calfiles: --model takes one of MHO934, MHO954, MHO984, MHO98");
+                eprintln!("oos-fpgad calfiles: --model takes one of {}", identity::known_names());
                 return 2;
             }
         },
         None => (p.caps.name.clone(), p.caps.rated_bw_mhz, source(&p.source)),
     };
+    let record = record_refusal(&model.0, p.caps.channels);
+    let model = (model.0, model.1, model.2, record);
     let dirs: Vec<&str> = dirs.iter().map(|d| d.as_str()).collect();
     let ok = report(&dirs, &model, args.iter().any(|a| a == "--values"), &mut std::io::stdout());
     if ok {
         0
     } else {
         1
+    }
+}
+
+/// Why no CH4 record is selected for `model` with `channels` inputs: an unconfirmed model label or a name that is
+/// no model (the family's) is reported apart, and a unit without CH4 has no CH4 record. None: the record is selected.
+fn record_refusal(model: &str, channels: usize) -> Option<&'static str> {
+    match identity::profile(model).map(|p| p.standing) {
+        None => Some("not a model (the family's name): file checks only, no record selected"),
+        Some(identity::Standing::Label) => Some("an unconfirmed model label: file checks only, no record selected"),
+        Some(identity::Standing::Known) if channels <= CHANNEL => Some("no CH4 on this unit: no record selected"),
+        Some(identity::Standing::Known) => None,
     }
 }
 
@@ -51,7 +65,12 @@ fn source(s: &oos_hal::model::Source) -> &'static str {
 /// out: the stock defaults hold only some; the other directories are advisory and do not count), then the CH4 record.
 /// True when every required file of the first directory is there and passes, an optional one there is absent or
 /// passes (a file that is there but cannot be read fails, optional or not), and the record's key is the grid's.
-fn report(dirs: &[&str], model: &(String, u32, &str), values: bool, out: &mut impl Write) -> bool {
+fn report(
+    dirs: &[&str],
+    model: &(String, u32, &str, Option<&str>),
+    values: bool,
+    out: &mut impl Write,
+) -> bool {
     let _ = writeln!(
         out,
         "calfiles: the calibration files in {}, read only (nothing is written){}",
@@ -106,6 +125,10 @@ fn report(dirs: &[&str], model: &(String, u32, &str), values: bool, out: &mut im
         "calfiles: {} of {} required files in {} pass; {} failed or missing",
         good, required, dirs[0], bad
     );
+    if let Some(why) = model.3 {
+        let _ = writeln!(out, "calfiles: model {} ({}): {}", model.0, model.2, why);
+        return bad == 0;
+    }
     let Some(sel) = c::model_selector(model.1) else {
         let _ = writeln!(out, "calfiles: model {} ({}): no bandwidth selector known", model.0, model.2);
         return false;
@@ -173,8 +196,30 @@ mod tests {
 
     fn run_report(dirs: &[&str], values: bool) -> (bool, String) {
         let mut out = Vec::new();
-        let ok = report(dirs, &("MHO984".into(), 800, "given"), values, &mut out);
+        let ok = report(dirs, &("MHO984".into(), 800, "given", None), values, &mut out);
         (ok, String::from_utf8(out).unwrap())
+    }
+
+    // Break it catches: a CH4 record reported for a label, the family's name or a unit without CH4, as if it were a
+    // known model's.
+    #[test]
+    fn labels_and_non_models_are_reported_apart() {
+        assert_eq!(record_refusal("MHO984", 4), None);
+        assert!(record_refusal("MHO982", 2).unwrap().contains("unconfirmed model label"));
+        assert!(record_refusal("MHO994", 4).unwrap().contains("unconfirmed model label"));
+        assert!(record_refusal("MHO900", 4).unwrap().contains("not a model"));
+        assert!(record_refusal("MHO984", 2).unwrap().contains("no CH4 on this unit"));
+        let d = dir("label");
+        fill(&d);
+        let mut out = Vec::new();
+        let why = record_refusal("MHO982", 2);
+        assert!(report(&[&d], &("MHO982".into(), 800, "vendor.bin", why), false, &mut out));
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("MHO982 (vendor.bin): an unconfirmed model label") && !text.contains("CH4, 1 MOhm"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     // Break it catches: a unit's value printed without --values, a bad file counted as good, a missing file not

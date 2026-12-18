@@ -124,12 +124,20 @@ fn main() {
     }
     // the unit: model from /rigol/data/vendor.bin, standard limits plus /oos/limits.conf (docs/models.md);
     // before the source starts, the acquisition thread reads it
-    let limits = arg(&args, "--limits").unwrap_or_else(|| oos_hal::model::LIMITS_CONF.into());
-    let p = oos_hal::model::Platform::detect(
-        &arg(&args, "--cal").unwrap_or_else(|| "/rigol/data".into()),
+    let explicit = arg(&args, "--limits");
+    let limits = explicit.clone().unwrap_or_else(|| oos_hal::model::LIMITS_CONF.into());
+    let mut p = oos_hal::model::Platform::detect_sources(
+        &arg(&args, "--cal").unwrap_or_else(|| oos_hal::model::CAL_DIR.into()),
         &limits,
+        explicit.is_some(),
         arg(&args, "--model").as_deref(),
     );
+    // an identity option given twice or as `--model=NAME`: no acquisition takes this platform (oos_hal::mho::identity)
+    for k in ["--model", "--limits", "--cal"] {
+        if let Err(e) = oos_hal::model::identity_option(&args, k) {
+            p.faults.push(e);
+        }
+    }
     // the saved setup's selection for the own start (rcS, before oos-ui runs), on the inputs of this model
     #[cfg(all(target_os = "linux", oos_board = "mho"))]
     if args.get(1).is_some_and(|a| a == "--publish-mho-start-inputs") {
@@ -149,6 +157,12 @@ fn main() {
     }
     for w in &p.warnings {
         eprintln!("oos-ui: {}", w);
+    }
+    // the identity the own path binds its hand-over to (oos_hal::mho::identity), resolved before any setup is restored
+    #[cfg(oos_board = "mho")]
+    match oos_hal::mho::identity::resolve(&p, oos_hal::mho::identity::Purpose::Acquire) {
+        Ok(a) => eprintln!("oos-ui: analog {}", a.line()),
+        Err(e) => eprintln!("oos-ui: analog: no acquisition: {}", e),
     }
     let experimental = p.experimental();
     let foreign = p.foreign.clone();

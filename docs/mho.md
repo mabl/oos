@@ -82,7 +82,8 @@ Reported for one unit; not independently verified:
   models, `acquisition: false`. The model comes from vendor.bin (`hal/src/vendorkeys.rs`). In `mho-dev-1`
   both units needed a manual setting. If identification fails, System info warns the owner, who can set
   the model by hand: `echo "model = MHO98" > /oos/limits.conf` over SSH, then
-  restart. `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
+  restart; that shapes the screen and the diagnostics, not the own start ("Model identity" below).
+  `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
   hardware command but the two run by hand (`bringup`, `mho-start --own`) and oos-ui keeps `--hw` only for the own
   start's screen (`oos-mho-live`), whatever the vendor file says.
 - **Updates**: packages of this build are for `mho900-recovery` (the stock card's `recovery`) or, for a card of our
@@ -200,7 +201,7 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock 
 | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
 | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
 | `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the prescribed order, raw; the OTP control group 0x5f to 0x65 in the prescribed order) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, per ADC the narrowest run at the applied taps with the line(s) that have it and every line's run at its tap (lines 0 to 27 as in protocols/mho-acquisition.md, section 1.3), the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads, on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
-| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, whole mV, default 0, within ±1000), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, whole mV, default 0, within 4.5 divisions of the screen's centre: -225 - offset to 225 - offset; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, whole mV, default 0, within ±1000), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, whole mV, default 0, within 4.5 divisions of the screen's centre: -225 - offset to 225 - offset; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the unit's own model from vendor.bin, resolved before the lock, as for the own start, "Model identity"), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
 | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
 | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the start sequence polls as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
 
@@ -295,7 +296,7 @@ What the page lists as open at the bench (its section 8), the generators and the
 
 OOS starts acquisition on the MHO900 through its own path (ADR 9001). The following are unavailable:
 
-- the generators G1 and G2 and their modulation: the platform has no generator (`target::caps`), so the
+- the generators G1 and G2 and their modulation: the platform has no generator (`identity::settle`), so the
   generator page, the `GEN` card and `:SOURce<n>` are not offered;
 - the logic analyser: the platform has no LA port, so D0 to D15 are not offered;
 - the frequency counter: OOS does not drive the board's counter, and no counter of the records takes its place
@@ -309,6 +310,66 @@ OOS starts acquisition on the MHO900 through its own path (ADR 9001). The follow
 
 For the behavior of these blocks see
 [protocols/mho-acquisition.md](protocols/mho-acquisition.md), section 9, for own-path versions of them.
+
+## Model identity
+
+The model, the inputs and the full-bandwidth selector that picks the calibration records come from one resolution
+(`hal/src/mho/identity.rs`). Its profiles:
+
+| Model | Rated | Inputs | Selector | Standing |
+|---|---|---|---|---|
+| MHO934 | 350 MHz | 4 | 12 | data sheet |
+| MHO954 | 500 MHz | 4 | 14 | data sheet |
+| MHO984 | 800 MHz | 4 | 17 | data sheet |
+| MHO98 | 1 GHz | 4 | 18 | data sheet; the name from one unit's `*IDN?` |
+| MHO982 | 800 MHz | 2 | 17 | an unconfirmed model label |
+| MHO994 | 1 GHz | 4 | 18 | an unconfirmed model label |
+| MHO984D | 1 GHz | 4 | 18 | an unconfirmed model label |
+
+A profile is a model's name, rated bandwidth, inputs and selector; that is all the start takes from it. What was read
+back from other owners' units (an MHO934, an MHO954 and MHO98s, issues #4, #248 and #491: words, scales, alignment
+and the like, quoted where they are described) is an observation at the settings read on that unit, not confirmed
+beyond them, and no rule the start applies; the own start ran under supervision on an MHO984. On an MHO934 the
+full-bandwidth selector is 12 (350 MHz), so the special 350 MHz range at 1 GSa/s (CH1 at 1 MOhm from
+2.75 V/div; the profile there is built for 2 GSa/s) is reachable on that model directly, not only through a setup
+taken from another. OOS never applies that profile: 1 GSa/s runs only with the 20 MHz limit and the FIR bypassed, and
+the FIR plan names OOS's ordinary 350 MHz 1 MOhm design for that range, labelled as such and held until it is
+qualified.
+
+The input counts and bandwidths of these labels are nominal. No shipping unit is known for them.
+OOS shows these values but infers no generator, LA port, probe
+pods or EXT input for them and starts no acquisition on them. On an MHO982 only CH1, CH2 and CH1+CH2 are planned.
+On a unit whose vendor.bin names no known model, and under a label in effect, the EXT input stays off whatever a
+limits file or a forced model says; the LA port and the generators are off on every unit ("What OOS does not drive").
+The first install with `--any-model` takes what
+it took before: the known models and the family's name, not the labels.
+
+For an acquisition only the unit's own `vendor.bin` is proof of the model. `--model` and `model =` in
+`/oos/limits.conf` may repeat it; a start refuses one that names another model, one outside the table, or the
+family's name `MHO900`, and refuses a unit whose model is only forced or assumed. This holds for the own start,
+its `--check`, the `bringup --until first-frame` diagnostic and the screen on the board. The demo and an offline
+plan (`oos-fpgad mho-start --own --plan`, below) still take a forced model, named as forced; a plan authorizes
+nothing. `--model` and `--limits` are taken once, each as its own word.
+
+An acquisition also takes the identity's inputs only from the unit's own places and only when they are sound:
+vendor.bin from `/rigol/data` with the unit's own DNA log, `/etc/oos/limits.conf` and `/oos/limits.conf`. It is
+refused when one comes from elsewhere (`OOS_CAL_DIR`, `OOS_DNA_LOG`, oos-ui's `--cal`, a `--limits` file other than
+`/oos/limits.conf`), when a file is there but cannot be read or is not UTF-8, when an explicit `--limits` file is
+missing, when a line of the image's `/etc/oos/limits.conf` is malformed or not one of its keys, when a line of
+`/oos/limits.conf` lacks `=`, repeats the model or gives an invalid acquisition key or value, and when oos-ui is
+given `--model`, `--limits` or `--cal` twice or as `--model=NAME`. Memory limits must be whole numbers of at least
+1,000 points. A missing optional file is not a fault. Offline plans allow other paths but reject malformed limits.
+The demo still runs with warnings.
+
+The inputs are the fewest of the vendor's profile, the model in effect and every `channels =` line of the image's
+`/etc/oos/limits.conf` and of `/oos/limits.conf`, whatever their order: a restriction narrows, no file widens. The
+screen restores a setup onto these inputs.
+
+`model_limits = model|hardware` in the image's `/etc/oos/limits.conf` chooses between the sold model's limits and
+the highest the hardware is shown to support ([models.md](models.md), 4.2). Without it the policy is `model`.
+No setting beyond a model's limits is qualified yet, so `hardware` gives the same limits; reports name it as no
+wider. A start refuses a policy that is misspelt, contradicts itself, or stands in `/oos/limits.conf`. Not yet
+verified on hardware: the identity rules ran on the host only.
 
 ## OOS's own start (opt-in)
 
@@ -371,11 +432,16 @@ and leaves the scope in STOP. The cancelled shot cannot complete a pending `*OPC
 Display-only changes that leave the acquisition request intact do not interrupt it. The qualified-cell table is empty.
 
 To try it, over SSH on a scope running this build. The start
-picks the calibration records by the model, and this build cannot read the model from the unit yet: give it once in
-`/oos/limits.conf` (the start refuses with "the model is only assumed" otherwise).
+picks the calibration records by the model, which it takes from the unit's vendor.bin alone ("Model identity"
+above): `oos-fpgad model` shows it on its `analog` line, or why a start would be refused. Its `--check` and the start
+resolve it the same way, before anything else; a refusal names the reason and switches nothing on, and `--check` then
+names no selection. To plan a start without the board, `oos-fpgad mho-start --own --plan --model MHO984` with the
+start's other options checks them for that model offline (no lock, no file of the board, nothing touched) and prints
+`SELECTION: LIST SOURCE` and a `PLANNED:` line instead of the check's; `--plan` with `--check`, `--yes`, `--power-off`
+or on another command is refused.
 
 ```sh
-echo "model = MHO934" >> /oos/limits.conf     # once: MHO934, MHO954, MHO984 or MHO98
+oos-fpgad model                          # the analog line: the model a start takes, or why there is none
 oos-mho-live --own                       # saved setup's inputs and source, or CH1 alone
 oos-mho-live --own --channel 1           # CH1 only; the screen follows CH1 then
 oos-mho-live --own --channel 1,4         # CH1 and CH4; initially triggers on CH1

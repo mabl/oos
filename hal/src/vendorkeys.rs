@@ -321,6 +321,13 @@ pub fn decode_own(vendor: &[u8]) -> Result<model::Vendor, String> {
     decode_at(vendor, &path)
 }
 
+/// What `OOS_DNA_LOG` substitutes for the unit's own DNA log, when it is set to another file (`model::Platform`).
+#[cfg(oos_board = "mho")]
+pub fn dna_log_substitute() -> Option<String> {
+    let set = std::env::var_os("OOS_DNA_LOG")?;
+    (set != DNA_LOG).then(|| format!("the DNA log from {} (OOS_DNA_LOG), not {}", set.to_string_lossy(), DNA_LOG))
+}
+
 /// Builders of the MHO900's files for the tests: a DNA log, a record, an outer layer around any payload.
 #[cfg(all(test, oos_board = "mho"))]
 pub(crate) mod build {

@@ -7,8 +7,8 @@
 //! the time base, depth and position, the acquisition mode, the sweep, RUN and STOP from the screen, and holds the
 //! screen's other settings there (`hold_to`). Otherwise the screen shows the demo signal (`Platform::drives_hardware`
 //! is false for this build). OOS drives neither the generators nor the logic analyser of this board: the platform
-//! offers neither (the model's capabilities, `oos_hal::mho::target`). Of the front panel it reads the keys and sets the
-//! LEDs. Here are the UI's terms of the board: channels, scales, couplings, depths, and the SoC's temperatures.
+//! offers neither (`oos_hal::mho::identity::settle`). Of the front panel it reads the keys and sets the LEDs. Here are
+//! the UI's terms of the board: channels, scales, couplings, depths, and the SoC's temperatures.
 
 #[cfg(target_os = "linux")]
 mod frames;
@@ -108,7 +108,7 @@ impl Board for Mho {
 
     /// what the screen asks of the own path (`Want`)
     type Want = Want;
-    /// no generator is driven on this board: the model's capabilities offer none (`oos_hal::mho::target`)
+    /// no generator is driven on this board: the platform offers none (`oos_hal::mho::identity::settle`)
     type Gen = NoGen;
 
     fn name(&self) -> &'static str {

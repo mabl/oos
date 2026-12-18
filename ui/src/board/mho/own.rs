@@ -1363,6 +1363,17 @@ impl ff::Io for OwnIo {
     }
 }
 
+/// The hand-over is of this unit's analog identity, resolved as the start resolves it (`identity::resolve`): its model,
+/// that model's full-bandwidth selector and only inputs the unit has. Checked before the calibration is read or
+/// anything is armed; a refusal takes the failure's cleanup.
+fn bind_identity(p: &oos_hal::model::Platform, s: &handover::State) -> Result<(), String> {
+    use oos_hal::mho::identity;
+    let analog = identity::resolve(p, identity::Purpose::Acquire).map_err(|e| format!("the unit's identity: {e}"))?;
+    analog
+        .check_handover(&s.model, s.selector, s.scope.shape)
+        .map_err(|e| format!("the own start's state is not this unit's: {e}"))
+}
+
 /// CH4's calibration (`first_frame::book`) from the files the start read (`handover::State::cal`: one path a file,
 /// each checked again, `calfiles::check`), for the model selector the start used.
 fn read_books(s: &handover::State) -> Result<(ff::Book, [Option<ff::Book>; 4]), String> {
@@ -1430,6 +1441,9 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         Ok(s) => s,
         Err(e) => return refused(&mut session, &format!("the own start's state is not taken: {}", e)),
     };
+    if let Err(e) = bind_identity(oos_hal::model::platform(), &state) {
+        return refused(&mut session, &e);
+    }
     let (book, others) = match read_books(&state) {
         Ok(b) => b,
         Err(e) => return refused(&mut session, &format!("the selected inputs' calibration: {}", e)),
@@ -2889,7 +2903,7 @@ mod tests {
             serial: 1,
             hw_code: 3,
             model: "MHO984".into(),
-            selector: 14,
+            selector: 17,
             cal: Vec::new(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
             horizontal: ff::FIRST_HORIZONTAL,
@@ -2926,6 +2940,38 @@ mod tests {
             Own::check_handover(&other, &book, no_others()).is_err(),
             "the same effective gain at another ADC gain code"
         );
+        bind_the_identity(&state);
+    }
+
+    // Break it catches: the screen taking a hand-over of another model, of the effective instead of the model's
+    // selector, of an input the unit lacks, or on a unit whose model is only forced or an unconfirmed model label.
+    fn bind_the_identity(state: &handover::State) {
+        use oos_hal::model::{lookup, Platform, Source};
+        let unit = |name: &str, unit: &[&str]| {
+            let mut p = Platform {
+                caps: lookup(name).unwrap(),
+                source: Source::Vendor,
+                vendor_model: Some(name.into()),
+                unit: unit.iter().map(|s| s.to_string()).collect(),
+                ..Platform::default()
+            };
+            oos_hal::target::settle(&mut p);
+            p
+        };
+        assert_eq!(bind_identity(&unit("MHO984", &[]), state), Ok(()));
+        let refused = |p: &Platform, s: &handover::State, why: &str| {
+            let e = bind_identity(p, s).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        refused(&unit("MHO954", &[]), state, "of an MHO984, this unit is an MHO954");
+        refused(&unit("MHO984", &["channels = 2"]), state, "CH4 is not an input");
+        refused(&unit("MHO982", &[]), state, "unconfirmed model label");
+        let effective = handover::State { selector: 14, ..state.clone() };
+        refused(&unit("MHO984", &[]), &effective, "selector 14 is not the MHO984's 17");
+        let forced = Platform { vendor_model: None, source: Source::Forced, ..unit("MHO984", &[]) };
+        refused(&forced, state, "not read from the unit's vendor.bin");
+        let overridden = Platform { requested: vec!["MHO954".into()], ..unit("MHO984", &[]) };
+        refused(&overridden, state, "override MHO954");
     }
 
     // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking

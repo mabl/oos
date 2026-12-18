@@ -5,7 +5,8 @@
 //! but `oos-mho-live` at boot in an image that starts acquisition (`mho-start --own`, the image's binary; docs/mho.md,
 //! "OOS's own start"); otherwise the commands below are run by hand by owners who test them, the last two only read
 //! files. Where `--limits FILE` or `--model NAME` selects the unit's profile, a missing value or an unreadable
-//! explicit limits file is refused before starting.
+//! explicit limits file is refused before starting; each is taken once, as its own word (a second one or
+//! `--model=NAME` is refused).
 //!
 //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
 //!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
@@ -31,7 +32,8 @@
 //!       with `--until first-frame`
 //!       then the first acquisition: CH4 at 1 MOhm, DC, 50 mV/div (offset `--offset-mv`), 200 us/div, 10k
 //!       points, an edge trigger on CH4 (level `--level-mv`, NORMAL or `--auto-sweep`), one Single and continuous Run
-//!       (`--frames`), from OOS's formulas and the unit's calibration (`--model` when vendor.bin cannot be read); the
+//!       (`--frames`), from OOS's formulas and the unit's calibration, for the unit's own model from vendor.bin
+//!       (resolved before the lock; `--model` may only repeat it); the
 //!       frames saved under /tmp and measured (`--afe-words FILE`: front-end words laid over the application for a
 //!       bench A/B, each line `pre|post REG MASK VALUE [CHIP]` or `gear N`). Run on an MHO984 (hardware code 3)
 //!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
@@ -41,7 +43,9 @@
 //!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
 //!       with the sweep AUTO and one frame, CH4's offset and the trigger level `--offset-mv` and `--level-mv` (whole
 //!       mV, default 0, each once, within the first target's limits or refused before the lock is taken; `--check`
-//!       does only that and names the input selection it took in a line `SELECTION: LIST SOURCE`), the inputs of
+//!       does only that and names the input selection it took in a line `SELECTION: LIST SOURCE`), the unit's model
+//!       from its vendor.bin alone (`oos_hal::mho::identity`: `--model` may only repeat it; `--check` resolves it as
+//!       the start does and names no selection without it), the inputs of
 //!       `--channel` or else the saved setup's (`oos_hal::mho::start_inputs`), each one this model has, a check of the
 //!       FPGA's thermal zone after PCIe, no census 4; then the
 //!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
@@ -49,6 +53,12 @@
 //!       on switches the ADCs' and front ends'
 //!       supplies off again. Its report holds no word read from
 //!       the ADCs, tap, code or efuse word. Not yet verified on hardware.
+//!
+//!   oos-fpgad mho-start --own --plan [--model NAME] [--channel LIST [--trigger-channel N]] [--scale-mv MV]
+//!                             [--offset-mv MV] [--level-mv MV] [--timebase-ns NS] [--depth N]
+//!       Offline: the own start's options checked for the model named (or vendor.bin's), a label of the default
+//!       firmware too, with no lock and nothing touched; `SELECTION: LIST SOURCE` and a `PLANNED:` line. It authorizes
+//!       nothing: never with `--check`, `--yes` or `--power-off`, and on no other command.
 //!
 //!   oos-fpgad mho-start --own --power-off [--yes]
 //!       Clean up after a start that died, without checking acquisition settings. The release requires `--yes`.
@@ -135,13 +145,14 @@ fn missing_value(args: &[String]) -> Option<&str> {
     })
 }
 
-/// Read an explicit profile once: the own start fits the inputs to exactly this file (`start_inputs::on_unit`).
+/// Read an explicit profile once: the own start resolves its identity and fits the inputs to exactly this file
+/// (`oos_hal::mho::identity`).
 pub(crate) fn with_limits(path: &str, force: Option<&str>) -> Result<oos_hal::model::Platform, String> {
     if path.starts_with("--") {
         return Err("--limits needs a value".into());
     }
     let conf = std::fs::read_to_string(path).map_err(|e| format!("--limits {}: {}", path, e))?;
-    Ok(oos_hal::model::Platform::detect_with_limits(&crate::cal_dir(), Some(&conf), force))
+    Ok(oos_hal::model::Platform::detect_with_limits(&crate::cal_dir(), path, Some(&conf), force))
 }
 
 /// The channel options select the own start, or a single input for first-frame bringup.
@@ -163,6 +174,26 @@ fn clock_refusal(cmd: &str, args: &[String]) -> Option<&'static str> {
         .then_some("--clock-table is only for bringup (a bench A/B); the own start writes OOS's own clock table")
 }
 
+/// `--model` and `--limits` once each, as their own words (`model::identity_option`); `--plan` once, only for an
+/// offline `mho-start --own` that neither checks, starts nor releases anything.
+fn identity_refusal(cmd: &str, args: &[String]) -> Option<String> {
+    for k in ["--model", "--limits"] {
+        if let Err(e) = oos_hal::model::identity_option(args, k) {
+            return Some(e);
+        }
+    }
+    let count = |k: &str| args.iter().filter(|a| *a == k).count();
+    if args.iter().any(|a| a.starts_with("--plan=")) {
+        return Some("--plan takes no value".into());
+    }
+    let plan = count("--plan");
+    let offline = cmd == "mho-start"
+        && count("--own") == 1
+        && ["--yes", "--check", "--power-off"].iter().all(|k| count(k) == 0);
+    (plan > 1 || (plan == 1 && !offline))
+        .then(|| "--plan is only for mho-start --own, once, without --check, --yes or --power-off".into())
+}
+
 /// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
 /// code 3.
 pub(crate) fn run(cmd: &str, args: &[String]) {
@@ -171,7 +202,8 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
         eprintln!("oos-fpgad {}: {} needs a value", cmd, o);
         std::process::exit(2);
     }
-    if let Some(why) = channel_refusal(cmd, args).or_else(|| clock_refusal(cmd, args)) {
+    let refusal = channel_refusal(cmd, args).or_else(|| clock_refusal(cmd, args)).map(String::from);
+    if let Some(why) = refusal.or_else(|| identity_refusal(cmd, args)) {
         eprintln!("oos-fpgad {}: {}", cmd, why);
         std::process::exit(2);
     }
@@ -258,6 +290,35 @@ mod tests {
             assert!(r("mho-start", v).unwrap().starts_with("--clock-table is only for bringup"), "{v:?}");
         }
         assert!(r("calfiles", &["--clock-table", "f"]).is_some());
+    }
+
+    // Break it catches: `--plan` reaching a start, its check, the release or another command; a second `--model` or
+    // `--limits`, or `--model=X`, silently dropped.
+    #[test]
+    fn the_plan_is_offline_and_identity_options_are_given_once() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = |cmd: &str, v: &[&str]| super::identity_refusal(cmd, &a(v));
+        assert_eq!(r("mho-start", &["--own", "--plan", "--model", "MHO984", "--channel", "1"]), None);
+        assert_eq!(r("mho-start", &["--own", "--yes"]), None);
+        assert_eq!(r("mho-start", &["--own", "--check", "--model", "MHO984"]), None);
+        let plan = "--plan is only for mho-start --own, once, without --check, --yes or --power-off";
+        for (cmd, v) in [
+            ("mho-start", &["--own", "--plan", "--yes"][..]),
+            ("mho-start", &["--own", "--plan", "--check"]),
+            ("mho-start", &["--own", "--plan", "--power-off", "--yes"]),
+            ("mho-start", &["--own", "--plan", "--plan"]),
+            ("mho-start", &["--plan"]),
+            ("bringup", &["--hw-code", "3", "--plan"]),
+            ("calfiles", &["--plan"]),
+            ("clock-table", &["--plan"]),
+        ] {
+            assert_eq!(r(cmd, v).as_deref(), Some(plan), "{cmd} {v:?}");
+        }
+        assert_eq!(r("mho-start", &["--own", "--plan=yes"]).as_deref(), Some("--plan takes no value"));
+        assert_eq!(r("mho-start", &["--own", "--model", "A", "--model", "A"]).as_deref(), Some("--model given twice"));
+        assert!(r("mho-start", &["--own", "--model=MHO984", "--check"]).unwrap().contains("not after ="));
+        assert!(r("bringup", &["--limits=/oos/limits.conf"]).unwrap().contains("not after ="));
+        assert_eq!(r("calfiles", &["--limits", "a", "--limits", "b"]).as_deref(), Some("--limits given twice"));
     }
 
     // Break it catches: `--channel=2` taken as no option, `--channel` let through to the

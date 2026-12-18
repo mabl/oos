@@ -79,6 +79,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     NotNormal,
+    /// The shape acquires an input the model does not have.
+    ModelInputs(AnalogChannel),
     InputOrder(AnalogChannel),
     InvalidScale(AnalogChannel),
     InconsistentBoardCode,
@@ -106,6 +108,11 @@ impl NormalPlan {
     pub fn new(settings: Settings, phase: PairPhase) -> Result<Self, Error> {
         if settings.processing != Processing::Normal {
             return Err(Error::NotNormal);
+        }
+        // The whole plan's mask against the model's inputs; an inactive slot's setting is not refused.
+        let inputs = settings.model.profile().channels;
+        if let Some((_, ch)) = settings.shape.active().find(|(_, ch)| ch.index() >= inputs) {
+            return Err(Error::ModelInputs(ch));
         }
         // Check physical identity first. A duplicate or reordered setting
         // must not be used as another input's analogue or digital request.

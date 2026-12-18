@@ -23,7 +23,7 @@
 //! reads of `adc` and the ADC start), the starts compared and the S4 criteria printed, met or not.
 
 use oos_hal::dho::gpio::Line;
-use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
+use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff, identity};
 use std::time::{Duration, Instant};
 
 mod fpga;
@@ -204,6 +204,8 @@ pub(super) fn run(args: &[String]) -> i32 {
         return 2;
     };
     println!("bringup: hardware code {} (given), FPGA image {}", code, image);
+    let acquires = plan.contains(&"first-frame");
+    let Ok(analog) = acquires.then(|| first_frame_identity(channel)).transpose() else { return 2 };
     let (words, source) = match clock_source(code, super::opt(args, "--clock-table")) {
         Ok(t) => t,
         Err(e) => {
@@ -229,9 +231,9 @@ pub(super) fn run(args: &[String]) -> i32 {
         }
     }
     let starts_adcs = plan.contains(&"adc-start");
-    let acquires = plan.contains(&"first-frame");
-    let inputs = if acquires {
-        match first_frame_inputs(super::opt(args, "--model"), &[calfiles::DATA_DIR, calfiles::DEFAULT_DIR], channel) {
+    let inputs = if let Some(analog) = &analog {
+        let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
+        match first_frame_inputs(analog, &dirs, channel) {
             Ok((c, from)) => {
                 println!("bringup: the first acquisition's calibration: {}", from);
                 Some(c)
@@ -879,23 +881,37 @@ fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<St
     Ok(dir)
 }
 
+/// The first acquisition's identity: the unit's own (`identity::Purpose::Acquire`), resolved before the lock and the
+/// straps, on an input the identity has. Err after the refusal is printed.
+fn first_frame_identity(channel: ff::AnalogChannel) -> Result<identity::Analog, ()> {
+    identity::unit(identity::Purpose::Acquire)
+        .and_then(|a| a.fit(ff::AcquisitionShape::Single(channel)).map(|_| a))
+        .map_err(|e| {
+            println!("bringup: the first acquisition is refused: the unit's identity: {}; nothing switched on or written", e)
+        })
+}
+
 /// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
-/// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
-/// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
-pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str], channel: ff::AnalogChannel) -> Result<(ff::Cal, String), String> {
-    first_frame_files(model, dirs, &ff::FIRST, channel.index()).map(|(c, what, _, _)| (c, what))
+/// where it passes its checks, for the resolved model `analog` (the unit's own identity, `identity::Purpose::Acquire`):
+/// the inputs and where they came from. Err names each file and why it failed, never a value.
+pub(super) fn first_frame_inputs(
+    analog: &identity::Analog,
+    dirs: &[&str],
+    channel: ff::AnalogChannel,
+) -> Result<(ff::Cal, String), String> {
+    first_frame_files(analog, dirs, &ff::FIRST, channel.index()).map(|(c, what, _, _)| (c, what))
 }
 
 /// `first_frame_inputs` for CH4's vertical setting `vertical`, with the model's name and the files read beside what it
 /// says.
 pub(super) fn first_frame_files(
-    model: Option<&str>,
+    analog: &identity::Analog,
     dirs: &[&str],
     vertical: &ff::Vertical,
     channel: usize,
 ) -> Result<(ff::Cal, String, String, Vec<String>), String> {
     let shape = ff::AcquisitionShape::Single(ff::AnalogChannel::from_index(channel)?);
-    let mut c = first_frame_files_for(model, dirs, vertical, shape)?;
+    let mut c = first_frame_files_for(analog, dirs, vertical, shape)?;
     Ok((c.channels[0].take().expect("single calibration"), c.description, c.model, c.paths))
 }
 
@@ -907,27 +923,15 @@ pub(super) struct FirstFrameFiles {
     pub paths: Vec<String>,
 }
 
+/// The calibration of every input of `shape` at `vertical`, read with the model selector of `analog`, the one
+/// resolution of the unit's identity (`identity`).
 pub(super) fn first_frame_files_for(
-    model: Option<&str>,
+    analog: &identity::Analog,
     dirs: &[&str],
     vertical: &ff::Vertical,
     shape: ff::AcquisitionShape,
 ) -> Result<FirstFrameFiles, String> {
-    let (name, mhz) = match model {
-        Some(m) => oos_hal::mho::target::MODEL_TABLE
-            .iter()
-            .find(|e| e.0.eq_ignore_ascii_case(m))
-            .map(|e| (e.0.to_string(), e.1))
-            .ok_or("--model takes one of MHO934, MHO954, MHO984, MHO98")?,
-        None => {
-            let p = oos_hal::model::platform();
-            if matches!(p.source, oos_hal::model::Source::Assumed) {
-                return Err("the model is only assumed (no readable vendor.bin): give it with --model".into());
-            }
-            (p.caps.name.clone(), p.caps.rated_bw_mhz)
-        }
-    };
-    let selector = calfiles::model_selector(mhz).ok_or_else(|| format!("no bandwidth selector for {}", name))?;
+    let (name, selector) = (analog.name().to_string(), analog.selector());
     let mut from = Vec::new();
     let mut load = |file: &str| -> Result<Vec<u8>, String> {
         let f = calfiles::FILES.iter().find(|f| f.name == file).ok_or_else(|| format!("{}: not a known file", file))?;
@@ -1872,14 +1876,19 @@ mod tests {
             write(n, &vec![0u8; size(n)]);
         }
         let channel = ff::AnalogChannel::Ch4;
-        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d], channel).unwrap();
+        let model = |name: &str| identity::Analog {
+            profile: identity::profile(name).unwrap(),
+            channels: 4,
+            policy: oos_hal::model::LimitsPolicy::Model,
+            proof: identity::Proof::Vendor,
+        };
+        let (c, what) = first_frame_inputs(&model("MHO984"), &["/nonexistent", &d], channel).unwrap();
         assert_eq!((c.selection().slot, c.record.gain), (430, 1.25));
         assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
-        let e = first_frame_inputs(Some("MHO934"), &[&d], channel).unwrap_err();
+        let e = first_frame_inputs(&model("MHO934"), &[&d], channel).unwrap_err();
         assert!(e.contains("bank 2 record 430 holds another key"), "the MHO934's bank: {}", e);
-        assert!(first_frame_inputs(Some("XYZ"), &[&d], channel).is_err());
         std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
-        let e = first_frame_inputs(Some("MHO984"), &[&d], channel).unwrap_err();
+        let e = first_frame_inputs(&model("MHO984"), &[&d], channel).unwrap_err();
         assert!(e.starts_with("no cal_lsb.hex passed"), "{}", e);
         let _ = std::fs::remove_dir_all(&dir);
     }

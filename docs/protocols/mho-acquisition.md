@@ -540,6 +540,15 @@ The startup session owes cleanup from the first supply attempt until it publishe
 front-end or gear write retires the session. Failure cleanup requests a stop when the configured mapping is
 available, attempts both ADC and front-end supply requests and reports failures along with the original error.
 
+**The identity across the hand-over.** The start resolves the unit's analog identity once, before its settings or
+the lock ([mho.md](../mho.md), "Model identity"), and reads every input's calibration with that model's
+full-bandwidth selector: 12, 14, 17 or 18. The hand-over (format 7) names the model and carries this selector,
+never the setting's effective one: at 1 MΩ an MHO984 or MHO98 acquires with 14, but the 1 GSa/s hold and its
+return need the model's own. Reading the hand-over refuses a model the own start does not take, another selector
+and inputs the model lacks. The screen's owner resolves the identity again, as the start does, and compares the
+model, the selector and the inputs with the hand-over before it reads the calibration or arms anything; a
+difference ends it with the failure cleanup. Host tests only.
+
 **The request and its generation.** The screen publishes its request after the settings are held to what the own
 path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A
 stored-reference or SIM session takes no live record and keeps the own path held. The screen and the owner derive
@@ -1120,7 +1129,9 @@ All 50 Ω choices remain pending separately, including bypass. The
 350 MHz 50 Ω reference also fails the wrap bound at 1 GSa/s.
 
 The host `NormalPlan` keeps all four settings, including those for inactive
-inputs. Its first pass selects the Normal reference profile for the settled
+inputs. It first checks the whole sample mask against the model's inputs from
+its identity profile: an MHO982 plans CH1, CH2 and CH1+CH2 only, while its
+inactive CH3 and CH4 settings stay kept. Its first pass selects the Normal reference profile for the settled
 rate and effective analogue path. The second pass selects the adjacent mean
 for a 20 MHz input if another input requested a filter and either belongs
 to the sample mask or the layout uses four lanes. The analogue triplet, vertical

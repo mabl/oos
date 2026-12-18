@@ -156,6 +156,33 @@ pub fn on_card_controller(path: &std::path::Path, controller: &str) -> bool {
     })
 }
 
+/// A model name the first install takes with `--any-model` (`update::first::check_model`): the model table's, on the
+/// MHO900 its known models and the family's name, never an unconfirmed model label (`mho::identity`).
+#[cfg(oos_board = "dho")]
+pub fn installable_model(name: &str) -> bool {
+    crate::model::lookup(name).is_some()
+}
+#[cfg(oos_board = "mho")]
+pub fn installable_model(name: &str) -> bool {
+    crate::mho::target::installable(name)
+}
+
+/// The board takes the image's `model_limits` policy (`model::LimitsPolicy`, docs/models.md 4.2): the MHO900. Chosen
+/// together with `ACTIVE`, beside `Target` like `DEPTHS`.
+#[cfg(oos_board = "dho")]
+pub const MODEL_LIMITS: bool = false;
+#[cfg(oos_board = "mho")]
+pub const MODEL_LIMITS: bool = true;
+
+/// What the board makes of a detected platform, last in `Platform::build_unit`: nothing on the DHO800/DHO900; on the
+/// MHO900 its input count only narrows (`mho::identity::settle`).
+#[cfg(oos_board = "dho")]
+pub fn settle(_: &mut crate::model::Platform) {}
+#[cfg(oos_board = "mho")]
+pub fn settle(p: &mut crate::model::Platform) {
+    crate::mho::identity::settle(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
