@@ -580,6 +580,7 @@ impl BatchRun {
                 Frame {
                     stamp,
                     hw_avg: averaged,
+                    own_average: None,
                     ..decode_with(chunk, b, &p, *seq_n, match_cores.then_some(&mut *cores))
                 }
             })

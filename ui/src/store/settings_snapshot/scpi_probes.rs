@@ -297,6 +297,10 @@ pub(super) fn lines() -> Vec<String> {
 /// Setters of docs/scpi.md with a query form that are not probed, and why. `every_documented_setter_is_probed`
 /// requires each documented one in `SETTERS` or here.
 const LEFT_OUT: &[(&str, &str)] = &[
+    (
+        ":ACQuire:HRESolution:PROFile",
+        "only the MHO900 own hardware source accepts a profile; the snapshot uses the demo",
+    ),
     (":SIM:PLAY", "starts a generation in the background: its answer would depend on how fast that runs"),
     (":SYSTem:SET", "writes the setup keys, which setup_probes covers through the same reader"),
     (":SYSTem:GET", "reads the setup keys, which setup_probes covers through setup_text"),

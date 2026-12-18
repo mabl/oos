@@ -63,6 +63,7 @@ use super::{acq, afe_init};
 
 mod edge;
 pub use edge::{EdgeCoupling, EdgeFilter};
+mod fir;
 mod mode;
 mod pair;
 mod retained;
@@ -169,6 +170,10 @@ pub fn channel_delay_code(coarse_fs: i64) -> u32 {
 /// `(7 * dt + post_fine + residual) / dt`.
 pub fn fine_code(v: &View, residual: i64) -> u32 {
     let numerator = 7 * v.dt + v.post_fine + residual;
+    // At these rates the bandwidth-specific filter fraction is zero. HighRes
+    // still subtracts half the main point period before assigning fine codes.
+    let numerator =
+        if matches!(v.processing, Processing::HighRes(_)) { ((numerator - v.dt / 2) as f32) as i64 } else { numerator };
     (numerator / v.dt) as u32
 }
 
@@ -831,10 +836,12 @@ pub mod spu {
     pub const ACQUISITION_DELAY_SHIFT: u32 = 4;
     /// The Average parameter (the stored count less 1, at least 1) and the word after it (`AVERAGE_COMPANION`).
     pub const AVERAGE_PARAMETER: u32 = 0x10b0;
+    pub const AVERAGE_CLEAR: u32 = 0x10b4;
     pub const AVERAGE_COMPANION_WORD: u32 = 0x1148;
-    /// The pre-sample compensation parameter: 5, as the configuration requests it outside Average.
+    /// The pre-sample compensation parameter: 10 in Average, 5 otherwise.
     pub const PRE_SAMPLE_COMPENSATION: u32 = 0x404c;
     pub const PRE_SAMPLE_COMPENSATION_NORMAL: u32 = 5;
+    pub const PRE_SAMPLE_COMPENSATION_AVERAGE: u32 = 10;
     /// The anti-alias parameter (bits 15:0): 1 with anti-alias off, by default.
     pub const ANTI_ALIAS: u32 = 0x10dc;
     pub const ANTI_ALIAS_OFF: u32 = 1;
@@ -849,6 +856,8 @@ pub mod spu {
     pub const ZOOM_WINDOW_LENGTH: u32 = 0x1104;
     pub const MAIN_WINDOW_START: u32 = 0x1108;
     pub const ZOOM_WINDOW_START: u32 = 0x110c;
+    pub const MAIN_AVERAGE_ALIGNMENT: u32 = 0x1110;
+    pub const ZOOM_AVERAGE_ALIGNMENT: u32 = 0x1114;
     pub const MAIN_WINDOW_EXTRA: u32 = 720;
     pub const ZOOM_WINDOW_EXTRA: u32 = 592;
     /// The FIR control (bit 0 the bypass, bit 1 the coefficient load; bits 31:2 kept) and its output count, written
@@ -856,6 +865,7 @@ pub mod spu {
     pub const FIR: u32 = 0x1098;
     pub const FIR_BYPASS: u32 = 1 << 0;
     pub const FIR_LOAD: u32 = 1 << 1;
+    pub const FIR_COEFFICIENT: u32 = 0x109c;
     pub const FIR_OUTPUT: u32 = 0x10a0;
     pub const FIR_OUTPUT_COUNT: u32 = 64;
     /// The Sinc input lengths of main and zoom (the memory length + `SINC_INPUT_EXTRA`), their controls, and the
@@ -1243,15 +1253,11 @@ impl<I: Io> Seq<'_, I> {
         let zoom_len = v.memory_length + 1 + spu::ZOOM_WINDOW_EXTRA;
         self.w(spu::MAIN_WINDOW_LENGTH, main_len);
         self.w(spu::MAIN_WINDOW_START, v.memory_start);
+        self.average_window(v, spu::MAIN_AVERAGE_ALIGNMENT);
         self.w(spu::ZOOM_WINDOW_LENGTH, zoom_len);
         self.w(spu::ZOOM_WINDOW_START, v.memory_start);
-        // 2: the FIR bypassed for the four channels (each request off), each control write followed by its output
-        // count
-        for _ in 0..4 {
-            self.s.s1098 = (self.s.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | spu::FIR_BYPASS;
-            self.w(spu::FIR, self.s.s1098);
-            self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
-        }
+        self.average_window(v, spu::ZOOM_AVERAGE_ALIGNMENT);
+        self.configure_fir(v.processing);
         // 3: the Sinc input length and control of zoom, then main: factor 1, off, no coefficients
         for (len, ctl) in [(spu::SINC_LENGTH_ZOOM, spu::SINC_ZOOM), (spu::SINC_LENGTH_MAIN, spu::SINC_MAIN)] {
             self.w(len, v.memory_length + spu::SINC_INPUT_EXTRA);
@@ -1559,11 +1565,6 @@ impl Scope {
     /// The full stop, the playback of frames `base` to `base + n - 1` and one read of them, as `run` reads.
     pub fn read(&mut self, io: &mut impl Io, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
         self.with(io, |s| s.read(base, n, points))
-    }
-
-    /// The full stop sequence.
-    pub fn stop(&mut self, io: &mut impl Io) {
-        self.with(io, |s| s.stop())
     }
 
     /// Whether these shadows are those of a stopped first target with its rising edge, as the start hands them over

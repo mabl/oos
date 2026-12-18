@@ -810,6 +810,29 @@ of the length the TX registers say. The words are what OOS already decodes:
 So `seq::decode_volts` of the DHO800/DHO900 is the decode the MHO900 needs; `hal::mho::acq::volts` holds the same
 formula and a test keeps the two equal.
 
+### FIR arithmetic in stopped RAW reads
+
+The FIR uses left-justified signed 12-bit input codes and 64 signed 23-bit taps in units of 2^-22.
+Each coefficient word has its bank in bits 31:30 and its index in bits 28:23; bit 29 is clear.
+Tap `j` multiplies the input at `k + 32 - j` for output index `k`. For a retained input slice
+with no external context, model only the interior: 31 prior and 32 later samples are needed.
+This is the read kernel's registration, not a change to the reported trigger or timestamps.
+
+The stopped RAW model takes the signed low 39 bits `z` of the sum and produces the even code
+`q = 2 floor((z + 2^21) / 2^23)`. The acquisition bank's fine waveform gain `G` (Q10) and offset
+`O` give `32 G + O + floor(q G / 1024)`, clipped to the unsigned output word. Stopped stock
+reads on unit 2 with shift, gain and tie probes support the tap order, wrap, effective rounding
+and output saturation. They do not distinguish a separate signed clamp before waveform gain.
+OOS's host model has not run on a scope.
+
+The HighRes choices use a windowed sinc with a symmetric 50 dB Dolph-Chebyshev
+window and a two-stage quantizer:
+normalize at DC, round to ten-thousandths (nearest even), then rescale by the
+sum of those integers with a final floor. These
+constructions reproduce the reference quantization, including a small DC
+deficit. A reference is not permission to load a filter with insufficient
+accumulator headroom.
+
 ## 6. Measurements
 
 The CPU computes measurements, from the decoded read-out, not in the FPGA. It reads two

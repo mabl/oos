@@ -402,7 +402,11 @@ pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow
 /// minimum and maximum in turn (`frame_peak`), which are drawn as the record's pairs. Peak at the full rate holds plain
 /// samples.
 pub fn drawn_as_record(f: &Frame, m: &Model) -> bool {
-    m.acq == AcqMode::HiRes || f.nominal_ti.is_some() || frame_peak(f, m)
+    software_high_res(f, m) || f.nominal_ti.is_some() || frame_peak(f, m)
+}
+
+fn software_high_res(f: &Frame, m: &Model) -> bool {
+    f.hw_peak.is_none() && m.acq == AcqMode::HiRes
 }
 
 /// Assign complete input pairs to half-open display spans, using nominal word positions.
@@ -540,7 +544,7 @@ pub fn resample(
         crate::wave::SampleKind::Envelope
     } else if peak {
         crate::wave::SampleKind::Peak
-    } else if m.acq == AcqMode::HiRes {
+    } else if software_high_res(f, m) {
         crate::wave::SampleKind::HiRes
     } else {
         crate::wave::SampleKind::Raw
@@ -586,7 +590,7 @@ fn points_into(
     // Normal capture below two samples a point drawn again in Peak gets none it does not hold (a denser one gets
     // them by its density, in any mode); High res does not average its minima and maxima
     let peak = taken.peak;
-    let hires = m.acq == AcqMode::HiRes && !peak;
+    let hires = software_high_res(f, m) && !peak;
     let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
     let hardware_peak = f.hw_peak == Some(true);
     let per = dt / f.dt; // samples per output point
@@ -733,6 +737,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         };
@@ -818,6 +823,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         });
@@ -867,6 +873,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         };
@@ -906,6 +913,7 @@ mod peak_detect {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
             basic: Default::default(),
         });
@@ -1116,6 +1124,7 @@ mod bench {
                 fixed_ti: None,
                 nominal_ti: None,
                 hw_avg: false,
+                own_average: None,
                 hw_peak: None,
                 basic: Default::default(),
             });

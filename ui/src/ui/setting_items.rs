@@ -141,10 +141,22 @@ impl Ui {
     }
 
     pub(super) fn setting_options(&self, it: Item) -> Option<Vec<String>> {
+        #[cfg(oos_board = "mho")]
+        if it == Item::AcqAvg && self.src.is_hw() && crate::board::mho::own_seeded() {
+            return Some(crate::board::mho::OWN_AVERAGES.into_iter().map(|n| n.to_string()).collect());
+        }
         row(it).map(|(s, _)| s.options())
     }
 
     pub(super) fn setting_adjust(&mut self, it: Item, d: i32) -> bool {
+        #[cfg(oos_board = "mho")]
+        if it == Item::AcqAvg && self.src.is_hw() && crate::board::mho::own_seeded() {
+            let counts = crate::board::mho::OWN_AVERAGES;
+            let i = counts.partition_point(|&n| n <= self.m.avg_count).saturating_sub(1);
+            self.m.avg_count = counts[i.saturating_add_signed(d as isize).min(counts.len() - 1)];
+            self.settings_changed();
+            return true;
+        }
         let Some((s, n)) = row(it) else { return false };
         let before = (s.get)(&self.m, n);
         let bode_mode = self.m.bode_mode;

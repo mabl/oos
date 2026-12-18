@@ -296,6 +296,7 @@ pub struct Frame {
     /// the points are min/max pairs (FPGA compression, roll): never sinc-interpolate them
     pub envelope: bool,
     /// Peak provenance of the own FPGA acquisition, independent of the current menu selection.
+    /// `None` leaves software Peak and HighRes processing to the UI.
     pub hw_peak: Option<bool>,
     /// scan mode: the points are the screen from left to right (the sweep writes over the previous one)
     pub scan: bool,
@@ -327,6 +328,8 @@ pub struct Frame {
     pub nominal_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
+    /// MHO900 own-path Average: requested count and clear generation, not a contributor count.
+    pub own_average: Option<(u32, u64)>,
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
     /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
     pub reread: bool,
@@ -361,9 +364,7 @@ impl Frame {
     pub fn capture_stamp(&self) -> u64 {
         self.captured.unwrap_or(self.stamp)
     }
-}
 
-impl Frame {
     /// A reduced screen transfer on a nominal grid, not the native acquisition samples.
     pub fn screen_processed(&self) -> bool {
         self.nominal_ti.is_some() && self.dt * self.acq.0 > 1.5

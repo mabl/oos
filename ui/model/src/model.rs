@@ -309,6 +309,8 @@ pub struct Model {
     pub run: RunState,
     pub status: TrigStatus,
     pub acq: AcqMode,
+    /// MHO900 own-path FPGA HighRes selector (6 by default, or 8).
+    pub mho_hires_eight: bool,
     /// the offsets of the interleaved ADC cores taken off in software (`board::dho::cores`; Acquire > ADC cores)
     pub cores: bool,
     pub avg_count: u32,

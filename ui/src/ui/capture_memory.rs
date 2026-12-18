@@ -72,6 +72,7 @@ fn acquire_demo(job: DemoJob) -> DemoResult {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
         });
         let window = job.model.time_per_div() as f64 * HDIV as f64;
@@ -309,6 +310,7 @@ mod tests {
             fixed_ti: None,
             nominal_ti: None,
             hw_avg: false,
+            own_average: None,
             hw_peak: None,
         });
         ui.last[0] = Some(crate::wave::to_record(&frame, &ui.m, 3600, 1e-6, -0.5e-6));

@@ -132,6 +132,7 @@ fn previous_frame() -> Frame {
         fixed_ti: Some(99.0),
         nominal_ti: Some(-99.5),
         hw_avg: true,
+        own_average: Some((16, 99)),
         reread: true,
         origin: Some(99),
         drawn: true,
@@ -162,6 +163,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
         fixed_ti,
         nominal_ti,
         hw_avg,
+        own_average,
         reread,
         origin,
         drawn,
@@ -177,6 +179,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
     assert_eq!(*fixed_ti, None);
     assert_eq!(*nominal_ti, None);
     assert_eq!(*hw_peak, None);
+    assert_eq!(*own_average, None);
     assert_eq!(*origin, None);
     assert!(*full_rate, "read at the full rate of its channel set");
     for c in 0..NCH {

@@ -733,6 +733,13 @@ impl Scpi {
         Some(None)
     }
 
+    /// A command the present state does not take (`-221`), with why.
+    #[cfg(oos_board = "mho")]
+    fn conflict(&mut self, why: &str) -> Option<Option<Vec<u8>>> {
+        self.push_err(format!("-221,\"Settings conflict\" {}", why));
+        Some(None)
+    }
+
     /// The commands that set or read the model alone: `:RUN`, `:STOP`, `:SINGle`, the channels, the trigger and the
     /// acquisition. None when `nodes` is none of them (the next branch of `exec_cmd` gets it), else its answer; a
     /// value a known header does not take is `refused`, never None.
@@ -973,6 +980,43 @@ impl Scpi {
         arg: &str,
     ) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
+        // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the
+        // own path (the demo, a replay) and outside High res
+        #[cfg(oos_board = "mho")]
+        if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "HRESolution") && kw(nodes[2], "PROFile") {
+            if !(src.is_hw() && crate::board::mho::own_seeded()) {
+                return self.conflict("High res profiles are taken on the MHO900 own path only");
+            }
+            if m.acq != crate::model::AcqMode::HiRes {
+                return self.conflict("Select High res on the MHO900 own path first");
+            }
+            if query {
+                return Some(t(if m.mho_hires_eight { "8" } else { "6" }));
+            }
+            match arg.trim() {
+                "6" => m.mho_hires_eight = false,
+                "8" => m.mho_hires_eight = true,
+                _ => return self.refused(arg),
+            }
+            return Some(None);
+        }
+        #[cfg(oos_board = "mho")]
+        if kw(n0, "ACQuire") && !query && src.is_hw() && crate::board::mho::own_seeded() {
+            if nodes.len() == 2 && kw(nodes[1], "AVERages") {
+                match arg.trim().parse::<u32>() {
+                    Ok(n) if crate::board::mho::OWN_AVERAGES.contains(&n) => m.avg_count = n,
+                    _ => return self.refused(arg),
+                }
+                return Some(None);
+            }
+            if nodes.len() == 3 && kw(nodes[1], "AVERages") && kw(nodes[2], "HARDware") {
+                if parse_bool(arg) != Some(true) {
+                    return self.refused("FPGA Average cannot be disabled on the MHO900 own path");
+                }
+                m.avg_hw = true;
+                return Some(None);
+            }
+        }
         if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "ULTRa") && kw(nodes[2], "MAXFrame") {
             if query {
                 return Some(t(&m.segments.to_string()));

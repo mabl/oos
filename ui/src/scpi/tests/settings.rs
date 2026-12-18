@@ -8,6 +8,23 @@
 use super::*;
 use crate::settings::testkit::{changed, instances, GROUPS};
 
+// Break it catches: the MHO900's High res profile off its own path answered as an undefined header (-113) or taken,
+// instead of the settings conflict of a defined command in a state that does not take it; the DHO800/DHO900, which
+// has no such command, answering anything but -113.
+#[test]
+fn the_high_res_profile_off_the_own_path_is_a_settings_conflict() {
+    let (mut s, mut ui, cv) = session();
+    let want = if cfg!(oos_board = "mho") { "-221,\"Settings conflict\"" } else { "-113,\"Undefined header\"" };
+    for cmd in [":ACQuire:HRESolution:PROFile?", ":ACQuire:HRESolution:PROFile 8"] {
+        // a query answers with its error, which is also queued; a command only queues it
+        let r = line(&mut s, &mut ui, &cv, cmd);
+        assert!(r.is_empty() || r.starts_with(want), "{cmd}: {r}");
+        let e = line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?");
+        assert!(e.starts_with(want), "{cmd}: {e}");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"", "{cmd}: one error");
+    }
+}
+
 #[test]
 fn digital_trigger_source_queries_preserve_identity_and_secondary_channel() {
     let (mut s, mut ui, cv) = session();

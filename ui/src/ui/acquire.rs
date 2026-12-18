@@ -768,7 +768,8 @@ impl Ui {
         let t0 = std::time::Instant::now();
         // read before the merge: a batch fed later was not there when the step looked
         take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
-        let frames = self.src.drain_newest();
+        let mut frames = self.src.drain_newest();
+        self.drop_stale_own_average(&mut frames);
         // the newest raw deep record, also of a frame the workers draw (its readers are the screen's)
         let average = self.m.acq == AcqMode::Average;
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
@@ -1115,6 +1116,9 @@ impl Ui {
         } else if self.m.trig_mode == TrigMode::Single && !self.last[0].as_ref().is_some_and(|r| r.partial) {
             self.scpi_finish_operation(OperationToken::Single(self.ops.single));
             self.m.run = RunState::Stop;
+            if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.own_average.is_some()) {
+                self.toast("Average Single: first readable record; contributor count not reported");
+            }
             return true;
         }
         false
@@ -1156,6 +1160,12 @@ impl Ui {
             return;
         }
         if hw_avg {
+            if rec.raw.as_ref().is_some_and(|r| r.frame.own_average.is_some()) {
+                // This hardware tells us the mode, not the number of contributors.
+                self.seen.avg = (HeldView::none(), 0);
+                self.seen.avg_native = 0;
+                return;
+            }
             // a whole average: a frame of the software average after it (a switch to it) is blended at 1/count
             self.seen.avg = (HeldView::of(&self.m), self.m.avg_count.max(1));
             self.seen.avg_native = self.m.avg_count.max(1);
@@ -1547,6 +1557,26 @@ impl Ui {
             && m.z_src.is_none()
             && (!m.zones.iter().any(|z| z.usable()) || self.zone_hw_active())
             && board().slow_mode(m) == crate::board::Slow::Off
+    }
+
+    /// On the MHO's own path, the frames of an FPGA Average the screen no longer asks for (`wave::current_own_average`:
+    /// another count, a Clear, or a mode other than Average) leave as soon as they are taken from the queue, before
+    /// any use of them: the zoom's drawing, the raw record, the batch's drawing, the Average and the step's counts.
+    /// Counted as left out for an obsolete view (`Source::mho_exclude`), but a frame read again or one the deposit
+    /// workers count with their batch (`Frame::queue_counts`). Other paths and boards are unchanged.
+    fn drop_stale_own_average(&self, frames: &mut Vec<crate::board::Frame>) {
+        #[cfg(oos_board = "mho")]
+        if self.src.mho_own() {
+            let mut left_out = 0;
+            frames.retain(|f| {
+                let current = crate::wave::current_own_average(&self.m, f);
+                left_out += u64::from(!current && f.queue_counts());
+                current
+            });
+            self.src.mho_exclude(left_out);
+        }
+        #[cfg(not(oos_board = "mho"))]
+        let _ = frames;
     }
 
     /// The queued frames the screen draws or folds itself: those the deposit workers draw with their batch

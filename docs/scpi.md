@@ -189,6 +189,11 @@ a command does not take is refused with `-224`. The memory depth
 | `:ACQuire:MDEPth:AUTO[?]` | `EXTended`, `SCReen` | `auto_depth` | Auto memory | The record of Auto memory depth on the hardware (docs/adr/code/0104). Extended (the default): the record the time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu offers it with a hardware source while Memory is Auto, on a board whose Auto record takes it (the MHO900's does not). Not yet verified on the unit. |
 <!-- settings:acquisition:end -->
 
+On the MHO900 own acquisition path only, `:ACQuire:HRESolution:PROFile[?]` selects or queries filter profile
+6 or 8 while in High res mode. The choice is session-only and defaults to 6. These numbers select filter designs,
+not ADC bit counts. Off the own path (the demo, a replay) or outside High res, the command and its query answer
+`-221,"Settings conflict"`; a profile other than 6 or 8 is `-224`. The DHO800/DHO900 has no such command (`-113`).
+
 ## Waveform transfer
 
 | Command | Meaning |
