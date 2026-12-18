@@ -114,6 +114,14 @@ fn source(args: &[String]) -> Source {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "linux", oos_board = "mho"))]
+    if args.get(1).is_some_and(|a| a == "--publish-mho-start-inputs") {
+        if let Err(e) = publish_mho_start_inputs() {
+            eprintln!("oos-ui: could not publish the restored input selection: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--fpga-dry") {
         // print the register writes of the live source (no hardware access)
         use board::Board;
@@ -792,25 +800,74 @@ fn power_on_picture(ui: &mut Ui, disp: &mut drm::Display, start_up: Option<&str>
 /// The settings of the last run in this boot, those of the scope itself and the SSH folder.
 #[cfg(target_os = "linux")]
 fn restore_settings(ui: &mut Ui, safe: bool) {
-    // settings survive a restart of oos-ui within one boot (rcS restarts it on the hardware after the cold boot)
-    let setup_path = std::path::Path::new(SETUP_FILE);
     if safe {
         ui::startup_store::safe_start(ui);
-    } else if let Ok(t) = std::fs::read_to_string(setup_path) {
-        // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
-        let (m, bad) = store::parse_setup_lenient(&t);
-        for e in &bad {
-            eprintln!("oos-ui: {}: left out: {}", SETUP_FILE, e);
-        }
-        ui.m = m;
-        ui.sync_full();
-        eprintln!("oos-ui: settings restored from {}", SETUP_FILE);
+    } else {
+        restore_setup(ui);
     }
     // settings of the scope itself: NTP, time zone, Ethernet (/oos/system.conf)
     ui.load_system(sysconf::default_path());
     ui.set_ssh_dir(ssh::dir());
     if ssh::dev_access() {
         ui.set_ssh_dev(ssh::IMAGE_KEYS_DIR.into());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_setup(ui: &mut Ui) {
+    // settings survive a restart of oos-ui within one boot (rcS restarts it on the hardware after the cold boot)
+    let setup_path = std::path::Path::new(SETUP_FILE);
+    let restored = match std::fs::read_to_string(setup_path) {
+        Ok(t) => {
+            // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
+            let (m, bad) = store::parse_setup_lenient(&t);
+            for e in &bad {
+                eprintln!("oos-ui: {}: left out: {}", SETUP_FILE, e);
+            }
+            ui.m = m;
+            ui.sync_full();
+            eprintln!("oos-ui: settings restored from {}", SETUP_FILE);
+            Ok(Some(&ui.m))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    #[cfg(all(target_os = "linux", oos_board = "mho"))]
+    if let Err(e) = write_mho_start_inputs(restored.ok().and_then(mho_start_inputs)) {
+        eprintln!("oos-ui: could not publish the restored input selection: {e}");
+    }
+    #[cfg(not(oos_board = "mho"))]
+    let _ = restored;
+}
+
+#[cfg(all(target_os = "linux", oos_board = "mho"))]
+fn publish_mho_start_inputs() -> std::io::Result<()> {
+    let m = match std::fs::read_to_string(SETUP_FILE) {
+        Ok(text) => Some(store::parse_setup_lenient(&text).0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write_mho_start_inputs(mho_start_inputs(m.as_ref()))
+}
+
+#[cfg(all(target_os = "linux", oos_board = "mho"))]
+fn write_mho_start_inputs(selection: Option<oos_hal::mho::first_frame::AcquisitionShape>) -> std::io::Result<()> {
+    use oos_hal::mho::start_inputs;
+    // An unrealizable restored setup must not be mistaken for no saved setup.
+    let text = selection.map_or_else(|| "none\n".into(), start_inputs::text);
+    oos_hal::fsutil::write_atomic(std::path::Path::new(start_inputs::PATH), text.as_bytes(), &Default::default())
+}
+
+#[cfg(all(target_os = "linux", oos_board = "mho"))]
+fn mho_start_inputs(m: Option<&model::Model>) -> Option<oos_hal::mho::first_frame::AcquisitionShape> {
+    use oos_hal::mho::{first_frame::AcquisitionShape, first_frame::AnalogChannel, start_inputs};
+    match m {
+        None => Some(start_inputs::FALLBACK),
+        Some(m) if m.trig_ref.is_none() && m.trig_la.is_none() => {
+            let mask = m.ch.iter().enumerate().fold(0, |mask, (i, ch)| mask | (u32::from(ch.on) << i));
+            AnalogChannel::from_index(m.trig_src).ok().and_then(|source| AcquisitionShape::from_mask(mask, source).ok())
+        }
+        Some(_) => None,
     }
 }
 
@@ -1887,6 +1944,25 @@ mod tests {
         assert!(!hislip_again(&mut h, true, false, port) && h.port().is_none(), "switch off: stays closed");
         assert!(hislip_again(&mut h, true, true, port) && h.port() == Some(port));
         assert!(!hislip_again(&mut h, false, false, port), "up already");
+    }
+
+    #[cfg(all(target_os = "linux", oos_board = "mho"))]
+    #[test]
+    fn mho_start_selects_inputs_and_source_as_restored_by_the_screen() {
+        use oos_hal::mho::start_inputs::{text, FALLBACK};
+        assert_eq!(mho_start_inputs(None), Some(FALLBACK));
+        let (mut m, bad) =
+            store::parse_setup_lenient("ch1.on = false\nch2.on = false\nch3.on = false\nch4.on = true\ntrig_src = 3\n");
+        assert!(bad.is_empty());
+        assert_eq!(mho_start_inputs(Some(&m)).map(text).as_deref(), Some("4 4\n"));
+        m.ch[0].on = true;
+        assert_eq!(mho_start_inputs(Some(&m)), None, "no multi-input shape is admitted");
+        m.ch[0].on = false;
+        m.ch[3].on = false;
+        assert_eq!(mho_start_inputs(Some(&m)), None);
+        m.ch[3].on = true;
+        m.trig_la = Some(0);
+        assert_eq!(mho_start_inputs(Some(&m)), None);
     }
 
     #[test]

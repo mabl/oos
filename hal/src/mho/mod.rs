@@ -52,5 +52,6 @@ pub mod horizontal;
 pub mod lmk04826;
 pub mod lock;
 pub mod range;
+pub mod start_inputs;
 pub mod target;
 pub mod vertical;

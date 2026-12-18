@@ -150,7 +150,7 @@ pub(super) fn run(args: &[String]) -> i32 {
     // the board's lock before the first line is requested (the straps), held for the run
     let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
     if args.iter().any(|a| a == "--power-off") {
-        return power_off(args, || super::forget_handover("RESULT: refused"), supplies_off);
+        return power_off(args, || handover::remove(Path::new(handover::STATE)), supplies_off);
     }
     let inputs = match inputs(args, settings, h) {
         Ok(i) => i,
@@ -211,26 +211,23 @@ fn supplies_off() -> Result<String, String> {
 /// `--power-off` (with the lock held): the ADCs' and front ends' supplies switched off, for `oos-mho-live` after a
 /// start that ended without a RESULT line (the process died): nothing else is written, no acquisition is stopped (the
 /// shadows a stop is composed from died with the start). Without `--yes` it says what it would do. With it, after the
-/// hand-over is deleted (`forget`), it switches (`off`) and exits 0 only when every supply switched off, else 1 with
-/// the reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
-fn power_off(args: &[String], forget: impl FnOnce() -> bool, off: impl FnOnce() -> Result<String, String>) -> i32 {
+/// hand-over removal is attempted (`forget`), it switches (`off`) even if removal failed. It exits 0 only when the
+/// hand-over is gone and every supply switched off, else 1 with the
+/// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
+fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: impl FnOnce() -> Result<String, String>) -> i32 {
     if !args.iter().any(|a| a == "--yes") {
         println!("mho-start --own --power-off: switches the ADCs' and front ends' supplies off; run again with --yes");
         return 0;
     }
-    if !forget() {
-        return 2;
+    let forgotten = forget();
+    let off = off();
+    let ok = forgotten.is_ok() && off.is_ok();
+    let said = off.unwrap_or_else(|e| e);
+    match forgotten {
+        Ok(()) => println!("RESULT: the own start's supplies: {}", said),
+        Err(e) => println!("RESULT: the own start's supplies: {}; earlier hand-over could not be removed: {}; power the unit off", said, e),
     }
-    match off() {
-        Ok(said) => {
-            println!("RESULT: the own start's supplies: {}", said);
-            0
-        }
-        Err(e) => {
-            println!("RESULT: the own start's supplies: {}", e);
-            1
-        }
-    }
+    if ok { 0 } else { 1 }
 }
 
 /// The inputs from the options and the unit, each checked, with the checked offset and level `settings` and the
@@ -415,7 +412,7 @@ fn wait_zone() -> Result<String, String> {
     let dir = Path::new("/sys/class/thermal");
     let t = Instant::now();
     loop {
-        let (name, z) = board::fan_zone(dir);
+        let (name, z) = board::fan_zone(dir, board::fpga_zone_described());
         let reading = matches!(z, board::FpgaZone::Reading { .. });
         if reading || t.elapsed() >= Duration::from_millis(ZONE_LIMIT_MS) {
             return board::check_zone(name, &z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
@@ -429,7 +426,7 @@ mod tests {
     use super::*;
 
     // Break it catches: `--power-off --yes` exiting 0 when a supply write failed, or 1 when both switched; a switch
-    // without `--yes` or after the hand-over could not be deleted.
+    // without `--yes`, or failing to switch supplies off after the hand-over could not be deleted.
     #[test]
     fn the_power_off_fails_when_a_supply_did_not_switch() {
         let yes = ["--power-off".to_string(), "--yes".to_string()];
@@ -437,7 +434,7 @@ mod tests {
             let tried = std::cell::RefCell::new(Vec::new());
             let code = power_off(
                 args,
-                || forget,
+                || if forget { Ok(()) } else { Err("remove failed".into()) },
                 || {
                     b::power_down(
                         &mut |n, _| {
@@ -457,9 +454,9 @@ mod tests {
         let both = "afe_power adc_power".to_string();
         assert_eq!(run(&yes, true, None), (0, both.clone()));
         assert_eq!(run(&yes, true, Some(b::line::ADC_POWER)), (1, both.clone()), "the second line failing");
-        assert_eq!(run(&yes, true, Some(b::line::AFE_POWER)), (1, both), "the first line failing");
+        assert_eq!(run(&yes, true, Some(b::line::AFE_POWER)), (1, both.clone()), "the first line failing");
         assert_eq!(run(&yes[..1], true, None), (0, String::new()), "without --yes nothing is switched");
-        assert_eq!(run(&yes, false, None), (2, String::new()), "a hand-over that stays: nothing is switched");
+        assert_eq!(run(&yes, false, None), (1, both), "a hand-over that stays: both supplies still switched off");
     }
 
     // Break it catches: a value in other units than whole millivolts taken, the defaults not 0 and AUTO, a setting

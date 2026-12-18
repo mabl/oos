@@ -33,6 +33,7 @@ perst_low() {
 }
 case "$1" in
 has-hardware) hw;;
+live-at-boot) exit 1;; # DHO acquisition uses bring-up, not the separate MHO live start.
 has-kexec-quiesce) exit 0;;
 early) hw || exit 0; exec /bin/oos-fpgad fpga-boot --progress "$2";;
 ethernet)

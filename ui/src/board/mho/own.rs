@@ -498,7 +498,7 @@ fn zone_watch() -> impl FnMut() -> Result<(), String> {
             return Ok(());
         }
         last = Some(std::time::Instant::now());
-        let (name, z) = board::fan_zone(std::path::Path::new("/sys/class/thermal"));
+        let (name, z) = board::fan_zone(std::path::Path::new("/sys/class/thermal"), board::fpga_zone_described());
         board::check_zone(name, &z).map(drop)
     }
 }
