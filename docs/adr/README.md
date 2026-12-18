@@ -51,6 +51,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0025](system/0025-remote-services-are-bench-lan-services.md) | system | Remote services are unauthenticated bench-LAN services, each with a switch, limited by `net.allow` | accepted, amended by ADR 0054 and ADR 0089 |
 | [0026](process/0026-contributions-are-signed-off-and-hold-no-vendor-material.md) | process | A contribution is signed off, holds no vendor material and enters main as reviewed commits | accepted, amended by ADR 0030 |
 | [0027](system/0027-newer-wlan-drivers-as-backported-modules.md) | system | A WLAN driver of a newer kernel comes as a module beside 6.12, with a patch of its own | accepted |
+| [0028](system/0028-mho900-platform-port-without-acquisition.md) | system | The MHO900 gets OOS's platform first, with no acquisition, as a board chosen at build time | superseded by ADR 0082 |
 | [0029](code/0029-batch-is-the-default-draw-path.md) | code | Batch is the default draw path | superseded by ADR 0059 |
 | [0030](process/0030-independent-reimplementation-from-black-box-descriptions.md) | process | OOS is an independent reimplementation: the tree holds black-box descriptions and code written to them | accepted |
 | [0031](process/0031-every-change-enters-main-through-a-pull-request.md) | process | Every change enters main through a pull request, the maintainer's too; decision records are decided there | accepted |
@@ -140,6 +141,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0124](code/0124-a-failed-gpu-helper-is-restarted-up-to-three-times.md) | code | A failed GPU helper is restarted up to three times, and the frame loop never waits for its end | proposed |
 | [0125](process/0125-work-flows-from-discussion-to-issue-to-pull-request-to-release.md) | process | Work flows from a discussion to an issue, a pull request, main and a release, and each place has one job | accepted |
 | [0126](system/0126-the-data-area-repairs-the-leftovers-of-a-cut-by-itself.md) | system | The data area repairs the leftovers of a cut by itself, and nothing else | proposed |
+| [9001](hardware/9001-the-mho900-acquires-only-through-oos-s-own-start.md) | hardware | The MHO900 acquires only through OOS's own start, from OOS's own source | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

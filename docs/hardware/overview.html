@@ -30,7 +30,7 @@ svg text{font-family:inherit}
 <body><main>
 <h1>How the scope works</h1>
 <p class="lead text">A map of the Rigol DHO800/DHO900 hardware: what the parts are, how a signal travels through them, and how the logic analyser and the generator fit in.</p>
-<nav><a href="#big">The big picture</a><a href="#analog">Analog channel</a><a href="#acq">Acquisition</a><a href="#trig">Trigger</a><a href="#la">Logic analyser</a><a href="#afg">Generator</a><a href="#clk">Clocks</a><a href="#start">Start-up</a><a href="#buses">Who talks to whom</a><a href="#models">Models</a><a href="#status">How sure is this</a></nav>
+<nav><a href="#big">The big picture</a><a href="#analog">Analog channel</a><a href="#acq">Acquisition</a><a href="#trig">Trigger</a><a href="#la">Logic analyser</a><a href="#afg">Generator</a><a href="#clk">Clocks</a><a href="#start">Start-up</a><a href="#buses">Who talks to whom</a><a href="#models">Models</a><a href="#mho">MHO900</a><a href="#status">How sure is this</a></nav>
 
 <h2 id="big">The big picture</h2>
 <div class="text"><p>The scope is built around two chips. An <b>FPGA</b> handles everything that has to happen at sample speed: it takes the ADC data, watches for the trigger, fills the memory and runs the generator. An <b>RK3399 processor</b>, six cores and about 4 GB of memory, the same class of chip as in a tablet, runs Linux with the screen, the keys, the network and the mathematics.</p>
@@ -104,12 +104,25 @@ candidate speed and width pending hardware verification</td><td>RK3399, FPGA</td
 <tr><td>Generator</td><td>no</td><td>no</td><td>yes</td></tr>
 <tr><td>EXT trigger input</td><td>DHO802, DHO812</td><td>no</td><td>no</td></tr></table>
 
+<h2 id="mho">The MHO900: same main board, other acquisition board</h2>
+<div class="text"><p>The MHO900 (MHO934, MHO954, MHO984, MHO98) has the DHO's main board: the same RK3399, memory, screen, touch, network and SD card. Its acquisition board is another one: a <b>Kintex-7 FPGA</b> that the processor loads at every start, <b>two ADCs</b> interleaved to 4 GSa/s behind a JESD204 link, a <b>LMK04821</b> clock and other front ends. OOS runs its platform on it without acquisition (<a href="https://github.com/dekajoule/oos/blob/main/docs/mho.md">mho.md</a>). The board interface is in <a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/mho-acquisition.md">mho-acquisition.md</a>; none of it has run under OOS.</p>
+<p>The way to the samples is the DHO's: the registers through the same XDMA window, the samples through the same read-out stream, the same run, record and play registers, and the same sample words, 7500 codes per division around 32768. So once the board delivers frames, the screen, the decoders and all measurements of OOS work on it unchanged; they compute from volts and do not know the board.</p></div>
+<table><tr><th></th><th>DHO800 / DHO900</th><th>MHO900</th></tr>
+<tr><td>FPGA</td><td>Zynq XC7Z015, starts from its own flash</td><td>Kintex-7, bitstream loaded by the processor over SPI and GPIOs, image chosen by the board's hardware code</td></tr>
+<tr><td>ADC</td><td>one RT8847IQ, 1.25 GSa/s, lanes aligned by the FPGA</td><td>two ADCs, 4 GSa/s, JESD204; their registers through an SPI bridge at 0x3000</td></tr>
+<tr><td>Sample clock</td><td>LMX2582</td><td>LMK04821 on a GPIO 3-wire bus</td></tr>
+<tr><td>Register window</td><td>XDMA bypass, 32 KiB</td><td>XDMA bypass, 16 MiB; new blocks for Bode (0x5000), JESD204 (0x20000) and the mask unit (0x6100, on the DHO at 0x1184)</td></tr>
+<tr><td>Run, record, play, status</td><td colspan="2">the same registers and bits (0x4004 to 0x4034)</td></tr>
+<tr><td>Read-out and sample format</td><td colspan="2">the same: 16-bit words, 7500 codes per division, channels interleaved in the same order</td></tr>
+<tr><td>Measurements</td><td colspan="2">computed by the processor from the decoded samples, on the screen record or the full record</td></tr></table>
+
 <h2 id="status">How sure is this</h2>
 <div class="text"><p>This page summarises the documents in <a href="https://github.com/dekajoule/oos/blob/main/docs/README.md">docs/</a>, which say for each statement how it is known. In short:</p></div>
 <table><tr><th>Part</th><th>State</th></tr>
 <tr><td>Start-up, analog acquisition, trigger, roll and scan, generator sine</td><td><span class="tag ok">seen on a DHO924S</span></td></tr>
 <tr><td>LA word format and rate</td><td><span class="tag ok">seen on a DHO924S</span> under the stock system</td></tr>
 <tr><td>LA under OOS, generator modulation and noise</td><td><span class="tag host">tests on the host only</span></td></tr>
+<tr><td>MHO900 acquisition board</td><td><span class="tag host">interface described; untested in OOS</span></td></tr>
 <tr><td>All other models</td><td><span class="tag host">never run</span></td></tr></table>
 <div class="text"><p>OOS is an independent reimplementation: the documents are black-box descriptions of the scope, by what goes in and comes out at its interfaces, and the code is written to them (<a href="https://github.com/dekajoule/oos/blob/main/docs/adr/process/0030-independent-reimplementation-from-black-box-descriptions.md">ADR 0030</a>). All of this is known from the software side: the device tree, the registers and how the hardware answers. The part numbers of the ADC and the front ends come from there too and have not yet been read off the chips. The inside of the front ends and of the generator output stage is drawn only as far as the software can see it.</p></div>
 </main></body></html>
