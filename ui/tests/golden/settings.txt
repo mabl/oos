@@ -1767,6 +1767,62 @@ scpi :TRIGger:NREJect "ON" -> query: 1; errors: none
 scpi :TRIGger:NREJect "on" -> query: 1; errors: none
 scpi :TRIGger:NREJect "x" -> query: 0; errors: -224,"Illegal parameter value" x
 scpi :TRIGger:NREJect default -> query: 0; errors: none
+scpi :TRIGger:PULSe:LEVel "" -> query: 1.650000E+00; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:LEVel "-0.15" -> query: -1.500000E-01; errors: none
+scpi :TRIGger:PULSe:LEVel "-1" -> query: -1.000000E+00; errors: none
+scpi :TRIGger:PULSe:LEVel "0.15" -> query: 1.500000E-01; errors: none
+scpi :TRIGger:PULSe:LEVel "1e9" -> query: 1.000000E+09; errors: none
+scpi :TRIGger:PULSe:LEVel "x" -> query: 1.650000E+00; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:LEVel default -> query: 1.650000E+00; errors: none
+scpi :TRIGger:PULSe:POLarity "" -> query: POS; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:POLarity "-1" -> query: POS; errors: -224,"Illegal parameter value" -1
+scpi :TRIGger:PULSe:POLarity "1e9" -> query: POS; errors: -224,"Illegal parameter value" 1e9
+scpi :TRIGger:PULSe:POLarity "NEGative" -> query: NEG; errors: none
+scpi :TRIGger:PULSe:POLarity "POSitive" -> query: POS; errors: none
+scpi :TRIGger:PULSe:POLarity "x" -> query: POS; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:POLarity default -> query: POS; errors: none
+scpi :TRIGger:PULSe:SOURce "" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce "-1" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce "1e9" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce "CHAN1" -> query: CHAN1; errors: none
+scpi :TRIGger:PULSe:SOURce "CHAN2" -> query: CHAN2; errors: none
+scpi :TRIGger:PULSe:SOURce "CHAN4" -> query: CHAN4; errors: none
+scpi :TRIGger:PULSe:SOURce "CHAN5" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce "R1" -> query: CHAN4; errors: -224,"Trigger source is unavailable"
+scpi :TRIGger:PULSe:SOURce "R10" -> query: CHAN4; errors: -224,"Trigger source is unavailable"
+scpi :TRIGger:PULSe:SOURce "R11" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce "x" -> query: CHAN4; errors: -224,"Invalid trigger source"
+scpi :TRIGger:PULSe:SOURce default -> query: CHAN4; errors: none
+scpi :TRIGger:PULSe:WHEN "" -> query: LESS; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:WHEN "-1" -> query: LESS; errors: -224,"Illegal parameter value" -1
+scpi :TRIGger:PULSe:WHEN "1e9" -> query: LESS; errors: -224,"Illegal parameter value" 1e9
+scpi :TRIGger:PULSe:WHEN "GLESs" -> query: GLES; errors: none
+scpi :TRIGger:PULSe:WHEN "GREater" -> query: GRE; errors: none
+scpi :TRIGger:PULSe:WHEN "LESS" -> query: LESS; errors: none
+scpi :TRIGger:PULSe:WHEN "x" -> query: LESS; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:WHEN default -> query: LESS; errors: none
+scpi :TRIGger:PULSe:WIDTh "" -> query: 3.000000E-05; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:WIDTh "-1" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" -1
+scpi :TRIGger:PULSe:WIDTh "0" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" 0
+scpi :TRIGger:PULSe:WIDTh "0.0004" -> query: 4.000000E-04; errors: none
+scpi :TRIGger:PULSe:WIDTh "10" -> query: 1.000000E+01; errors: none
+scpi :TRIGger:PULSe:WIDTh "11" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" 11
+scpi :TRIGger:PULSe:WIDTh "1e-9" -> query: 1.000000E-09; errors: none
+scpi :TRIGger:PULSe:WIDTh "1e9" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" 1e9
+scpi :TRIGger:PULSe:WIDTh "x" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:WIDTh default -> query: 3.000000E-05; errors: none
+scpi :TRIGger:PULSe:WLOWer "" -> query: 4.000000E-05; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:WLOWer "-1" -> query: 4.000000E-05; errors: -224,"Illegal parameter value" -1
+scpi :TRIGger:PULSe:WLOWer "0.00045" -> query: 4.500000E-04; errors: none
+scpi :TRIGger:PULSe:WLOWer "1e9" -> query: 4.000000E-05; errors: -224,"Illegal parameter value" 1e9
+scpi :TRIGger:PULSe:WLOWer "x" -> query: 4.000000E-05; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:WLOWer default -> query: 4.000000E-05; errors: none
+scpi :TRIGger:PULSe:WUPPer "" -> query: 3.000000E-05; errors: -224,"Illegal parameter value"
+scpi :TRIGger:PULSe:WUPPer "-1" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" -1
+scpi :TRIGger:PULSe:WUPPer "0.00055" -> query: 5.500000E-04; errors: none
+scpi :TRIGger:PULSe:WUPPer "1e9" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" 1e9
+scpi :TRIGger:PULSe:WUPPer "x" -> query: 3.000000E-05; errors: -224,"Illegal parameter value" x
+scpi :TRIGger:PULSe:WUPPer default -> query: 3.000000E-05; errors: none
 scpi :TRIGger:RUNT:LOWer "" -> query: 5.000000E-01; errors: -224,"Invalid runt threshold"
 scpi :TRIGger:RUNT:LOWer "-1" -> query: -1.000000E+00; errors: none
 scpi :TRIGger:RUNT:LOWer "0.2" -> query: 2.000000E-01; errors: none

@@ -302,6 +302,10 @@ impl Scpi {
         // a silent physical-channel alias inside Model::trigger().
         if nodes.first().is_some_and(|node| kw(node, "TRIGger")) {
             let last = nodes.last().copied().unwrap_or("");
+            if nodes.len() == 3 && kw(nodes[1], "PULSe") && !query && ui.m.trig_type != TrigType::Pulse {
+                self.push_err("-221,\"Select Pulse before setting its trigger controls\"".into());
+                return Some(None);
+            }
             let (leaf, source_number) = suffix(last);
             if (nodes.len() == 2 || nodes.len() == 3) && kw(leaf, "SOURce") {
                 let secondary = source_number == Some(2);
@@ -911,6 +915,9 @@ impl Scpi {
         }
         if kw(n0, "TRIGger") {
             let last = *nodes.last()?;
+            if nodes.len() == 3 && kw(nodes[1], "PULSe") {
+                return self.pulse_cmd(m, last, query, arg);
+            }
             if nodes.len() == 2 && kw(last, "STATus") {
                 let s = match (m.run, m.status) {
                     (RunState::Stop, _) => "STOP",
@@ -968,6 +975,67 @@ impl Scpi {
             return None;
         }
         self.acquire_cmd(m, src, nodes, query, arg)
+    }
+
+    fn pulse_cmd(&mut self, m: &mut Model, leaf: &str, query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+        if kw(leaf, "LEVel") {
+            if query {
+                return Some(t(&e(m.trig_level as f64)));
+            }
+            let Some(v) = num(arg) else { return self.refused(arg) };
+            m.trig_level = v;
+        } else if kw(leaf, "POLarity") {
+            if query {
+                return Some(t(if m.trig_pol == Pol::Pos { "POS" } else { "NEG" }));
+            }
+            m.trig_pol = if kw(arg, "POSitive") {
+                Pol::Pos
+            } else if kw(arg, "NEGative") {
+                Pol::Neg
+            } else {
+                return self.refused(arg);
+            };
+        } else if kw(leaf, "WHEN") {
+            const CONDITIONS: [(WhenKind, &str, &str); 3] =
+                [(WhenKind::Gt, "GREater", "GRE"), (WhenKind::Lt, "LESS", "LESS"), (WhenKind::In, "GLESs", "GLES")];
+            if query {
+                return Some(t(CONDITIONS.iter().find(|c| c.0 == m.trig_when).map_or("OFF", |c| c.2)));
+            }
+            let Some(row) = CONDITIONS.iter().find(|c| kw(arg, c.1)) else { return self.refused(arg) };
+            if (m.trig_when == WhenKind::Lt) != (row.0 == WhenKind::Lt) {
+                // OOS's single-width menu always edits t1; keep both physical limits on a condition change.
+                std::mem::swap(&mut m.trig_t1, &mut m.trig_t2);
+            }
+            m.trig_when = row.0;
+        } else {
+            let less = m.trig_when == WhenKind::Lt;
+            let bound = if kw(leaf, "WIDTh") {
+                if m.trig_when == WhenKind::In {
+                    return self.refused(arg);
+                }
+                &mut m.trig_t1
+            } else if kw(leaf, "WLOWer") {
+                if less {
+                    &mut m.trig_t2
+                } else {
+                    &mut m.trig_t1
+                }
+            } else if kw(leaf, "WUPPer") {
+                if less {
+                    &mut m.trig_t1
+                } else {
+                    &mut m.trig_t2
+                }
+            } else {
+                return None;
+            };
+            if query {
+                return Some(t(&e(*bound as f64)));
+            }
+            let Some(v) = num(arg).filter(|v| (1e-9..=10.0).contains(v)) else { return self.refused(arg) };
+            *bound = v;
+        }
+        Some(None)
     }
 
     /// `model_cmd` of the acquisition: None when `nodes` is none of its commands, else its answer.

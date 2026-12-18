@@ -7,8 +7,7 @@
 //! files.
 //!
 //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
-//!                     [--census-twice] [--repeat N] [--channel N] [--offset-mv MV] [--level-mv MV]
-//!                     [--auto-sweep] [--frames N]
+//!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
 //!                     [--model NAME] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N]
 //!                     [--yes]
 //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
@@ -132,9 +131,8 @@ fn missing_value(args: &[String]) -> Option<&str> {
     })
 }
 
-/// Why `--channel` in `args` is refused for `cmd`, or None: it chooses the channel of OOS's own start and its
-/// `--check` only (not `--power-off`, `bringup` or another start), and `--channel=N` is no option here, refused
-/// rather than run at the default CH4.
+/// The channel options select the own start, or a single input for first-frame bringup.
+/// Reject `--channel=N` instead of silently running with the restored selection.
 fn channel_refusal(cmd: &str, args: &[String]) -> Option<&'static str> {
     let has = |k: &str| args.iter().any(|a| a == k);
     if args.iter().any(|a| a.starts_with("--channel=") || a.starts_with("--trigger-channel=")) {
@@ -241,7 +239,7 @@ mod tests {
         assert!(r("calfiles", &["--clock-table", "f"]).is_some());
     }
 
-    // Break it catches: `--channel=2` taken as no option (the start run at CH4), `--channel` let through to the
+    // Break it catches: `--channel=2` taken as no option, `--channel` let through to the
     // power-off or the bring-up, which take no channel; the own start and its check refused.
     #[test]
     fn the_channel_is_only_for_the_own_start() {
@@ -255,6 +253,7 @@ mod tests {
         assert_eq!(r("mho-start", &["--own", "--power-off", "--channel", "2", "--yes"]), only);
         assert_eq!(r("mho-start", &["--channel", "2"]), only);
         assert_eq!(r("bringup", &["--hw-code", "3", "--channel", "2"]), only);
+        assert_eq!(r("bringup", &["--hw-code", "3", "--until", "first-frame", "--channel", "2"]), None);
         assert_eq!(r("calfiles", &["--channel", "2"]), only);
         let eq = Some("--channel takes its value as the next word, not after =");
         for cmd in ["mho-start", "bringup", "calfiles", "clock-table"] {

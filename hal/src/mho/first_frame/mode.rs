@@ -9,8 +9,10 @@ impl<I: Io> Seq<'_, I> {
     pub(super) fn configure_mode(&mut self, v: &View, lane_max: u64) {
         let code = if v.peak() {
             peak_delay_code(v.rate, self.s.pair())
-        } else if self.s.pair() && v.rate == 250_000_000 {
+        } else if self.s.lanes() > 1 && v.rate == 250_000_000 {
             7
+        } else if self.s.lanes() == 4 && v.rate == 125_000_000 {
+            8
         } else {
             delay_code(v.rate)
         };

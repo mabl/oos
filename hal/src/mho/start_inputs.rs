@@ -63,7 +63,7 @@ mod tests {
         for mask in 1..16 {
             for source in 0..4 {
                 let ch = AnalogChannel::from_index(source).unwrap();
-                if mask & ch.mask() == 0 || !matches!(mask, 1 | 2 | 4 | 8 | 9) {
+                if mask & ch.mask() == 0 {
                     assert!(AcquisitionShape::from_mask(mask, ch).is_err());
                 } else {
                     let shape = AcquisitionShape::from_mask(mask, ch).unwrap();

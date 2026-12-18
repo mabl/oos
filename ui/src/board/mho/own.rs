@@ -2,17 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The MHO900's acquisition behind the screen from OOS's own start (docs/mho.md, "OOS's own start"):
-//! `oos-fpgad mho-start --own` started the board, configured the first target (CH4 at 1 MOhm, DC, an edge trigger on
-//! CH4, at the scale, offset, level, time base and depth it was given) and handed its state over
+//! `oos-fpgad mho-start --own` started the board, configured the requested inputs at 1 MOhm, DC, with an analog edge,
+//! and handed its state over
 //! (`oos_hal::mho::handover`); this
 //! thread takes it, with the board's lock for its life (`oos_hal::mho::lock`), and goes on with the capture
 //! cycle from those shadows (`first_frame::Scope`): a capture of `View::run_frames` frames, the banks alternating at
 //! the frame cap, the gate looked at every 10 ms, the frames read in one read of the card-to-host stream and handed to
-//! the screen in volts at CH4's input.
+//! the screen in volts at each selected input.
 //!
 //! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), the sweep,
 //! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, the board stopped after it),
-//! CH4's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div at the input, its offset, DC, AC or GND
+//! Each input's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div, its offset, DC, AC or GND
 //! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the edge trigger's
 //! level, slope, coupling, noise rejection and holdoff, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
@@ -51,48 +51,48 @@ use std::sync::Mutex;
 
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
-pub(super) static CHANNEL: AtomicUsize = AtomicUsize::new(0);
-pub(super) static PAIR: AtomicBool = AtomicBool::new(false);
+pub(super) static START_SOURCE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static MASK: AtomicUsize = AtomicUsize::new(1);
 /// The start's setting (`Start`), for the screen to start from (`seed`), and whether it has: from then on
 /// `Want::own_seeded` lets the thread take the screen's.
 pub(super) static START: Mutex<Option<Start>> = Mutex::new(None);
 pub(super) static SEEDED: AtomicBool = AtomicBool::new(false);
 /// The offset limit of every scale of the grid at full bandwidth and with the 20 MHz limit (`Book::offset_limits`:
 /// None where the scale's record is refused), from the calibration this thread read, for `Mho::hold_to`.
-pub(super) static LIMITS: Mutex<Option<super::OffsetLimits>> = Mutex::new(None);
-pub(super) static SECOND_LIMITS: Mutex<Option<super::OffsetLimits>> = Mutex::new(None);
+pub(super) static LIMITS: Mutex<[Option<super::OffsetLimits>; 4]> = Mutex::new([None, None, None, None]);
 /// The pause of the loop while the screen holds it (STOP, or the frame of a SINGLE taken).
 const PERIOD_US: u64 = 20_000;
 
-/// The start's CH4 scale, offset and trigger level, nV (/div) at CH4's input, and its horizontal setting.
+/// The start's mask, comparator, shared initial vertical values and horizontal setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Start {
     pub channel: ff::SingleChannel,
-    pub pair: bool,
+    pub mask: u32,
     pub scale_nv: i64,
     pub offset_nv: i64,
     pub level_nv: i64,
     pub horizontal: ff::Horizontal,
 }
 
-/// The screen at the start's setting (`start`, taken once): CH4's scale (`super::set_scale`), DC coupling, its offset
-/// and the level in volts at the probe tip (times CH4's probe ratio), the time base, the depth and the position
+/// Seed the screen once with the started inputs, each at the startup scale and offset. Seed the trigger and vertical
+/// volts at the probe tip using their respective probe ratios, and apply the time base, depth and position
 /// (`super::set_horizontal`). Whether it was seeded now.
 pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     let Some(s) = lock(start).take() else { return false };
     let channel = s.channel.index();
     for (i, c) in m.ch.iter_mut().enumerate() {
-        c.on = if s.pair { i == 0 || i == ff::CHANNEL } else { i == channel };
+        c.on = s.mask & (1 << i) != 0;
         if c.on {
             super::set_scale(c, s.scale_nv);
             c.coupling = crate::model::Coupling::Dc;
             c.offset = (s.offset_nv as f64 / 1e9 * c.probe as f64) as f32;
-            if s.pair {
+            if s.mask.count_ones() > 1 {
                 c.bw = crate::model::BW_AUTO;
             }
         }
     }
     m.trig_src = channel;
+    m.trig_type = crate::model::TrigType::Edge;
     let k = &mut m.ch[channel];
     m.trig_level = (s.level_nv as f64 / 1e9 * k.probe as f64) as f32;
     m.slope = crate::model::Slope::Rise;
@@ -112,6 +112,7 @@ struct Wanted {
     processing: ff::Processing,
     slope: Slope,
     filter: ff::EdgeFilter,
+    pulse: Option<Result<ff::Pulse, &'static str>>,
     scale_nv: Option<i64>,
     offset_nv: i64,
     level_nv: i64,
@@ -126,6 +127,13 @@ struct Wanted {
 impl Wanted {
     fn probe(&self) -> f64 {
         f64::from_bits(self.probe)
+    }
+
+    fn trigger(self) -> Result<ff::Trigger, &'static str> {
+        match self.pulse {
+            Some(pulse) => Ok(ff::Trigger::Pulse { pulse: pulse?, noise_reject: self.filter.noise_reject }),
+            None => Ok(ff::Trigger::Edge { slope: self.slope, filter: self.filter }),
+        }
     }
 }
 
@@ -142,7 +150,7 @@ struct Asked {
     average_clear: u64,
     stamp: u64,
     vertical: Option<Wanted>,
-    other: Option<Wanted>,
+    others: [Option<Wanted>; 4],
     shape: ff::AcquisitionShape,
 }
 
@@ -162,9 +170,10 @@ impl Asked {
     }
 }
 
-fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
+fn asked(out: &HwShared, scope: ff::Scope, primary: ff::AnalogChannel) -> Option<Asked> {
     let g = lock(out);
-    let channel = scope.shape.physical_input(0)?.index();
+    let channel = primary.index();
+    let grouped = scope.lanes() != 1;
     let mut a = Asked {
         hold: g.hold,
         auto: false,
@@ -173,40 +182,43 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
         average_clear: 0,
         stamp: g.stamp,
         vertical: None,
-        other: None,
+        others: [None; 4],
         shape: scope.shape,
     };
     if g.hold {
         return Some(a);
     }
     let w = g.want.as_ref()?;
+    if w.own_seeded && w.trig.pulse.is_some() && ((!grouped && w.trig.ch != channel + 1) || w.la.is_some()) {
+        return None;
+    }
     let want = |channel: usize| {
-        w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| Wanted {
-            processing: w.processing,
-            slope: w.trig.slope,
-            filter: if !scope.pair() || c.ch == w.trig.ch { w.trig.filter } else { ff::EdgeFilter::default() },
-            scale_nv: ff::grid_key(c.scale),
-            offset_nv: super::screen_nv(c.vertical.offset),
-            level_nv: super::screen_nv(if !scope.pair() || c.ch == w.trig.ch {
-                w.trig.level / c.probe
-            } else {
-                -c.vertical.offset
-            }),
-            coupling: match (c.fifty, c.gnd, c.vertical.ac) {
-                (true, _, _) => None,
-                (_, true, _) => Some(ff::Coupling::Gnd),
-                (_, _, true) => Some(ff::Coupling::Ac),
-                _ => Some(ff::Coupling::Dc),
-            },
-            band: match c.vertical.bw_mhz {
-                0 => Some(ff::Band::Full),
-                20 => Some(ff::Band::Limit20),
-                _ => None,
-            },
-            probe: c.probe.to_bits(),
-            timebase_fs: ff::timebase_key(w.tdiv),
-            depth: w.depth.map(|d| d.1),
-            delay_fs: (w.delay * 1e15).round() as i64,
+        w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| {
+            let source = !grouped || c.ch == w.trig.ch;
+            Wanted {
+                processing: w.processing,
+                slope: w.trig.slope,
+                filter: if source { w.trig.filter } else { ff::EdgeFilter::default() },
+                pulse: if source { w.trig.pulse } else { None },
+                scale_nv: ff::grid_key(c.scale),
+                offset_nv: super::screen_nv(c.vertical.offset),
+                level_nv: super::screen_nv(if source { w.trig.level / c.probe } else { -c.vertical.offset }),
+                coupling: match (c.fifty, c.gnd, c.vertical.ac) {
+                    (true, _, _) => None,
+                    (_, true, _) => Some(ff::Coupling::Gnd),
+                    (_, _, true) => Some(ff::Coupling::Ac),
+                    _ => Some(ff::Coupling::Dc),
+                },
+                band: match c.vertical.bw_mhz {
+                    0 => Some(ff::Band::Full),
+                    20 => Some(ff::Band::Limit20),
+                    _ => None,
+                },
+                probe: c.probe.to_bits(),
+                timebase_fs: ff::timebase_key(w.tdiv),
+                depth: w.depth.map(|d| d.1),
+                delay_fs: (w.delay * 1e15).round() as i64,
+            }
         })
     };
     (a.auto, a.single, a.vertical) = (w.auto, w.single, want(channel));
@@ -217,11 +229,13 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     if w.processing.average_count().is_some() {
         a.average_clear = w.average_clear;
     }
-    if scope.pair() && w.own_seeded {
-        a.other = want(ff::CHANNEL);
+    if grouped && w.own_seeded {
         a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
-        if w.chans.len() != 2 || a.vertical.is_none() || a.other.is_none() || w.la.is_some() {
+        if w.chans.len() != scope.mask().count_ones() as usize || a.vertical.is_none() || w.la.is_some() {
             return None;
+        }
+        for (_, c) in scope.shape.active().filter(|(_, c)| *c != primary) {
+            a.others[c.index()] = Some(want(c.index())?);
         }
     }
     Some(a)
@@ -251,7 +265,6 @@ fn scale_text(nv: i64) -> String {
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
 /// bank of the next capture, the frames handed over so far, whether a SINGLE's frame was taken.
 struct Own {
-    slope: Slope,
     session: ff::Session,
     view: ff::View,
     settings: ff::Settings,
@@ -259,7 +272,8 @@ struct Own {
     book: ff::Book,
     afe: ff::AfeShadow,
     probe: f64,
-    other: Option<Other>,
+    primary: ff::AnalogChannel,
+    others: [Option<Other>; 4],
     /// the screen's setting last refused (outside the limits or not covered), said once in the status line
     refused: Option<Wanted>,
     bank: u32,
@@ -277,6 +291,8 @@ struct Other {
     probe: f64,
 }
 
+type Prepared = (ff::Cal, ff::View, [Option<Other>; 4]);
+
 fn afe_shadow(s: &handover::State, channel: ff::AnalogChannel) -> ff::AfeShadow {
     let mut afe = [0; 0x40];
     for (i, &r) in handover::AFE_REGS.iter().enumerate() {
@@ -291,22 +307,17 @@ fn wave(s: &ff::Settings, cal: &ff::Cal) -> ff::Wave {
 }
 
 impl Own {
-    fn new(
-        s: &handover::State,
-        book: ff::Book,
-        (cal, view, other): (ff::Cal, ff::View, Option<Other>),
-        session: ff::Session,
-    ) -> Own {
+    fn new(s: &handover::State, book: ff::Book, (cal, view, others): Prepared, session: ff::Session) -> Own {
         Own {
-            slope: Slope::Rising,
             session,
             view,
             settings: s.settings,
             cal,
             book,
-            afe: afe_shadow(s, s.scope.shape.physical_input(0).expect("first lane")),
+            afe: afe_shadow(s, s.scope.channel()),
             probe: 1.0,
-            other,
+            primary: s.scope.channel(),
+            others,
             refused: None,
             bank: 0,
             seq: 0,
@@ -317,35 +328,39 @@ impl Own {
     }
 
     /// Refuse a hand-over if the current calibration does not reproduce the startup DAC and gain.
-    fn check_handover(
-        s: &handover::State,
-        book: &ff::Book,
-        second: Option<ff::Book>,
-    ) -> Result<(ff::Cal, ff::View, Option<Other>), String> {
+    fn check_handover(s: &handover::State, book: &ff::Book, books: [Option<ff::Book>; 4]) -> Result<Prepared, String> {
         let cal = book.cal(&s.settings.vertical)?;
         let w = ff::wpu(cal.record.gain);
-        let front = s.scope.shape.physical_input(0).expect("first lane").index();
-        let source = s.scope.channel().index();
-        let expected = |input| if input == source { Some((s.gain, s.dac)) } else { s.extra_cal[input] };
-        let other = match (second.is_some().then(|| expected(ff::CHANNEL)).flatten(), second) {
-            (None, None) if !s.scope.pair() => None,
-            (Some((gain, dac)), Some(book)) if s.scope.pair() => {
-                let cal = book.cal(&s.settings.vertical)?;
-                if ff::OffsetDac::of(&cal) != dac || ff::wpu(cal.record.gain).effective != gain {
-                    return Err("the calibration files do not give CH4's startup gain and DAC".into());
-                }
-                Some(Other { settings: s.settings, cal, book, afe: afe_shadow(s, ff::AnalogChannel::Ch4), probe: 1.0 })
-            }
-            _ => return Err("the calibration does not match the capture mask".into()),
-        };
-        let mut coarse = ff::coarse_gain_word(w.code);
-        if let Some(o) = &other {
-            coarse = (coarse & 0xffff) | (ff::coarse_gain_word(ff::wpu(o.cal.record.gain).code) & 0xffff_0000);
-        }
-        if expected(front) != Some((w.effective, ff::OffsetDac::of(&cal))) || coarse != s.scope.fpga.s105c {
+        let shape = s.scope.shape;
+        if ff::OffsetDac::of(&cal) != s.dac || w.effective != s.gain {
             return Err("the calibration files do not give the start's offset DAC inputs and gain".into());
         }
-        Ok((cal, ff::view_for(&s.horizontal, s.scope.pair())?, other))
+        let mut others = [None, None, None, None];
+        for (c, book) in books.into_iter().enumerate() {
+            let ch = ff::AnalogChannel::from_index(c)?;
+            let expected = s.extra_cal[c];
+            if let (Some(book), Some((gain, dac))) = (book, expected) {
+                let cal = book.cal(&s.settings.vertical)?;
+                if ff::OffsetDac::of(&cal) != dac || ff::wpu(cal.record.gain).effective != gain {
+                    return Err(format!("the calibration files do not give CH{}'s startup gain and DAC", c + 1));
+                }
+                others[c] = Some(Other { settings: s.settings, cal, book, afe: afe_shadow(s, ch), probe: 1.0 });
+            } else if shape.wire_lane(ch).is_some() && ch != shape.trigger() {
+                return Err("the calibration does not match the capture mask".into());
+            }
+        }
+        for (lane, ch) in shape.active() {
+            let code = others[ch.index()].as_ref().map_or(w.code, |o| ff::wpu(o.cal.record.gain).code);
+            let mask = match shape.lane_mode() {
+                ff::LaneMode::Single => u32::MAX,
+                ff::LaneMode::Pair => 0xffff << (16 * lane),
+                ff::LaneMode::Quad => 0xff << (8 * lane),
+            };
+            if (ff::coarse_gain_word(code) ^ s.scope.fpga.s105c) & mask != 0 {
+                return Err(format!("CH{}'s startup coarse gain does not match its calibration", ch.index() + 1));
+            }
+        }
+        Ok((cal, shape.view(&s.horizontal, ff::Processing::Normal)?, others))
     }
 
     fn scope(&self) -> ff::Scope {
@@ -354,12 +369,20 @@ impl Own {
 
     /// The status line while the thread acquires.
     fn status(&self) -> String {
+        let kind = if self.session.pulse_active() { "pulse" } else { "edge" };
         let mode = self.view.processing.average_count().map_or_else(String::new, |count| {
             format!("; FPGA Average {count} requested, contributor count not reported")
         });
-        if self.scope().pair() {
+        if self.scope().lanes() != 1 {
+            let inputs = self
+                .scope()
+                .shape
+                .active()
+                .map(|(_, ch)| format!("CH{}", ch.index() + 1))
+                .collect::<Vec<_>>()
+                .join("+");
             return format!(
-                "MHO900 (OOS's own start): CH1+CH4, 1 MOhm, {}, {} points/channel, edge trigger on CH{}{mode}",
+                "MHO900 (OOS's own start): {inputs}, 1 MOhm, {}, {} points/channel, {kind} trigger on CH{}{mode}",
                 ff::timebase_text(self.view.h.timebase_fs),
                 ff::depth_text(self.view.depth),
                 self.scope().channel().index() + 1
@@ -370,7 +393,7 @@ impl Own {
         let h = self.view.h;
         let ch = self.scope().channel().index() + 1;
         format!(
-            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV{mode}",
+            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, {kind} trigger on CH{ch} at {} mV{mode}",
             match v.coupling {
                 ff::Coupling::Dc => "DC",
                 ff::Coupling::Ac => "AC",
@@ -400,47 +423,41 @@ impl Own {
         let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
         let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
         let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-        let dt = ff::view_for_mode(&h, self.scope().pair(), w.processing)?.dt;
+        let shape = self.scope().shape;
+        let dt = shape.view(&h, w.processing)?.dt;
         let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
-        ff::view_for_mode(&h, self.scope().pair(), w.processing)?;
+        shape.view(&h, w.processing)?;
         Ok(h)
     }
 
-    fn follow_pair(&mut self, io: &mut impl ff::Io, out: &HwShared, request: &Asked) -> Result<bool, String> {
-        if !request.shape.is_pair() {
-            return Ok(false);
-        }
+    fn follow_group(&mut self, io: &mut impl ff::Io, out: &HwShared, request: &Asked) -> Result<(), String> {
+        let a = request.vertical.expect("group request checked");
+        let (first, cal, h) = self.target(&a)?;
         let source = request.shape.trigger();
-        let (Some(a), Some(b), Some(other)) = (request.vertical, request.other, self.other.as_ref()) else {
-            return Ok(false);
-        };
-        let targets = self.target(&a).and_then(|(first, cal, h)| {
-            vertical(&b, other.settings, &other.cal, &other.book).map(|second| ((first, cal), second, h))
-        });
-        let ((first, cal), (second, cal4), h) = match targets {
-            Ok(t) => t,
-            Err(e) => {
-                lock(out).status = format!("{}; not applied: {}", self.status(), e);
-                return Ok(false);
+        let trigger = request.others[source.index()].unwrap_or(a).trigger()?;
+        let mut targets = [None, None, None, None];
+        for (c, (other, wanted)) in self.others.iter().zip(request.others).enumerate() {
+            if let (Some(other), Some(w)) = (other, wanted) {
+                let (s, cal) = vertical(&w, other.settings, &other.cal, &other.book)?;
+                targets[c] = Some((w, s, cal));
             }
-        };
-        let source_is_ch1 = source == ff::AnalogChannel::Ch1;
-        let filter = if source_is_ch1 { a.filter } else { b.filter };
+        }
         let source_changed = self.scope().shape != request.shape;
-        let slope_changed = self.slope != a.slope;
+        let trigger_changed = self.session.trigger() != trigger;
         let horizontal_changed = h != self.view.h || a.processing != self.view.processing;
         let changed = first != self.settings
-            || second != other.settings
+            || targets
+                .iter()
+                .zip(&self.others)
+                .any(|(t, o)| t.as_ref().zip(o.as_ref()).is_some_and(|((_, s, _), o)| *s != o.settings))
             || horizontal_changed
             || source_changed
-            || slope_changed
-            || self.scope().edge_filter != filter;
+            || trigger_changed;
         if changed {
             self.idle(io);
         }
         self.enter_average(io, a.processing)?;
-        let other = self.other.as_mut().expect("checked above");
-        (self.probe, other.probe) = (a.probe(), b.probe());
+        self.probe = a.probe();
         if first != self.settings {
             self.session.configured()?.change_input(
                 io,
@@ -450,51 +467,62 @@ impl Own {
             )?;
             (self.settings, self.cal) = (first, cal);
         }
-        if second != other.settings {
-            self.session.configured()?.change_input(
-                io,
-                &mut other.afe,
-                (&other.settings, &other.cal),
-                (&second, &cal4, b.filter),
-            )?;
-            (other.settings, other.cal) = (second, cal4);
+        for (other, target) in self.others.iter_mut().zip(targets) {
+            if let (Some(other), Some((w, to, cal))) = (other, target) {
+                other.probe = w.probe();
+                if to != other.settings {
+                    self.session.configured()?.change_input(
+                        io,
+                        &mut other.afe,
+                        (&other.settings, &other.cal),
+                        (&to, &cal, w.filter),
+                    )?;
+                    (other.settings, other.cal) = (to, cal);
+                }
+            }
         }
-        let first = wave(&self.settings, &self.cal);
-        let second = wave(&other.settings, &other.cal);
-        let (s, gain) =
-            if source_is_ch1 { (&self.settings, first.0.effective) } else { (&other.settings, second.0.effective) };
+        let waves = self.group_waves();
+        let sweep = self.settings.sweep;
+        let selected = waves[request.shape.wire_lane(source).expect("active trigger")].expect("active waveform");
         if source_changed {
-            self.view = self.session.configured()?.pair_trigger(
-                io,
-                (source, a.slope, filter, [&self.settings, &other.settings]),
-                (&h, a.processing),
-                [first, second],
-                self.settings.sweep,
-            )?;
+            self.view =
+                self.session.configured()?.group_trigger(io, (source, trigger), (&h, a.processing), waves, sweep)?;
             self.bank = 0;
         } else if changed {
             let mut configured = self.session.configured()?;
-            configured.set_edge_filter(io, filter, s, gain);
-            if slope_changed {
-                configured.slope(io, a.slope);
-            }
+            configured.set_trigger(io, trigger, (&selected.settings, selected.wave.0.effective));
         }
-        self.slope = a.slope;
         if horizontal_changed && !source_changed {
-            self.view = self.session.configured()?.horizontal(
-                io,
-                (&h, a.processing),
-                first,
-                Some(second),
-                self.settings.sweep,
-            )?;
+            self.view = self.session.configured()?.group_horizontal(io, (&h, a.processing), waves, sweep)?;
             self.bank = 0;
         }
         if changed {
             self.waiting = false;
             lock(out).status = self.status();
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn group_waves(&self) -> ff::GroupWaves {
+        let mut waves = [None; 4];
+        for (lane, ch) in self.scope().shape.active() {
+            let (s, c) =
+                self.others[ch.index()].as_ref().map_or((&self.settings, &self.cal), |o| (&o.settings, &o.cal));
+            waves[lane] = Some(ff::GroupWave { settings: *s, wave: wave(s, c) });
+        }
+        waves
+    }
+
+    fn channel_state(&self, ch: usize) -> (ff::Settings, f64) {
+        self.others[ch].as_ref().map_or((self.settings, self.probe), |o| (o.settings, o.probe))
+    }
+
+    fn frame_settings(&self) -> [Option<(ff::Settings, f64)>; 4] {
+        let mut settings = [None; 4];
+        for (_, ch) in self.scope().shape.active() {
+            settings[ch.index()] = Some(self.channel_state(ch.index()));
+        }
+        settings
     }
 
     /// The screen's setting on the board when it differs from the board's, with nothing armed or playing back (the
@@ -516,8 +544,9 @@ impl Own {
                 return Ok(());
             }
         };
+        let trigger = w.trigger()?;
         let horizontal_changed = h != self.view.h || w.processing != self.view.processing;
-        if to == self.settings && !horizontal_changed && w.slope == self.slope && w.filter == self.scope().edge_filter {
+        if to == self.settings && !horizontal_changed && trigger == self.session.trigger() {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -538,11 +567,7 @@ impl Own {
         }
         let (wpu, band) = wave(&self.settings, &self.cal);
         let mut configured = self.session.configured()?;
-        configured.set_edge_filter(io, w.filter, &self.settings, wpu.effective);
-        if w.slope != self.slope {
-            configured.slope(io, w.slope);
-            self.slope = w.slope;
-        }
+        configured.set_trigger(io, trigger, (&self.settings, wpu.effective));
         if horizontal_changed {
             self.view = configured.horizontal(io, (&h, w.processing), (wpu, band), None, self.settings.sweep)?;
             self.bank = 0;
@@ -568,14 +593,13 @@ impl Own {
             return true;
         }
         let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
-        if self.scope().pair() && (a.shape, a.other.map(only_vertical)) != (now.shape, now.other.map(only_vertical)) {
+        let verticals = |a: Asked| a.others.map(|w| w.map(only_vertical));
+        if self.scope().lanes() != 1 && (a.shape, verticals(a)) != (now.shape, verticals(*now)) {
             return true;
         }
         match (a.vertical, now.vertical) {
             (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => {
-                    (p.0, p.2, x.slope, x.filter, x.processing) != (q.0, q.2, y.slope, y.filter, y.processing)
-                }
+                (Ok(p), Ok(q)) => (p.0, p.2, x.trigger(), x.processing) != (q.0, q.2, y.trigger(), y.processing),
                 _ => true,
             },
             _ => true,
@@ -614,11 +638,9 @@ impl Own {
         let scale =
             |s: ff::Settings, probe: f64| (s.vertical.scale_nv as f64 * probe / 1e9, s.offset_nv as f64 * probe / 1e9);
         let mut scales = [None; crate::model::NCH];
-        if let Some(ch) = self.scope().shape.physical_input(0) {
-            scales[ch.index()] = Some(scale(self.settings, self.probe));
-        }
-        if let Some(other) = &self.other {
-            scales[ff::CHANNEL] = Some(scale(other.settings, other.probe));
+        for (_, ch) in self.scope().shape.active() {
+            let (settings, probe) = self.channel_state(ch.index());
+            scales[ch.index()] = Some(scale(settings, probe));
         }
         lock(out).mho_raw.record = (v.peak() || (v.processing == ff::Processing::Normal && v.depth > 1_000_000))
             .then_some(retained::Record {
@@ -627,6 +649,7 @@ impl Own {
                 depth: v.depth,
                 dt: v.dt as f64 / 1e15,
                 t0: (v.h.delay_fs - i64::from(v.depth) * v.dt / 2) as f64 / 1e15,
+                shape: self.scope().shape,
                 scale: scales,
             });
     }
@@ -656,17 +679,12 @@ impl Own {
         let scope = self.scope();
         let lanes = scope.lanes() as usize;
         let lane = scope.shape.wire_lane(ff::AnalogChannel::from_index(p.channel)?).ok_or("not a captured input")?;
-        if let Err(why) = ff::check_retained_page(r.depth, scope.pair(), &p.range) {
+        if let Err(why) = ff::check_retained_page_for(r.depth, r.shape, &p.range) {
             let _ = p.reply.send(Err(why.into()));
             return Ok(());
         }
         let result = self.session.read_retained(io, &self.view, r.slot, p.range).map(|f| {
-            let (s, probe) = if lane == 1 {
-                let o = self.other.as_ref().expect("pair settings");
-                (o.settings, o.probe)
-            } else {
-                (self.settings, self.probe)
-            };
+            let (s, probe) = self.channel_state(p.channel);
             let codes: Vec<_> = f.codes.into_iter().skip(lane).step_by(lanes).collect();
             let mut volts =
                 ff::volts(&codes, ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv));
@@ -681,9 +699,17 @@ impl Own {
     fn check_request(&self, now: &Asked) -> Result<(), String> {
         if let Some(w) = now.vertical {
             self.target(&w)?;
+            w.trigger()?;
         }
-        if let (Some(w), Some(other)) = (now.other, self.other.as_ref()) {
-            vertical(&w, other.settings, &other.cal, &other.book)?;
+        for (w, other) in now.others.into_iter().zip(&self.others) {
+            match (w, other) {
+                (Some(w), Some(other)) => {
+                    vertical(&w, other.settings, &other.cal, &other.book)?;
+                    w.trigger()?;
+                }
+                (None, None) => {}
+                _ => return Err("the requested settings do not cover the started inputs".into()),
+            }
         }
         Ok(())
     }
@@ -700,7 +726,7 @@ impl Own {
         watch: &mut impl FnMut() -> Result<(), String>,
     ) -> Result<Pass, String> {
         watch()?;
-        let Some(now) = asked(out, self.scope()) else {
+        let Some(now) = asked(out, self.scope(), self.primary) else {
             self.idle(io);
             return Ok(Pass::Held);
         };
@@ -716,7 +742,7 @@ impl Own {
         if single_arm.is_some() && self.single_done == single_arm {
             return Ok(Pass::Held);
         }
-        if self.scope().pair() && (now.vertical.is_none() || now.other.is_none() || self.other.is_none()) {
+        if self.scope().lanes() != 1 && now.vertical.is_none() {
             self.idle(io);
             return Ok(Pass::Held);
         }
@@ -733,14 +759,14 @@ impl Own {
         if let Err(why) = self.check_request(&now) {
             // A successful continuous read leaves playback requested even though its frame has been published.
             self.idle(io);
-            if self.scope().pair() || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
+            if self.scope().lanes() != 1 || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
                 self.waiting = false;
                 lock(out).status = format!("{}; not applied: {}", self.status(), why);
             }
             return Ok(Pass::Held);
         }
-        let before =
-            (self.scope(), self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+        let capture_settings = |s: &Self| (s.session.trigger(), s.scope(), s.view, s.frame_settings());
+        let before = capture_settings(self);
         if now.average_clear != self.average_clear {
             self.average_clear = now.average_clear;
             if now.vertical.is_some_and(|w| w.processing.average_count().is_some()) {
@@ -748,11 +774,8 @@ impl Own {
             }
         }
         self.follow_timers(io, sweep, holdoff)?;
-        if self.scope().pair() {
-            if !self.follow_pair(io, out, &now)? {
-                self.idle(io);
-                return Ok(Pass::Held);
-            }
+        if self.scope().lanes() != 1 {
+            self.follow_group(io, out, &now)?;
         } else if let Some(v) = now.vertical {
             self.follow(io, out, v)?;
         }
@@ -767,8 +790,7 @@ impl Own {
             (false, false, _) => (v.cap, v.run_frames),
         };
         let range = ff::CaptureRange::new(v.cap, base, std::num::NonZeroU32::new(frames).ok_or("empty capture")?)?;
-        let after =
-            (self.scope(), self.view, self.settings, self.probe, self.other.as_ref().map(|o| (o.settings, o.probe)));
+        let after = capture_settings(self);
         let stamp = {
             let mut g = lock(out);
             if before != after || g.mho_raw.record.is_some_and(|r| range.contains(r.slot)) {
@@ -780,7 +802,7 @@ impl Own {
         let t0 = io.now_us();
         let n = loop {
             watch()?;
-            if self.changed(asked(out, self.scope()), &now) {
+            if self.changed(asked(out, self.scope(), self.primary), &now) {
                 self.idle(io);
                 return Ok(Pass::Rearm);
             }
@@ -812,7 +834,7 @@ impl Own {
         }
         let range = range.prefix(n)?;
         let got = self.session.armed()?.read(io, n)?;
-        if average && self.changed(asked(out, self.scope()), &now) {
+        if (average || self.session.pulse_active()) && self.changed(asked(out, self.scope(), self.primary), &now) {
             self.idle(io);
             return Ok(Pass::Rearm);
         }
@@ -834,13 +856,16 @@ impl Own {
 
     fn screen_frame(&self, f: &ff::Frame) -> Frame {
         let mut out = empty_frame(&self.view);
-        let input = |lane| self.scope().shape.physical_input(lane).expect("prepared lane").index();
-        if let Some(o) = &self.other {
-            let [first, second] = f.pair_codes();
-            frame_channel(&mut out, &first, self.settings, self.probe, input(0));
-            frame_channel(&mut out, &second, o.settings, o.probe, input(1));
-        } else {
-            frame_channel(&mut out, &f.codes, self.settings, self.probe, input(0));
+        let shape = self.scope().shape;
+        for (lane, ch) in shape.active() {
+            let c = ch.index();
+            let (settings, probe) = self.channel_state(c);
+            if shape.lanes() == 1 {
+                frame_channel(&mut out, &f.codes, settings, probe, c);
+            } else {
+                let codes = f.lane_codes(shape.lane_mode(), lane).expect("prepared lane");
+                frame_channel(&mut out, &codes, settings, probe, c);
+            }
         }
         out
     }
@@ -971,21 +996,20 @@ pub(super) fn spawn() -> crate::board::HwShared {
     out
 }
 
-/// The board's access for the loop: the register window, a monotonic clock, the front ends' bus for CH4's front end
-/// alone (`screen_afe`), CH4's three gear lines (`gear`), the card-to-host stream (one read per capture, as the start
-/// reads it).
+/// Board access for the loop: register window, monotonic clock, selected front ends and gear lines, and C2H stream.
 struct OwnIo {
     shape: ff::AcquisitionShape,
     bar: oos_hal::mho::bus::Bar1,
     t0: std::time::Instant,
     afe: oos_hal::mho::afe_init::GpioBus,
-    /// CH4's gear lines a, b, c once requested, and the code they hold (the start's from the hand-over until then)
+    /// Each selected input's gear lines a, b, c and the last code, from the hand-over until changed.
     gear: [Option<[oos_hal::mho::afe_bus::Line; 3]>; 4],
     gear_now: [Option<ff::Gear>; 4],
 }
 
-/// The front-end writes the screen makes: CH4's registers 6, 7 and 0x20 to 0x37 (the range, coupling, corrections and
-/// offset DAC; `first_frame::check_before` keeps the efuse read's fields out of them), nothing on another chip.
+/// The front-end writes the screen makes: registers 6, 7 and 0x20 to 0x37 of each selected input (range, coupling,
+/// corrections and offset DAC; `first_frame::check_before` keeps the efuse read's
+/// fields out of them), nothing on another chip.
 fn screen_afe(mask: u32, chip: usize, reg: u8) -> Result<(), String> {
     if chip < 4 && mask & (1 << chip) != 0 && matches!(reg, 6 | 7 | 0x20..=0x37) {
         Ok(())
@@ -1021,7 +1045,7 @@ impl ff::Io for OwnIo {
         screen_afe(self.shape.mask(), chip, reg)?;
         oos_hal::mho::afe_init::Bus::write(&mut self.afe, chip, reg, value)
     }
-    /// CH4's gear code on its select lines a, b, c (GPIO122, 123, 124; code bit 0 on a, 1 on b, 2 on c): requested
+    /// The selected channel's gear code on its select lines a, b, c: requested
     /// once, each at the level the start left (the hand-over's code), so that the request changes nothing; then the
     /// lines deassert before other lines assert.
     fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
@@ -1071,7 +1095,7 @@ impl ff::Io for OwnIo {
 
 /// CH4's calibration (`first_frame::book`) from the files the start read (`handover::State::cal`: one path a file,
 /// each checked again, `calfiles::check`), for the model selector the start used.
-fn read_books(s: &handover::State) -> Result<(ff::Book, Option<ff::Book>), String> {
+fn read_books(s: &handover::State) -> Result<(ff::Book, [Option<ff::Book>; 4]), String> {
     use oos_hal::mho::calfiles;
     let load = |name: &str| -> Result<Vec<u8>, String> {
         let f = calfiles::FILES.iter().find(|f| f.name == name).ok_or_else(|| format!("{}: not a known file", name))?;
@@ -1086,12 +1110,15 @@ fn read_books(s: &handover::State) -> Result<(ff::Book, Option<ff::Book>), Strin
     let p = ["cal_vertical.hex", "cal_lsb.hex", "cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"].map(load);
     let [v, l, z, b, a] = p;
     let (v, l, z, b, a) = (v?, l?, z?, b?, a?);
-    if s.scope.pair() {
-        let [first, second] = ff::pair_books(&v, &l, &z, &b, &a, s.selector)?;
-        Ok((first, Some(second)))
-    } else {
-        Ok((ff::channel_book(&v, &l, &z, &b, &a, s.selector, s.scope.channel().index())?, None))
+    let shape = s.scope.shape;
+    let mut books = ff::layout_books([&v, &l, &z, &b, &a], s.selector, shape)?;
+    let lane = shape.wire_lane(shape.trigger()).expect("active trigger");
+    let primary = books[lane].take().ok_or("no calibration for the starting comparator")?;
+    let mut others = [None, None, None, None];
+    for (lane, ch) in shape.active() {
+        others[ch.index()] = books[lane].take();
     }
+    Ok((primary, others))
 }
 
 /// The thread: the lock, the hand-over (`handover::take`: this boot, the last start's serial, not taken before), CH4's
@@ -1120,7 +1147,7 @@ fn run(out: &HwShared) {
         Ok(s) => s,
         Err(e) => return refused(&mut session, &format!("the own start's state is not taken: {}", e)),
     };
-    let (book, second) = match read_books(&state) {
+    let (book, others) = match read_books(&state) {
         Ok(b) => b,
         Err(e) => return refused(&mut session, &format!("the selected inputs' calibration: {}", e)),
     };
@@ -1143,7 +1170,7 @@ fn run(out: &HwShared) {
     };
     // A refused calibration never enters live acquisition. The checked hand-over already carries
     // the startup stop request; do not emit a second stop on this refusal.
-    let prepared = match Own::check_handover(&state, &book, second) {
+    let prepared = match Own::check_handover(&state, &book, others) {
         Ok(c) => c,
         Err(e) => return refused(&mut session, &e),
     };
@@ -1151,20 +1178,23 @@ fn run(out: &HwShared) {
         return refused(&mut session, &e);
     }
     let mut own = Own::new(&state, book, prepared, session);
-    *lock(&LIMITS) = Some([own.book.offset_limits(ff::Band::Full), own.book.offset_limits(ff::Band::Limit20)]);
-    *lock(&SECOND_LIMITS) =
-        own.other.as_ref().map(|o| [o.book.offset_limits(ff::Band::Full), o.book.offset_limits(ff::Band::Limit20)]);
+    let mut limits = lock(&LIMITS);
+    for (_, c) in state.scope.shape.active() {
+        let book = own.others[c.index()].as_ref().map_or(&own.book, |o| &o.book);
+        limits[c.index()] = Some([book.offset_limits(ff::Band::Full), book.offset_limits(ff::Band::Limit20)]);
+    }
+    drop(limits);
     let s = own.settings;
     *lock(&START) = Some(Start {
         channel: state.scope.channel(),
-        pair: state.scope.pair(),
+        mask: state.scope.mask(),
         scale_nv: s.vertical.scale_nv,
         offset_nv: s.offset_nv,
         level_nv: s.level_nv,
         horizontal: own.view.h,
     });
-    CHANNEL.store(channel, Ordering::Relaxed);
-    PAIR.store(state.scope.pair(), Ordering::Relaxed);
+    START_SOURCE.store(channel, Ordering::Relaxed);
+    MASK.store(state.scope.mask() as usize, Ordering::Relaxed);
     // Publish the hand-over channel before hold_to pins the screen's settings to it.
     ACTIVE.store(true, Ordering::Release);
     status(own.status());
@@ -1184,6 +1214,9 @@ fn io_sleep(us: u64) {
 
 #[cfg(test)]
 mod tests {
+    const FIXTURE_CHANNEL: usize = 3;
+    const FIXTURE_MASK: u32 = 1 << FIXTURE_CHANNEL;
+    const PAIR_MASK: u32 = 1 | FIXTURE_MASK;
     use super::*;
 
     #[test]
@@ -1193,7 +1226,7 @@ mod tests {
             let channel = ff::SingleChannel::from_index(ch).unwrap();
             let start = Mutex::new(Some(Start {
                 channel,
-                pair: false,
+                mask: 1 << ch,
                 scale_nv: ff::SCALE_NV,
                 offset_nv: 0,
                 level_nv: 0,
@@ -1232,7 +1265,14 @@ mod tests {
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<u8>,
         pair: bool,
+        mask: Option<u32>,
         force_releases: bool,
+    }
+
+    impl Board {
+        fn input_mask(&self) -> u32 {
+            self.mask.unwrap_or(if self.pair { PAIR_MASK } else { FIXTURE_MASK })
+        }
     }
 
     impl Bus for Board {
@@ -1278,13 +1318,13 @@ mod tests {
 
     impl ff::Io for Board {
         fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
-            screen_afe(if self.pair { ff::PAIR_MASK } else { ff::MASK }, chip, reg)?;
+            screen_afe(self.input_mask(), chip, reg)?;
             self.afe.push((chip, reg, value));
             self.log.push(('a', reg as u32, value as u32));
             Ok(())
         }
         fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
-            assert!(chip == ff::CHANNEL || (self.pair && chip == 0));
+            assert_ne!(self.input_mask() & (1 << chip), 0);
             self.gears.push(code);
             self.log.push(('g', code as u32, 0));
             Ok(())
@@ -1309,7 +1349,13 @@ mod tests {
         super::super::Want {
             chans: Vec::new(),
             tdiv: 200e-6,
-            trig: super::super::Trig { ch: 4, level: 0.0, slope: Slope::Rising, filter: ff::EdgeFilter::default() },
+            trig: super::super::Trig {
+                ch: 4,
+                level: 0.0,
+                slope: Slope::Rising,
+                filter: ff::EdgeFilter::default(),
+                pulse: None,
+            },
             peak: false,
             processing: ff::Processing::Normal,
             average_clear: 0,
@@ -1359,7 +1405,7 @@ mod tests {
     /// records' input gain (VGA 1 for input 0, else 2), gain 1 and zero 32768; the coefficients 2^-14 V a count for
     /// input 0, 2^-11 for 1, 2^-10 for 2, 2^-8 for 3; zero and bandwidth blocks of counters. Nothing of a unit.
     fn book() -> ff::Book {
-        book_for(ff::CHANNEL)
+        book_for(FIXTURE_CHANNEL)
     }
 
     fn book_for(channel: usize) -> ff::Book {
@@ -1438,6 +1484,7 @@ mod tests {
             ff::Scope { shape: ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap(), ..scope };
         next.fpga.s105c = ff::coarse_gain_word(1);
         o.session = fixture_session(next);
+        o.primary = ff::AnalogChannel::Ch1;
     }
 
     fn own() -> Own {
@@ -1448,7 +1495,6 @@ mod tests {
         afe[7] = 0xc440;
         afe[0x2e] = 0x1ecb;
         Own {
-            slope: Slope::Rising,
             session: fixture_session(scope),
             view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
@@ -1456,7 +1502,8 @@ mod tests {
             book,
             afe: ff::AfeShadow::new(ff::AnalogChannel::Ch4, afe),
             probe: 1.0,
-            other: None,
+            primary: ff::AnalogChannel::Ch4,
+            others: [None, None, None, None],
             refused: None,
             bank: 0,
             seq: 0,
@@ -1469,6 +1516,7 @@ mod tests {
     /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
+            pulse: None,
             processing: ff::Processing::Normal,
             slope: Slope::Rising,
             filter: ff::EdgeFilter::default(),
@@ -1493,10 +1541,47 @@ mod tests {
     }
 
     #[test]
+    fn four_wire_slots_keep_their_own_voltage_settings_and_skip_an_inactive_input() {
+        let mut o = own();
+        let shape = ff::AcquisitionShape::from_mask(0b1101, ff::AnalogChannel::Ch1).unwrap();
+        let mut scope = ff::Scope { shape, ..o.scope() };
+        scope.s4008 = shape.mask();
+        scope.s201c = 0x00aa_4100;
+        scope.s208c = 0x8000;
+        o.session = fixture_session(scope);
+        o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+        o.settings.offset_nv = -10_000_000;
+        for ch in [2, 3] {
+            let channel = ff::AnalogChannel::from_index(ch).unwrap();
+            let mut s = o.settings;
+            s.vertical.scale_nv *= 1 + ch as i64;
+            s.offset_nv *= -(1 + ch as i64);
+            let book = book_for(ch);
+            let cal = book.cal(&ff::FIRST).unwrap();
+            o.others[ch] = Some(Other {
+                settings: s,
+                book,
+                cal,
+                afe: ff::AfeShadow::new(channel, *o.afe.words()),
+                probe: ch as f64,
+            });
+        }
+        let wire = ff::Frame { prefix: [0; 16], codes: vec![32768, 0, 32769, 32770, 32768, 0, 32769, 32770] };
+        let frame = o.screen_frame(&wire);
+        assert!(frame.ch[1].is_empty());
+        for (c, code) in [(0, 32768), (2, 32769), (3, 32770)] {
+            let (s, probe) = o.channel_state(c);
+            let volts =
+                ff::volts(&[code], ff::ground(s.offset_nv, s.vertical.scale_nv), ff::increment(s.vertical.scale_nv))[0];
+            assert_eq!(frame.ch[c].as_slice(), [volts * probe as f32; 2]);
+        }
+    }
+
+    #[test]
     fn pair_updates_one_vertical_then_switches_comparator_without_swapping_samples() {
         let mut o = own();
         let first = book_for(0);
-        o.other = Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
+        o.others[3] = Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
         o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
         o.cal = first.cal(&ff::FIRST).unwrap();
         o.book = first;
@@ -1557,7 +1642,7 @@ mod tests {
         assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800f), "same coupling, a different source");
         assert_eq!(writes(&io, ff::trig::LEVEL_A[3]).last().unwrap() & 0xffff, 0x8000);
         assert_eq!(writes(&io, 0x2004).last().unwrap() & 0xffff, 0x8000, "CH1's dormant comparator is centred");
-        assert_eq!(o.scope().mask(), ff::PAIR_MASK);
+        assert_eq!(o.scope().mask(), PAIR_MASK);
         assert_eq!(lock(&out).frame.ch, second.ch);
         lock(&out).want.as_mut().unwrap().chans[1].fifty = true;
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
@@ -1614,16 +1699,156 @@ mod tests {
         let mut b = Board { ready: 1, ..Default::default() };
         let mut o = own();
         o.pass(&mut b, &out, &mut ok).unwrap();
-        assert_eq!(o.slope, Slope::Either);
+        assert!(matches!(o.session.trigger(), ff::Trigger::Edge { slope: Slope::Either, .. }));
         let mode = b.log.iter().position(|x| *x == ('w', 0x205c, 1)).unwrap();
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
         assert!(mode < arm);
         let n = b.log.len();
         o.pass(&mut b, &out, &mut ok).unwrap();
         assert!(!b.log[n..].iter().any(|x| x.1 == 0x205c));
-        let before = asked(&out, o.scope()).unwrap();
+        let before = asked(&out, o.scope(), o.primary).unwrap();
         lock(&out).want.as_mut().unwrap().trig.slope = Slope::Falling;
-        assert!(o.changed(asked(&out, o.scope()), &before));
+        assert!(o.changed(asked(&out, o.scope(), o.primary), &before));
+    }
+
+    #[test]
+    fn pulse_load_and_edge_restore_follow_the_final_stop() {
+        use ff::{Pulse, PulsePolarity, PulseWhen, Trigger};
+        let mut w = want_at(false, 0.02, 0.0);
+        w.trig.filter.coupling = ff::EdgeCoupling::Ac;
+        w.trig.slope = Slope::Either;
+        let out = shared(w);
+        let mut b = Board { ready: 1, ..Default::default() };
+        let mut o = own();
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        let old_b = o.scope().s2034;
+        let old_mux = o.scope().s205c;
+        assert_eq!(writes(&b, ff::trig::IIR).last(), Some(&0x800f));
+        let last_stop = |log: &[(char, u32, u32)]| {
+            log.iter().rposition(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN == 0).unwrap()
+        };
+        let first_run = |log: &[(char, u32, u32)]| {
+            log.iter().position(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN != 0).unwrap()
+        };
+        for (polarity, expected_route, high) in
+            [(PulsePolarity::Positive, 0x00120747, false), (PulsePolarity::Negative, 0x001a4606, true)]
+        {
+            let pulse = Pulse::new(polarity, PulseWhen::Within, (450_000_000_000, 550_000_000_000)).unwrap();
+            let mut g = lock(&out);
+            let w = g.want.as_mut().unwrap();
+            w.trig.pulse = Some(Ok(pulse));
+            w.trig.filter.coupling = ff::EdgeCoupling::Dc;
+            drop(g);
+            b.log.clear();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+            let head = &b.log[..first_run(&b.log)];
+            let config = &head[last_stop(head) + 1..];
+            assert!(config.contains(&('w', ff::trig::IIR, 0x800c)));
+            assert!(config.contains(&('w', ff::trig::ENGINE_A, 0x0200_0000 | expected_route)));
+            assert!(config.contains(&('w', ff::trig::ENGINE_A_TIMES[0], 450000)));
+            assert!(config.contains(&('w', ff::trig::ENGINE_A_TIMES[1], 550000)));
+            assert!(config.iter().any(|&(op, r, v)| op == 'w' && r == 0x1004 && (v & (1 << 14) != 0) == high));
+            assert!(config.iter().all(|&(op, r, _)| op != 'w' || !(0x2034..=0x2058).contains(&r)));
+            assert_eq!(o.scope().s2034, old_b);
+            assert_eq!(o.scope().s205c & !0x101f, old_mux & !0x101f);
+            o.idle(&mut b);
+            b.log.clear();
+            let trigger = Trigger::Pulse { pulse, noise_reject: false };
+            for _ in 0..2 {
+                o.session.configured().unwrap().set_trigger(&mut b, trigger, (&o.settings, 1.0));
+            }
+            assert!(b.log.is_empty(), "a repeated settings request writes nothing");
+        }
+        let mut g = lock(&out);
+        let w = g.want.as_mut().unwrap();
+        w.trig.pulse = None;
+        w.trig.filter.coupling = ff::EdgeCoupling::Ac;
+        w.trig.slope = Slope::Rising;
+        drop(g);
+        b.log.clear();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let head = &b.log[..first_run(&b.log)];
+        let config = &head[last_stop(head) + 1..];
+        let level_a = ff::trig::LEVEL_A[o.scope().channel().index()];
+        assert!(config.iter().any(|&(op, r, v)| op == 'w' && r == level_a && v & 0xffff == 0x8000));
+        assert!(config.contains(&('w', ff::trig::IIR, 0x800f)));
+        for r in ff::trig::ENGINE_A_TIMES.into_iter().chain(ff::trig::ENGINE_B_TIMES) {
+            assert!(config.contains(&('w', r, 0)));
+        }
+        assert!(config.contains(&('w', ff::trig::HOLDOFF_LOW, 2)));
+        assert_eq!(o.scope().s2034 & !ff::trig::EVENT, old_b & !ff::trig::EVENT);
+    }
+
+    #[test]
+    fn pulse_switches_through_all_active_comparators_without_changing_the_capture_mask() {
+        use ff::{AnalogChannel, Pulse, PulsePolarity, PulseWhen};
+        const POSITIVE: [u32; 4] = [0x00120141, 0x00120343, 0x00120545, 0x00120747];
+        const NEGATIVE: [u32; 4] = [0x001a4000, 0x001a4202, 0x001a4404, 0x001a4606];
+        for mask in 1u32..=15 {
+            let primary = AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
+            let shape = ff::AcquisitionShape::from_mask(mask, primary).unwrap();
+            let mut o = own();
+            o.session = fixture_session(ff::Scope { shape, ..o.scope() });
+            o.view = shape.view(&ff::FIRST_HORIZONTAL, ff::Processing::Normal).unwrap();
+            o.primary = primary;
+            let mut io = Board { mask: Some(mask), ready: 1, ..Default::default() };
+            let mut w = want_at(false, 0.02, 0.0);
+            w.trig.filter.noise_reject = true;
+            w.chans = shape
+                .active()
+                .map(|(_, ch)| {
+                    let i = ch.index();
+                    let book = book_for(i);
+                    let cal = book.cal(&ff::FIRST).unwrap();
+                    let afe = ff::AfeShadow::new(ch, *o.afe.words());
+                    if ch == primary {
+                        (o.book, o.cal, o.afe) = (book, cal, afe);
+                    } else {
+                        o.others[i] = Some(Other { settings: o.settings, cal, book, afe, probe: 1.0 });
+                    }
+                    super::super::Chan { ch: i + 1, scale: if i % 2 == 0 { 0.05 } else { 0.1 }, ..w.chans[0].clone() }
+                })
+                .collect();
+            let out = shared(w);
+            let mut previous = None::<AnalogChannel>;
+            for (_, ch) in shape.active().chain(std::iter::once((0, primary))) {
+                let i = ch.index();
+                for (polarity, route) in
+                    [(PulsePolarity::Positive, POSITIVE[i]), (PulsePolarity::Negative, NEGATIVE[i])]
+                {
+                    let pulse = Pulse::new(polarity, PulseWhen::Greater, (400_000_000_000, 550_000_000_000)).unwrap();
+                    let mut g = lock(&out);
+                    let w = g.want.as_mut().unwrap();
+                    w.trig.ch = i + 1;
+                    w.trig.pulse = Some(Ok(pulse));
+                    drop(g);
+                    io.log.clear();
+                    assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
+                    let run =
+                        io.log.iter().position(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN != 0).unwrap();
+                    let stop = io.log[..run]
+                        .iter()
+                        .rposition(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN == 0)
+                        .unwrap();
+                    let active = ff::trig::LEVEL_A[i];
+                    assert!(io.log[stop + 1..run].iter().any(|&(op, r, _)| op == 'w' && r == active));
+                    if let Some(old) = previous.filter(|&old| old != ch) {
+                        assert!(io.log[..stop]
+                            .iter()
+                            .any(|&(op, r, _)| op == 'w' && r == ff::trig::LEVEL_A[old.index()]));
+                    }
+                    assert_eq!(writes(&io, ff::trig::ENGINE_A).last(), Some(&route));
+                    assert_eq!(o.scope().mask(), mask);
+                    assert_eq!(io.reads.last(), Some(&(16 + 2 * o.view.points as usize * shape.lanes() as usize)));
+                    previous = Some(ch);
+                }
+                lock(&out).want.as_mut().unwrap().trig.pulse = None;
+                io.log.clear();
+                assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
+                assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&(0x8000 | (i as u32) << 2)));
+                assert_eq!(writes(&io, ff::trig::ENGINE_A_TIMES[0]), [0]);
+            }
+        }
     }
 
     // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
@@ -1677,7 +1902,7 @@ mod tests {
         );
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
         assert!(arm > 5, "applied before the capture");
-        assert_eq!(b.afe, [(ff::CHANNEL, 0x28, dac)]);
+        assert_eq!(b.afe, [(FIXTURE_CHANNEL, 0x28, dac)]);
         // the volts with the new ground: the first code 32768 is 0.15 V above the ground 32768 - 22500
         let f = lock(&out).frame.clone();
         assert!((f.ch[3][0] - 0.15).abs() < 1e-6, "{}", f.ch[3][0]);
@@ -1733,15 +1958,18 @@ mod tests {
         o.waiting = true;
         o.follow(&mut b, &out, wanted(0, 100_000_000)).unwrap();
         assert!(!o.waiting && lock(&out).status == o.status());
-        assert!(screen_afe(ff::MASK, ff::CHANNEL, 0x28).is_ok());
-        assert!(screen_afe(ff::MASK, ff::CHANNEL, 0x2e).is_ok() && screen_afe(ff::MASK, ff::CHANNEL, 7).is_ok());
-        assert!(screen_afe(ff::MASK, ff::CHANNEL, 0x08).unwrap_err().contains("register 0x08 of CH4"));
-        assert!(screen_afe(ff::MASK, 0, 0x28).unwrap_err().contains("of CH1"));
+        assert!(screen_afe(FIXTURE_MASK, FIXTURE_CHANNEL, 0x28).is_ok());
+        assert!(
+            screen_afe(FIXTURE_MASK, FIXTURE_CHANNEL, 0x2e).is_ok()
+                && screen_afe(FIXTURE_MASK, FIXTURE_CHANNEL, 7).is_ok()
+        );
+        assert!(screen_afe(FIXTURE_MASK, FIXTURE_CHANNEL, 0x08).unwrap_err().contains("register 0x08 of CH4"));
+        assert!(screen_afe(FIXTURE_MASK, 0, 0x28).unwrap_err().contains("of CH1"));
         // the screen starts from the start's setting, once
         let h = ff::Horizontal { timebase_fs: 2_000_000_000, depth: 1000, delay_fs: -4_000_000_000 };
         let start = Mutex::new(Some(Start {
             channel: ff::SingleChannel::Ch4,
-            pair: false,
+            mask: 8,
             scale_nv: ff::SCALE_NV,
             offset_nv: -150_000_000,
             level_nv: 150_000_000,
@@ -1776,7 +2004,7 @@ mod tests {
                 let mut w = want_at(true, 0.0, 0.0);
                 if pair {
                     let first = book_for(0);
-                    o.other =
+                    o.others[3] =
                         Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
                     o.afe = ff::AfeShadow::new(ff::AnalogChannel::Ch1, *o.afe.words());
                     o.cal = first.cal(&ff::FIRST).unwrap();
@@ -1790,7 +2018,8 @@ mod tests {
                 let mut io = Board { pair, ready: 1, ..Default::default() };
                 assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
                 assert!(o.session.has_capture_or_playback() && o.scope().fpga.s4004 & ff::SCU_RUN != 0);
-                let before = (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings));
+                let before =
+                    (o.settings, o.view, o.session.trigger(), o.bank, o.seq, o.others[3].as_ref().map(|o| o.settings));
                 let mut stop = Board::default();
                 let stopped = stop_reference(o.scope(), &mut stop);
                 w.auto = false;
@@ -1813,7 +2042,14 @@ mod tests {
                     assert_eq!(io.log, stop.log, "only one stop for {pair} {refusal}");
                     assert_eq!(io.reads, reads, "no DMA read");
                     assert_eq!(
-                        (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings)),
+                        (
+                            o.settings,
+                            o.view,
+                            o.session.trigger(),
+                            o.bank,
+                            o.seq,
+                            o.others[3].as_ref().map(|o| o.settings)
+                        ),
                         before
                     );
                     assert_eq!(lock(&out).frame.seq, before.4);
@@ -1960,13 +2196,13 @@ mod tests {
         assert!(b
             .afe
             .iter()
-            .all(|x| x.0 == ff::CHANNEL && x.1 != 0x2e || x.2 & 0x06ff == o.afe.words()[0x2e] & 0x06ff));
+            .all(|x| x.0 == FIXTURE_CHANNEL && x.1 != 0x2e || x.2 & 0x06ff == o.afe.words()[0x2e] & 0x06ff));
         assert!(
             b.afe.iter().any(|x| x.1 == 0x20) && b.afe.iter().any(|x| x.1 == 0x26),
             "input 1's fields and zero group"
         );
         let to = o.book.cal(&ff::Vertical { scale_nv: 100_000_000, ..ff::FIRST }).unwrap();
-        assert_eq!(b.afe.last(), Some(&(ff::CHANNEL, 0x28, ff::OffsetDac::of(&to).code(0))));
+        assert_eq!(b.afe.last(), Some(&(FIXTURE_CHANNEL, 0x28, ff::OffsetDac::of(&to).code(0))));
         assert_eq!((o.settings.vertical.scale_nv, o.cal.selection().slot), (100_000_000, to.selection().slot));
         assert_eq!(o.afe.words()[0x28], ff::OffsetDac::of(&to).code(0));
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
@@ -2004,7 +2240,7 @@ mod tests {
         }
         lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "ac", 0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        assert_eq!(b.afe, [(ff::CHANNEL, 7, 0x4440)], "AC: register 7 bit 15 cleared, alone");
+        assert_eq!(b.afe, [(FIXTURE_CHANNEL, 7, 0x4440)], "AC: register 7 bit 15 cleared, alone");
         lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "gnd", 0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         assert_eq!(b.afe.len(), 1, "GND: nothing on the front end");
@@ -2057,7 +2293,7 @@ mod tests {
         let book = book();
         let cal = book.cal(&ff::FIRST).unwrap();
         let mut afe = [[0u16; 26]; 4];
-        afe[ff::CHANNEL] = std::array::from_fn(|i| 0x100 + i as u16);
+        afe[FIXTURE_CHANNEL] = std::array::from_fn(|i| 0x100 + i as u16);
         let state = handover::State {
             boot: String::new(),
             serial: 1,
@@ -2071,8 +2307,8 @@ mod tests {
             dac: ff::OffsetDac::of(&cal),
             extra_cal: [None; 4],
             scope: ff::Scope {
-                shape: ff::AcquisitionShape::Single(ff::AnalogChannel::Ch4),
                 fpga: adc_start::Fpga { s105c: ff::coarse_gain_word(1), ..Default::default() },
+                shape: ff::AcquisitionShape::Single(ff::AnalogChannel::Ch4),
                 ..ff::Scope::default()
             },
             adc: adc_start::Shadows {
@@ -2083,19 +2319,23 @@ mod tests {
             gear: [None, None, None, Some(ff::Gear::Released)],
             taken: None,
         };
-        let prepared = Own::check_handover(&state, &book, None).unwrap();
+        let no_others = || [None, None, None, None];
+        let prepared = Own::check_handover(&state, &book, no_others()).unwrap();
         let o = Own::new(&state, book.clone(), prepared, fixture_session(state.scope));
         let words = o.afe.words();
         assert_eq!((words[6], words[7], words[0x20], words[0x37]), (0x100, 0x101, 0x102, 0x100 + 25));
         let mut other = state.clone();
         other.dac.zero += 1;
-        assert!(Own::check_handover(&other, &book, None).err().unwrap().contains("do not give the start's"));
+        assert!(Own::check_handover(&other, &book, no_others()).err().unwrap().contains("do not give the start's"));
         let mut other = state.clone();
         other.gain *= 1.5;
-        assert!(Own::check_handover(&other, &book, None).is_err());
+        assert!(Own::check_handover(&other, &book, no_others()).is_err());
         let mut other = state.clone();
         other.scope.fpga.s105c = ff::coarse_gain_word(2);
-        assert!(Own::check_handover(&other, &book, None).is_err(), "the same effective gain at another ADC gain code");
+        assert!(
+            Own::check_handover(&other, &book, no_others()).is_err(),
+            "the same effective gain at another ADC gain code"
+        );
     }
 
     // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking
@@ -2178,7 +2418,7 @@ mod tests {
         let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
         assert!(!o.session.has_capture_or_playback() && b.reads.is_empty());
-        assert_eq!(o.slope, Slope::Rising);
+        assert!(matches!(o.session.trigger(), ff::Trigger::Edge { slope: Slope::Rising, .. }));
         assert!(writes(&b, 0x205c).is_empty());
         let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
         let mut stopped = Board::default();
@@ -2194,7 +2434,7 @@ mod tests {
         let mode = writes.iter().rposition(|x| x.0 == 'w' && x.1 == 0x205c).unwrap();
         let arm = writes.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
         assert!(mode < arm);
-        assert_eq!(o.slope, Slope::Falling);
+        assert!(matches!(o.session.trigger(), ff::Trigger::Edge { slope: Slope::Falling, .. }));
     }
 
     #[test]
@@ -2238,9 +2478,9 @@ mod tests {
         let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
         assert!(low < arm);
         assert_eq!(writes(&b, 0x2274), [1_250_000], "the 5 ms floor exceeds the requested holdoff");
-        let old = asked(&out, o.scope()).unwrap();
+        let old = asked(&out, o.scope(), o.primary).unwrap();
         lock(&out).want.as_mut().unwrap().holdoff = 1.0;
-        assert!(o.changed(asked(&out, o.scope()), &old));
+        assert!(o.changed(asked(&out, o.scope(), o.primary), &old));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("990 ms maximum"));
         assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");

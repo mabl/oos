@@ -4,9 +4,9 @@
 //! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board (docs/mho.md, "OOS's own start").
 //! `oos-mho-live` runs it at boot in an image that starts acquisition,
 //! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, without census 4 and with one
-//! frame, at CH4's scale `--scale-mv` (whole mV/div at CH4's input, a key of the 1 MOhm grid, 1 to 10000, default 50:
-//! the first target's), CH4's offset `--offset-mv` and the trigger level `--level-mv` (whole mV at CH4's input, default
-//! 0, within the scale's limits: `first_frame::check_settings`, the offset within the data sheet's range of the scale
+//! frame, at the scale `--scale-mv` (whole mV/div at each input, a key of the 1 MOhm grid, 1 to 10000, default 50),
+//! offset `--offset-mv` and trigger level `--level-mv` (whole mV at the input, default 0,
+//! within the scale's limits: `first_frame::check_settings`, the offset within the data sheet's range of the scale
 //! and then within the input limit of its record's input gain), at the time base `--timebase-ns` (whole ns/div, a step
 //! of the 1-2-5 grid, default 200000: the first target's 200 us/div) and the depth `--depth` (points, default 10000),
 //! a pair that `horizontal::view` covers, at position 0: the supplies, the clock (OOS's own table), the FPGA, PCIe,
@@ -38,7 +38,7 @@
 use super::bringup as bu;
 use oos_hal::dho::bus::Bus;
 use oos_hal::dho::gpio::Line;
-use oos_hal::mho::{acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover};
+use oos_hal::mho::{acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover, start_inputs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,8 @@ use std::time::{Duration, Instant};
 const ZONE_LIMIT_MS: u64 = 5000;
 const ZONE_POLL_MS: u64 = 100;
 
-/// The start's setting from `--scale-mv` (CH4's scale at its input, whole mV/div, once, a key of the 1 MOhm grid; 50
-/// when not given), DC, full bandwidth, `--offset-mv` and `--level-mv` (`bringup::offset_level`: CH4's offset and the
+/// The start's setting from `--scale-mv` (scale at the input, whole mV/div, once, a key of the 1 MOhm grid; 50
+/// when not given), DC, full bandwidth, `--offset-mv` and `--level-mv` (`bringup::offset_level`: the offset and
 /// trigger level at its input, whole mV, 0 when not given, each once, within the scale's limits), the sweep AUTO (the
 /// self-test needs no signal).
 fn settings(args: &[String]) -> Result<ff::Settings, String> {
@@ -90,7 +90,7 @@ fn horizontal(args: &[String]) -> Result<ff::Horizontal, String> {
             .parse::<u32>()
             .ok()
             .filter(|d| ff::DEPTHS.contains(d))
-            .ok_or("--depth takes the points 1000, 10000, 100000 or 1000000")?,
+            .ok_or("--depth takes the points 1000, 10000, 100000, 1000000, 10000000, 25000000, 50000000 or 100000000")?,
     };
     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
     ff::view(&h)?;
@@ -106,8 +106,7 @@ struct Inputs {
     image: &'static str,
     words: Vec<u32>,
     source: String,
-    cal: ff::Cal,
-    pair: Option<ff::Cal>,
+    cal: [Option<ff::Cal>; 4],
     files: Vec<String>,
     model: String,
     mode0: adc_start::Mode0,
@@ -166,15 +165,15 @@ fn run_start(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (channel, pair) = (shape.trigger(), shape.is_pair());
+    let channel = shape.trigger();
     let ch = channel.index() + 1;
-    let inputs_name = if pair { "CH1+CH4".to_string() } else { format!("CH{}", ch) };
+    let inputs_name = shape.active().map(|(_, c)| format!("CH{}", c.index() + 1)).collect::<Vec<_>>().join("+");
     println!(
         "mho-start --own: OOS's own start of the acquisition board: {} at 1 MOhm, DC, edge trigger \
          on CH{}, sweep AUTO", inputs_name, ch
     );
     let (settings, h, v) = match settings(args).and_then(|s| horizontal(args).map(|h| (s, h))) {
-        Ok((s, h)) => match ff::view_for(&h, pair) {
+        Ok((s, h)) => match shape.view(&h, ff::Processing::Normal) {
             Ok(v) => (s, h, v),
             Err(e) => {
                 println!("RESULT: refused: {}; nothing switched on", e);
@@ -228,28 +227,17 @@ fn run_start(args: &[String]) -> i32 {
     let mut configured = None;
     match start(&inputs, &mut session, &mut configured) {
         Ok(()) => {
-            println!(
-                "{}",
-                handover::selected_result_line(
-                    inputs.serial,
-                    inputs.settings.vertical.scale_nv,
-                    &inputs.horizontal,
-                    channel,
-                    pair
-                )
-            );
+            println!("{}", handover::result_line_for(inputs.serial, inputs.settings.vertical.scale_nv, &inputs.horizontal, shape));
             0
         }
         Err((step, e)) => {
             let had_target = configured.is_some();
-            let off = session
-                .shutdown_releasing(configured.take(), || {
-                    if had_target {
-                        println!("mho-start: the acquisition stopped");
-                    }
-                    supplies_off()
-                })
-                .unwrap_or_else(|e| e);
+            let off = session.shutdown_releasing(configured.take(), || {
+                if had_target {
+                    println!("mho-start: the acquisition stopped");
+                }
+                supplies_off()
+            }).unwrap_or_else(|e| e);
             println!("RESULT: the own start stopped at {}: {}; {}", step, e, off);
             1
         }
@@ -257,23 +245,19 @@ fn run_start(args: &[String]) -> i32 {
 }
 
 fn selection(args: &[String]) -> Result<ff::AcquisitionShape, String> {
-    use oos_hal::mho::start_inputs;
-    if args.iter().filter(|a| *a == "--channel").count() > 1 {
-        return Err("--channel given twice".into());
-    }
-    if args.iter().filter(|a| *a == "--trigger-channel").count() > 1 {
-        return Err("--trigger-channel given twice".into());
+    for k in ["--channel", "--trigger-channel"] {
+        if args.iter().filter(|a| *a == k).count() > 1 {
+            return Err(format!("{k} given twice"));
+        }
     }
     let trigger = super::opt(args, "--trigger-channel").map(start_inputs::channel).transpose()?;
-    let selected = match super::opt(args, "--channel") {
-        Some(list) => start_inputs::explicit(list, trigger)?,
-        None if trigger.is_some() => return Err("--trigger-channel requires --channel".into()),
-        None => start_inputs::read()?,
-    };
-    if selected.is_pair() && selected.mask() != 9 || selected.lanes() > 2 {
-        return Err("this own start supports singles or CH1+CH4".into());
+    if let Some(list) = super::opt(args, "--channel") {
+        start_inputs::explicit(list, trigger)
+    } else if trigger.is_some() {
+        Err("--trigger-channel requires --channel".into())
+    } else {
+        start_inputs::read()
     }
-    Ok(selected)
 }
 
 /// The ADCs' and front ends' supplies switched off in shutdown order (`bringup::power_down`),
@@ -296,11 +280,7 @@ fn supplies_off() -> Result<String, String> {
 /// hand-over removal is attempted (`forget`), it switches (`off`) even if removal failed. It exits 0 only when the
 /// hand-over is gone and every supply switched off, else 1 with the
 /// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
-fn power_off(
-    args: &[String],
-    forget: impl FnOnce() -> Result<(), String>,
-    off: impl FnOnce() -> Result<String, String>,
-) -> i32 {
+fn power_off(args: &[String], forget: impl FnOnce() -> Result<(), String>, off: impl FnOnce() -> Result<String, String>) -> i32 {
     if !args.iter().any(|a| a == "--yes") {
         println!("mho-start --own --power-off: switches the ADCs' and front ends' supplies off; run again with --yes");
         return 0;
@@ -311,28 +291,16 @@ fn power_off(
     let said = off.unwrap_or_else(|e| e);
     match forgotten {
         Ok(()) => println!("RESULT: the own start's supplies: {}", said),
-        Err(e) => println!(
-            "RESULT: the own start's supplies: {}; earlier hand-over could not be removed: {}; power the unit off",
-            said, e
-        ),
+        Err(e) => println!("RESULT: the own start's supplies: {}; earlier hand-over could not be removed: {}; power the unit off", said, e),
     }
-    if ok {
-        0
-    } else {
-        1
-    }
+    if ok { 0 } else { 1 }
 }
 
 /// The inputs from the options and the unit, each checked, with the checked offset and level `settings` and the
 /// horizontal setting `horizontal`: the hardware
 /// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
 /// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
-fn inputs(
-    args: &[String],
-    settings: ff::Settings,
-    horizontal: ff::Horizontal,
-    shape: ff::AcquisitionShape,
-) -> Result<Inputs, String> {
+fn inputs(args: &[String], settings: ff::Settings, horizontal: ff::Horizontal, shape: ff::AcquisitionShape) -> Result<Inputs, String> {
     let given = match super::opt(args, "--hw-code") {
         Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
         None => None,
@@ -345,22 +313,14 @@ fn inputs(
         return Err(format!("no FPGA image for hardware code {}", code));
     };
     let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
-    let bu::FirstFrameFiles { first: cal, other, description, model, paths: mut files } = bu::first_frame_files_for(
-        super::opt(args, "--model"),
-        &dirs,
-        &settings.vertical,
-        shape.physical_input(0).expect("first input").index(),
-        shape.is_pair(),
-    )?;
-    for c in std::iter::once(&cal).chain(other.as_ref()) {
+    let bu::FirstFrameFiles { channels: cal, description, model, paths: mut files } =
+        bu::first_frame_files_for(super::opt(args, "--model"), &dirs, &settings.vertical, shape)?;
+    for c in cal.iter().flatten() {
         ff::check_settings(&settings, c.offset_limit_nv())?;
     }
     println!("mho-start: the start's calibration: {}", description);
     let (mode0, adc_from) = bu::cal_adc(&dirs)?;
     println!("mho-start: {}: passed, its mode-0 fields within their ranges", adc_from);
-    if let Some(ch4) = &other {
-        println!("mho-start: CH4 at the same scale: bank {} record {}", ch4.selection().bank, ch4.selection().slot);
-    }
     let (words, source) = bu::clock_source(code, None)?;
     files.push(adc_from);
     Ok(Inputs {
@@ -372,7 +332,6 @@ fn inputs(
         words,
         source,
         cal,
-        pair: other,
         files,
         model,
         mode0,
@@ -450,45 +409,30 @@ fn start(
         (status & ff::spu::SWEEP_STATUS_NORMAL != 0) as u8
     );
     let e = step("hand-over");
-    let front = i.cal.selection().channel;
-    let selected = if ch == front { &i.cal } else { i.pair.as_ref().expect("active trigger") };
-    let other = i.pair.as_ref().map(|cal| if ch == front { cal } else { &i.cal });
-    session
-        .publish(|scope| {
-            handover::write(
-                Path::new(handover::STATE),
-                &handover::State {
-                    boot: i.boot.clone(),
-                    serial: i.serial,
-                    hw_code: i.code,
-                    model: i.model.clone(),
-                    selector: i.cal.selection().selector,
-                    cal: i.files.clone(),
-                    settings: i.settings,
-                    horizontal: i.horizontal,
-                    gain: ff::wpu(selected.record.gain).effective,
-                    dac: ff::OffsetDac::of(selected),
-                    extra_cal: std::array::from_fn(|c| {
-            other.filter(|cal| cal.selection().channel == c)
-                .map(|cal| (ff::wpu(cal.record.gain).effective, ff::OffsetDac::of(cal)))
-        }),
-                    scope,
-                    adc: shadows,
-                    afe,
-                    gear: std::array::from_fn(|c| {
-                        if c == front {
-                            Some(ff::GEAR_HIZ[i.cal.input() + 1])
-                        } else if c == ff::CHANNEL {
-                            i.pair.as_ref().map(|cal| ff::GEAR_HIZ[cal.input() + 1])
-                        } else {
-                            None
-                        }
-                    }),
-                    taken: None,
-                },
-            )
-        })
-        .map_err(e)?;
+    let cal_for = |c: usize| {
+        let lane = i.shape.wire_lane(ff::AnalogChannel::from_index(c).expect("physical input"))?;
+        i.cal[lane].as_ref()
+    };
+    let primary = cal_for(ch).expect("active trigger");
+    let gain_and_dac = |c: &ff::Cal| (ff::wpu(c.record.gain).effective, ff::OffsetDac::of(c));
+    session.publish(|scope| handover::write(Path::new(handover::STATE), &handover::State {
+        boot: i.boot.clone(),
+        serial: i.serial,
+        hw_code: i.code,
+        model: i.model.clone(),
+        selector: primary.selection().selector,
+        cal: i.files.clone(),
+        settings: i.settings,
+        horizontal: i.horizontal,
+        gain: ff::wpu(primary.record.gain).effective,
+        dac: ff::OffsetDac::of(primary),
+        extra_cal: std::array::from_fn(|c| if c == ch { None } else { cal_for(c).map(gain_and_dac) }),
+        scope,
+        adc: shadows,
+        afe,
+        gear: std::array::from_fn(|c| cal_for(c).map(|cal| ff::GEAR_HIZ[cal.input() + 1])),
+        taken: None,
+    })).map_err(e)?;
     println!("mho-start: the board's state handed over in {} (RAM, root's alone)", handover::STATE);
     Ok(())
 }
@@ -501,28 +445,27 @@ fn first_target(
     shadows: &mut adc_start::Shadows,
     fpga: &mut adc_start::Fpga,
 ) -> Result<(ff::View, [[u16; 26]; 4]), String> {
-    let front = i.shape.physical_input(0).expect("first input");
-    let ch = front.index();
-    let shadow =
-        |c: usize| chips.get(c).map(|c| ff::afe_shadows(&c.words)).ok_or_else(|| format!("CH{} was not set up", c + 1));
-    let afe = ff::AfeShadow::from_registers(front, &shadow(ch)?);
-    if let Some(cal) = &i.pair {
-        let mut shadow = [afe, ff::AfeShadow::from_registers(ff::AnalogChannel::Ch4, &shadow(ff::CHANNEL)?)];
-        let view = session.start_pair(
-            io,
-            (i.shape.trigger(), [(&i.cal, &i.settings), (cal, &i.settings)]),
-            &i.horizontal,
-            (shadows, fpga),
-            &mut shadow,
-            cal.pair_adc()?,
-        )?;
+    let ch = i.shape.trigger().index();
+    let shadow = |c: usize| {
+        chips.get(c).map(|c| ff::afe_shadows(&c.words)).ok_or_else(|| format!("CH{} was not set up", c + 1))
+    };
+    if i.shape.lanes() != 1 {
+        let mut active = [None; 4];
+        for (lane, input) in i.shape.active() {
+            active[lane] = Some(ff::AfeShadow::from_registers(input, &shadow(input.index())?));
+        }
+        let channels = std::array::from_fn(|lane| i.cal[lane].as_ref().map(|cal| (cal, &i.settings)));
+        let view = session.start_group(io, i.shape, channels, &i.horizontal, (shadows, fpga), &mut active)?;
         let mut all = afe_words(chips, &[], ch);
-        for (c, channel) in ff::PAIR_CHANNELS.into_iter().enumerate() {
-            all[channel.index()] = handover::AFE_REGS.map(|r| shadow[c].words()[r as usize]);
+        for (lane, channel) in i.shape.active() {
+            let shadow = active[lane].as_ref().expect("configured AFE");
+            all[channel.index()] = handover::AFE_REGS.map(|r| shadow.words()[r as usize]);
         }
         return Ok((view, all));
     }
-    let (report, res) = session.start_single(io, (&i.cal, &i.settings, &i.horizontal), (shadows, fpga), &afe);
+    let afe = ff::AfeShadow::from_registers(i.shape.trigger(), &shadow(ch)?);
+    let cal = i.cal[0].as_ref().expect("single calibration");
+    let (report, res) = session.start_single(io, (cal, &i.settings, &i.horizontal), (shadows, fpga), &afe);
     for l in ff::report_lines(&report, false) {
         println!("mho-start: {}", l);
     }
@@ -576,7 +519,6 @@ fn wait_zone() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oos_hal::mho::start_inputs;
     use std::cell::RefCell;
 
     fn own_argv(args: &[&str]) -> Vec<String> {
@@ -670,19 +612,24 @@ mod tests {
 
     // Break it catches: a channel taken from a value that is not the literal digit ("+1", "04"), the default not CH4.
     #[test]
-    fn own_channel_option_is_one_based_and_defaults_to_ch4() {
-        assert_eq!(
-            selection(&["--channel".into(), "1,4".into()]).unwrap(),
-            ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap()
-        );
+    fn own_channel_option_is_one_based_and_checks_the_requested_source() {
+        assert_eq!(selection(&["--channel".into(), "1,4".into()]).unwrap().pair_inputs(), Some(ff::PairInputs::Ch1Ch4));
         for n in 1..=4 {
             let args = ["--channel".to_owned(), n.to_string()];
             assert_eq!(selection(&args).unwrap().trigger().index(), n - 1);
         }
-        for n in ["0", "5", "1+4", "bad", "+1", "01", "04", " 1", "1 ", ""] {
+        for n in ["0", "5", "1+4", "bad", "+1", "01", "04", " 1", "1 ", "", "1,1", "4,1", "1,4,", "1,,4"] {
             assert!(selection(&["--channel".into(), n.into()]).is_err());
         }
+        for mask in 1u32..=15 {
+            let list = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",");
+            let shape = selection(&["--channel".into(), list]).unwrap();
+            assert_eq!(shape.mask(), mask);
+            assert_eq!(shape.trigger().index(), mask.trailing_zeros() as usize);
+        }
         assert!(selection(&["--channel".into(), "1".into(), "--channel".into(), "4".into()]).is_err());
+        let args = ["--channel", "1,4", "--trigger-channel", "4"].map(str::to_string);
+        assert_eq!(selection(&args).unwrap().trigger(), ff::AnalogChannel::Ch4);
     }
 
     // Break it catches: `--power-off --yes` exiting 0 when a supply write failed, or 1 when both switched; a switch
@@ -725,10 +672,7 @@ mod tests {
     #[test]
     fn the_offset_and_level_are_whole_millivolts_within_the_limits() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            settings(&a(&["--yes"])).unwrap(),
-            ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST }
-        );
+        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST });
         let s = settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--yes"])).unwrap();
         assert_eq!((s.offset_nv, s.level_nv, s.sweep), (-150_000_000, 150_000_000, ff::Sweep::Auto));
         assert!(settings(&a(&["--offset-mv", "1000", "--level-mv", "-1225"])).is_ok());
@@ -786,7 +730,7 @@ mod tests {
             (a(&["--timebase-ns", "300"]), "--timebase-ns takes whole nanoseconds"),
             (a(&["--timebase-ns", "-200000"]), "--timebase-ns takes whole nanoseconds"),
             (a(&["--timebase-ns", "99999999999999999"]), "--timebase-ns takes whole nanoseconds"),
-            (a(&["--depth", "10k"]), "--depth takes the points 1000, 10000, 100000 or 1000000"),
+            (a(&["--depth", "10k"]), "--depth takes the points"),
             (a(&["--depth", "5000000"]), "--depth takes the points"),
             (a(&["--depth", "0"]), "--depth takes the points"),
             (a(&["--timebase-ns", "1000"]), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
@@ -805,10 +749,16 @@ mod tests {
     #[test]
     fn the_front_ends_words_are_handed_over_per_chip() {
         let chips: Vec<afe_init::Chip> = (0..4)
-            .map(|c| afe_init::Chip { chip: c, words: [c as u16 + 1; 6], status_rest: 0, writes: 0, reads: 0 })
+            .map(|c| afe_init::Chip {
+                chip: c,
+                words: [c as u16 + 1; 6],
+                status_rest: 0,
+                writes: 0,
+                reads: 0,
+            })
             .collect();
         let ch4: Vec<(u8, u16)> = handover::AFE_REGS.iter().map(|&r| (r, 0x4000 | r as u16)).collect();
-        let w = afe_words(&chips, &ch4, ff::CHANNEL);
+        let w = afe_words(&chips, &ch4, ff::AnalogChannel::Ch4.index());
         assert_eq!(w[3], handover::AFE_REGS.map(|r| 0x4000 | r as u16));
         for c in 0..3 {
             let after = afe_init::shadows_after(&chips[c].words);

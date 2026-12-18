@@ -14,6 +14,7 @@ pub(crate) struct Record {
     pub depth: u32,
     pub dt: f64,
     pub t0: f64,
+    pub shape: oos_hal::mho::first_frame::AcquisitionShape,
     pub scale: [Option<(f64, f64)>; crate::model::NCH],
 }
 

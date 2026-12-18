@@ -375,11 +375,28 @@ selector 10 takes four successive positions from each bank.
 
 At or below 500 MSa/s the preliminary correction call in grouped mode
 application clears `0x1574` bit 0 without a reset, slot write or wait. The
-final call after the rate write does the same for CH1+CH4. For one input both calls set that
+final call after the rate write does the same. For one input both calls set that
 bit and wait 20 ms. The correction-slot reset and retention on the FPGA are
 not established (G-ACQ-25). A failed mode application does not publish an
 applied state. These are software sequences; the new grouped modes have not
 run on hardware.
+
+Grouped Normal configuration uses two wire slots for a pair and four for
+three or four inputs. A pair's payload alternates its two inputs in ascending
+channel order. In four-lane mode, the payload has one slot per physical input;
+the application skips the unselected slot when publishing traces. The ADC
+still gets the four-lane mux and all four timing fields. The disabled input
+keeps its front-end and coarse-gain byte; its waveform gain is zero. This is
+the software association, not a physical lane identification.
+
+Each active input supplies its own 1 MOhm vertical records and comparator
+coordinates. The comparator source is the master of the channel delays.
+Pairs use the two-lane residual rule; the four-lane path uses the relative
+board vector `[0, −500, −250, −750]` ps. Both grouped paths round waveform
+fine codes to the nearest sample, with half-samples away from zero. The
+unextended per-lane depth caps are 50M and 25M. Four-lane screen compression
+also accounts for the byte limit of one DMA read without changing native
+record depth or the requested per-lane window.
 
 ### 1.4 The first acquisition (hardware code 3)
 
@@ -992,6 +1009,30 @@ These observations cover MHO954, MHO98 and MHO934 units, including MHO934 and MH
   11 (AUTO 0x6080, NORMAL 0x6800). 0x4060/0x4064 never change (0x4c4b40 / 0x61a8).
 - The TPU's time units: holdoff 4 ns (100 ns: 25, 1 us: 250, 8 ns: 2), pulse width 1 ns (100 ns: 100), the idle time
   of the Nth-edge trigger 4 ns (1 us: 250). OOS's DHO800/DHO900 conversion scaled by 1.6 at 2 GHz gives the same.
+
+#### Analog pulse on the own path
+
+The configured session accepts positive and negative pulse width, with greater-than, less-than or within-range
+conditions on an acquired analog source at up to 500 MSa/s. Pulse uses the source's DC trigger coordinates even if
+Edge kept AC coupling: the level includes the vertical offset, and the level words use directions A=1 and B=0.
+Pulse selects IIR code 0 on that source. Positive pulse uses comparator bank B for both event inputs, with
+qualifiers 1 and 0 and pattern codes 2/0, 1/0. Negative pulse uses bank A for both inputs, with qualifiers 0 and 1
+and patterns 2/1, 1/0. Engine A's selector is 0, 1 or 2 respectively; the analog bypass and mode fields are zero.
+Engine B is not written.
+
+The two width arguments run from 1 ns to 10 s. The encoder rounds each up to 250 ps, adds 0.5 ns, then truncates to
+whole nanoseconds. It sends both low words followed by their packed high halves. For a single-bound condition,
+only its active bound controls the match; the encoder keeps the other bound unless it must move it to keep the
+pair ordered, within the accepted interval. Within-range requires two distinct ordered values in the encoded
+units. The screen and SCPI share a binary32 time model; at long durations that model cannot distinguish adjacent
+nanosecond values. The register unit does not establish physical timing precision.
+
+The session loads the pulse words after the capture's last stop. On return to Edge it restores both level words,
+the edge IIR even if the coupling did not change, holdoff and the complete edge engine sequence at that boundary.
+It preserves B's source and pattern for rising and falling, and replaces them for either-edge. It does not write
+R, the Nth counters, or the shared FSM controls. The convention associates the trigger with the terminating
+crossing (falling for positive pulse, rising for negative). Actual width-counting origin, equality, retained-field
+behavior and trigger-to-sample registration are **not yet verified on hardware**.
 
 ### 9.2 Start
 

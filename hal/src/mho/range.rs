@@ -7,8 +7,8 @@
 //! filter flags of the bandwidth. `first_frame` composes the first target and every later change of CH4's vertical
 //! setting from them (and re-exports them). Read from the unit's files only; nothing here touches the board.
 
-use super::adc_start::{self as start, PairMode, SingleMode};
-use super::first_frame::{spu, AfeOp, AnalogChannel, Gear, OffsetDac, CHANNEL, SCALE_NV};
+use super::adc_start::{self as start, PairMode, QuadMode, SingleMode};
+use super::first_frame::{spu, AfeOp, AnalogChannel, Gear, OffsetDac, SCALE_NV};
 use super::{afe_init, calfiles};
 use crate::dho::afe::Rec;
 
@@ -114,18 +114,12 @@ pub struct Cal {
 pub(super) enum ChannelAdc {
     Single(SingleMode),
     Pair(PairMode),
+    Quad(QuadMode),
 }
 
 impl Cal {
     pub fn selection(&self) -> &calfiles::Selection {
         &self.selection
-    }
-
-    pub fn pair_adc(&self) -> Result<&PairMode, &'static str> {
-        match &self.adc {
-            ChannelAdc::Pair(mode) => Ok(mode),
-            ChannelAdc::Single(_) => Err("the calibration is not for the CH1+CH4 ADC mode"),
-        }
     }
 
     pub(super) fn single_adc(&self, channel: AnalogChannel) -> Result<&SingleMode, &'static str> {
@@ -297,7 +291,8 @@ fn band_selector(model: u32, band: Band, scale_nv: i64) -> u32 {
 /// CH4's calibration from the payloads (`calfiles::check`) of `cal_vertical`, `cal_lsb`, `cal_afe_zero`,
 /// `cal_afe_bandwidth` and `cal_adc`, for a model of full-bandwidth selector `model`. Refused, naming the reason and no
 /// value: a payload too short for CH4's records or blocks, a mode-3 field out of its range.
-pub fn book(
+#[cfg(test)]
+pub(super) fn book(
     vertical: &[u8],
     lsb: &[u8],
     zero: &[u8],
@@ -305,7 +300,7 @@ pub fn book(
     adc: &[u8],
     model: u32,
 ) -> Result<Book, String> {
-    channel_book(vertical, lsb, zero, bandwidth, adc, model, CHANNEL)
+    channel_book(vertical, lsb, zero, bandwidth, adc, model, AnalogChannel::Ch4.index())
 }
 
 /// The calibration of one physical input (zero-based CH1–CH4), including its single-channel ADC mode fields.
@@ -327,7 +322,8 @@ pub fn channel_book(
 
 /// Both vertical calibration books from the same checked payloads. Validate only the ADC
 /// fields mode 6 uses, not the independent single-channel clock and delay banks.
-pub fn pair_books(
+#[cfg(test)]
+pub(super) fn pair_books(
     vertical: &[u8],
     lsb: &[u8],
     zero: &[u8],
@@ -337,8 +333,31 @@ pub fn pair_books(
 ) -> Result<[Book; 2], String> {
     let mode = ChannelAdc::Pair(start::pair_fields(adc, super::first_frame::PairInputs::Ch1Ch4)?);
     let a = vertical_book(vertical, lsb, zero, bandwidth, model, 0, mode.clone())?;
-    let b = vertical_book(vertical, lsb, zero, bandwidth, model, CHANNEL, mode)?;
+    let b = vertical_book(vertical, lsb, zero, bandwidth, model, AnalogChannel::Ch4.index(), mode)?;
     Ok([a, b])
+}
+
+/// Each enabled input gets its own high-impedance vertical, zero and bandwidth
+/// records, with a checked extent; all share the matching checked ADC mode.
+/// A three-input selection has an empty book at the disabled wire lane.
+pub fn layout_books(
+    payloads: [&[u8]; 5],
+    model: u32,
+    shape: super::first_frame::AcquisitionShape,
+) -> Result<[Option<Book>; 4], String> {
+    let [v, l, z, b, a] = payloads;
+    let mode = match shape.lane_mode() {
+        super::horizontal::LaneMode::Single => ChannelAdc::Single(start::mode_fields(a, shape.trigger())?),
+        super::horizontal::LaneMode::Pair => {
+            ChannelAdc::Pair(start::pair_fields(a, shape.pair_inputs().expect("pair inputs"))?)
+        }
+        super::horizontal::LaneMode::Quad => ChannelAdc::Quad(start::quad_fields(a)?),
+    };
+    let mut books = [None, None, None, None];
+    for (lane, channel) in shape.active() {
+        books[lane] = Some(vertical_book(v, l, z, b, model, channel.index(), mode.clone())?);
+    }
+    Ok(books)
 }
 
 fn vertical_book(
@@ -450,7 +469,8 @@ impl Book {
 }
 
 /// The checked inputs of the vertical setting `v` from the payloads (`book`, then `Book::cal`).
-pub fn cal(
+#[cfg(test)]
+pub(super) fn cal(
     vertical: &[u8],
     lsb: &[u8],
     zero: &[u8],
