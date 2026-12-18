@@ -438,6 +438,11 @@ impl Source {
             let mut g = hw(shared);
             // The memory latch can hold a fresh source before its first acquisition request.
             if memory_hold {
+                // the latch withdraws a pending FORCE as STOP does, also one given from STOP that it holds already
+                #[cfg(oos_board = "mho")]
+                {
+                    g.force = false;
+                }
                 publish_afg(&mut g, m);
                 (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
                 return g.final_ack >= req && g.queue.is_empty();
@@ -456,6 +461,12 @@ impl Source {
                 publish(m);
             }
             g.needs_raw = needs_raw;
+            // STOP cancels an unconsumed own-edge request. A FORCE pressed from STOP queues a new request and
+            // releases the hold; do not clear it when STOP is published again before that release is visible.
+            #[cfg(oos_board = "mho")]
+            if hold && !g.hold {
+                g.force = false;
+            }
             (g.hold, g.final_req) = (hold, req);
             return g.final_ack >= req && g.queue.is_empty();
         }
@@ -1859,5 +1870,26 @@ mod request_tests {
         assert_eq!(source.hw_trig_fired(), Some((3, Some(true))));
         assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
         assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
+    }
+}
+
+#[cfg(all(test, oos_board = "mho"))]
+mod own_request_tests {
+    use super::*;
+
+    // Break it catches: the memory latch keeping a FORCE given from STOP, so that the release after it fires a trigger
+    // nobody asked for any more; or STOP published again dropping a FORCE given from STOP before its release.
+    #[test]
+    fn the_memory_latch_withdraws_a_pending_force_and_stop_keeps_one_given_from_stop() {
+        let shared: crate::board::HwShared = Default::default();
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, true, 1, false, false, |_| {});
+        shared.lock().unwrap().force = true;
+        source.hw_hold(&mut m, true, 1, false, false, |_| {});
+        assert!(shared.lock().unwrap().force, "STOP published again withdrew a FORCE given from STOP");
+        source.hw_hold(&mut m, true, 1, false, true, |_| {});
+        let g = shared.lock().unwrap();
+        assert!(g.hold && !g.force, "the memory latch kept a pending FORCE");
     }
 }

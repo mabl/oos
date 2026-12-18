@@ -13,7 +13,8 @@
 //! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), the sweep,
 //! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, the board stopped after it),
 //! CH4's vertical setting (its scale on the 1 MOhm grid, 1 mV/div to 10 V/div at the input, its offset, DC, AC or GND
-//! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the trigger level and the
+//! coupling, full bandwidth or the 20 MHz limit; the probe ratio is the screen's factor), the edge trigger's
+//! level, slope, coupling, noise rejection and holdoff, and the
 //! horizontal setting (a time base, depth and position `first_frame::view` covers: with 10k points 2 us/div to
 //! 20 ms/div, the depths 1k to 1M, up to 500 MSa/s, the trigger point on the screen; the screen's position in whole
 //! sample periods), each applied with no capture armed, before the next one: the sweep (0x226c and AUTO's interval and
@@ -25,24 +26,25 @@
 //! limits, which `Mho::hold_to` keeps the screen in (a setting outside them or not covered reaching the thread is not
 //! applied, the last one stays and the status line says so). The screen starts from the start's scale, offset, level,
 //! time base and depth (`seed`), and the thread takes the screen's only once the screen holds them
-//! (`Want::own_seeded`). Every other setting stays the first target's (CH4 alone, an edge trigger on CH4 with DC
-//! coupling): `Mho::hold_to` puts the screen's back and says so. The FPGA's thermal zone is looked at once a second
-//! (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot trip). Where the transfer fails, this thread
-//! stops: a read of another size, a gate outside the armed range, no frame within 2 s with the sweep AUTO (which
-//! triggers by itself), the FPGA's zone failing its check, a front-end write or gear line that fails, or a hand-over
-//! that cannot be taken (another boot or start, taken before: an oos-ui started again after a crash, or calibration
-//! files that no longer give the start's inputs) end with the acquisition stopped and the ADCs' and front ends'
-//! supplies switched off, as after a failed start, the reason in the status line and in System info. oos-ui runs this
-//! thread only when started with `--mho-own` (`oos-mho-live` after the own start). At the first target's 200 us/div and
-//! 10k points the capture cycle ran on an MHO984 (hardware code 3) with the sweeps AUTO, NORMAL and SINGLE, STOP, the
-//! offset and level, and the scales from 5 mV/div to 5 V/div, AC, GND and the 20 MHz limit from the screen; the other
-//! time bases, depths and positions and the failure paths are not yet verified on hardware.
+//! (`Want::own_seeded`). Only an acquired input can trigger. `Mho::hold_to` restores unsupported settings and says so.
+//! The FPGA's thermal zone is looked at once a second (`board::check_fpga_zone`: there, enabled, the fan bound, below
+//! its hot trip). Where the transfer fails, this thread stops: a read of another size, a gate outside the armed range,
+//! no frame within 2 s with the sweep AUTO (which triggers by itself), the FPGA's zone failing its check, a front-end
+//! write or gear line that fails, or a hand-over that cannot be taken (another boot or start, taken before: an oos-ui
+//! started again after a crash, or calibration files that no longer give the start's inputs) end with the acquisition
+//! stopped and the ADCs' and front ends' supplies switched off, as after a failed start, the reason in the status line
+//! and in System info. oos-ui runs this thread only when started with `--mho-own` (`oos-mho-live` after the own
+//! start). At the first target's 200 us/div and 10k points the capture cycle ran on an MHO984 (hardware code 3) with
+//! the sweeps AUTO, NORMAL and SINGLE, STOP, the offset and level, and the scales from 5 mV/div to 5 V/div, AC, GND and
+//! the 20 MHz limit from the screen; the other time bases, depths and positions and the failure paths are not yet
+//! verified on hardware.
 
 use super::frames::publish_as;
 use crate::board::{lock, BasicStats, Frame, HwShared};
 use crate::model::Model;
 use oos_hal::mho::first_frame::{self as ff, Sweep};
 use oos_hal::mho::handover;
+use oos_hal::mho::tpu::Slope;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -93,6 +95,9 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     let k = &mut m.ch[channel];
     m.trig_level = (s.level_nv as f64 / 1e9 * k.probe as f64) as f32;
     m.slope = crate::model::Slope::Rise;
+    m.trig_coup = crate::model::TrigCoup::Dc;
+    m.trig_nrej = false;
+    m.holdoff = 0.0;
     super::set_horizontal(m, &s.horizontal);
     true
 }
@@ -103,6 +108,8 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
 /// the probe tip), the time base's step of the grid (None off it), the depth (None for Auto), the position in fs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
+    slope: Slope,
+    filter: ff::EdgeFilter,
     scale_nv: Option<i64>,
     offset_nv: i64,
     level_nv: i64,
@@ -132,6 +139,7 @@ struct Asked {
     hold: bool,
     auto: bool,
     single: bool,
+    holdoff: Result<i64, &'static str>,
     vertical: Option<Wanted>,
     other: Option<Wanted>,
     shape: ff::AcquisitionShape,
@@ -145,6 +153,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
         hold: g.hold,
         auto: false,
         single: false,
+        holdoff: Ok(ff::HOLDOFF_FS),
         vertical: None,
         other: None,
         shape: scope.shape,
@@ -155,6 +164,8 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     let w = g.want.as_ref()?;
     let want = |channel: usize| {
         w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == channel + 1)).flatten().map(|c| Wanted {
+            slope: w.trig.slope,
+            filter: if !scope.pair() || c.ch == w.trig.ch { w.trig.filter } else { ff::EdgeFilter::default() },
             scale_nv: ff::grid_key(c.scale),
             offset_nv: super::screen_nv(c.vertical.offset),
             level_nv: super::screen_nv(if !scope.pair() || c.ch == w.trig.ch {
@@ -183,6 +194,7 @@ fn asked(out: &HwShared, scope: ff::Scope) -> Option<Asked> {
     if w.own_seeded && a.vertical.is_none() {
         return None;
     }
+    a.holdoff = super::own_holdoff(w.holdoff);
     if scope.pair() && w.own_seeded {
         a.other = want(ff::CHANNEL);
         a.shape = scope.shape.with_trigger(ff::AnalogChannel::from_index(w.trig.ch.checked_sub(1)?).ok()?).ok()?;
@@ -217,6 +229,7 @@ fn scale_text(nv: i64) -> String {
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
 /// bank of the next capture, the frames handed over so far, the stamp of the request whose SINGLE frame was taken.
 struct Own {
+    slope: Slope,
     scope: ff::Scope,
     view: ff::View,
     settings: ff::Settings,
@@ -288,6 +301,7 @@ impl Own {
             return Err("the calibration files do not give the start's offset DAC inputs and gain".into());
         }
         Ok(Own {
+            slope: Slope::Rising,
             scope: s.scope,
             view: ff::view_for(&s.horizontal, s.scope.pair())?,
             settings: s.settings,
@@ -320,9 +334,7 @@ impl Own {
         let h = self.view.h;
         let ch = self.scope.channel().index() + 1;
         format!(
-            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} \
-             mV; CH{ch}'s scale, offset, coupling and 20 MHz limit, the trigger level, the time base, depth and position, \
-             the sweep, RUN and STOP follow the screen, other settings not yet",
+            "MHO900 (OOS's own start): CH{ch}, 1 MOhm, {}, {}{}, offset {} mV, {}, {} points{}, edge trigger on CH{ch} at {} mV",
             match v.coupling {
                 ff::Coupling::Dc => "DC",
                 ff::Coupling::Ac => "AC",
@@ -372,40 +384,61 @@ impl Own {
                 return Ok(false);
             }
         };
+        let source_is_ch1 = source == ff::AnalogChannel::Ch1;
+        let filter = if source_is_ch1 { a.filter } else { b.filter };
         let source_changed = self.scope.shape != request.shape;
-        let changed = first != self.settings || second != other.settings || h != self.view.h || source_changed;
+        let slope_changed = self.slope != a.slope;
+        let changed = first != self.settings
+            || second != other.settings
+            || h != self.view.h
+            || source_changed
+            || slope_changed
+            || self.scope.edge_filter != filter;
         if changed {
             self.idle(io);
         }
         let other = self.other.as_mut().expect("checked above");
         (self.probe, other.probe) = (a.probe(), b.probe());
         if first != self.settings {
-            self.scope.change_channel(
+            self.scope.change_channel_filtered(
                 io,
                 ff::SingleChannel::Ch1,
                 &mut self.afe,
                 (&self.settings, &self.cal),
-                (&first, &cal),
+                (&first, &cal, a.filter),
             )?;
             (self.settings, self.cal) = (first, cal);
         }
         if second != other.settings {
-            self.scope.change_channel(
+            self.scope.change_channel_filtered(
                 io,
                 ff::SingleChannel::Ch4,
                 &mut other.afe,
                 (&other.settings, &other.cal),
-                (&second, &cal4),
+                (&second, &cal4, b.filter),
             )?;
             (other.settings, other.cal) = (second, cal4);
         }
         let first = wave(&self.settings, &self.cal);
         let second = wave(&other.settings, &other.cal);
+        let (s, gain) =
+            if source_is_ch1 { (&self.settings, first.0.effective) } else { (&other.settings, second.0.effective) };
         if source_changed {
-            let s = if source == ff::AnalogChannel::Ch1 { &self.settings } else { &other.settings };
-            self.view = self.scope.pair_trigger(io, (source, s), &h, [first, second], self.settings.sweep)?;
+            self.view = self.scope.pair_trigger(
+                io,
+                (source, a.slope, filter, [&self.settings, &other.settings]),
+                &h,
+                [first, second],
+                self.settings.sweep,
+            )?;
             self.bank = 0;
+        } else {
+            self.scope.set_edge_filter(io, filter, s, gain);
+            if slope_changed {
+                self.scope.slope(io, a.slope);
+            }
         }
+        self.slope = a.slope;
         if h != self.view.h {
             self.view = self.scope.horizontal_for(io, &h, first, Some(second), self.settings.sweep)?;
             self.bank = 0;
@@ -436,7 +469,7 @@ impl Own {
                 return Ok(());
             }
         };
-        if to == self.settings && h == self.view.h {
+        if to == self.settings && h == self.view.h && w.slope == self.slope && w.filter == self.scope.edge_filter {
             if self.refused.take().is_some() {
                 self.waiting = false;
                 lock(out).status = self.status();
@@ -446,13 +479,23 @@ impl Own {
         self.refused = None;
         self.idle(io);
         if to != self.settings {
-            self.scope.change(io, &mut self.afe, (&self.settings, &self.cal), (&to, &cal))?;
+            self.scope.change_channel_filtered(
+                io,
+                self.scope.channel(),
+                &mut self.afe,
+                (&self.settings, &self.cal),
+                (&to, &cal, w.filter),
+            )?;
             (self.settings, self.cal) = (to, cal);
         }
+        let (wpu, band) = wave(&self.settings, &self.cal);
+        self.scope.set_edge_filter(io, w.filter, &self.settings, wpu.effective);
+        if w.slope != self.slope {
+            self.scope.slope(io, w.slope);
+            self.slope = w.slope;
+        }
         if h != self.view.h {
-            let v = &self.settings.vertical;
-            let w = ff::wpu_of(self.cal.record.gain, v.coupling, self.settings.offset_nv, v.scale_nv);
-            self.view = self.scope.horizontal(io, &h, &w, v.band, self.settings.sweep)?;
+            self.view = self.scope.horizontal(io, &h, &wpu, band, self.settings.sweep)?;
             self.bank = 0;
         }
         self.waiting = false;
@@ -470,7 +513,7 @@ impl Own {
         if (Asked { stamp: now.stamp, ..a }) == *now {
             return false;
         }
-        if (a.hold, a.auto, a.single) != (now.hold, now.auto, now.single) {
+        if (a.hold, a.auto, a.single, a.holdoff) != (now.hold, now.auto, now.single, now.holdoff) {
             return true;
         }
         let only_vertical = |w: Wanted| Wanted { delay_fs: 0, ..w };
@@ -479,7 +522,7 @@ impl Own {
         }
         match (a.vertical, now.vertical) {
             (Some(x), Some(y)) if x.probe == y.probe => match (self.target(&x), self.target(&y)) {
-                (Ok(p), Ok(q)) => (p.0, p.2) != (q.0, q.2),
+                (Ok(p), Ok(q)) => (p.0, p.2, x.slope, x.filter) != (q.0, q.2, y.slope, y.filter),
                 _ => true,
             },
             _ => true,
@@ -493,12 +536,35 @@ impl Own {
         }
     }
 
+    fn follow_timers(&mut self, io: &mut impl ff::Io, sweep: Sweep, holdoff: i64) -> Result<(), &'static str> {
+        let changed = holdoff != self.scope.holdoff.unwrap_or(ff::HOLDOFF_FS);
+        if changed || sweep != self.settings.sweep {
+            self.idle(io);
+            if changed {
+                self.scope.set_holdoff(io, holdoff, sweep, &self.view)?;
+            } else {
+                self.scope.sweep(io, sweep, &self.view);
+            }
+            self.settings.sweep = sweep;
+        }
+        Ok(())
+    }
+
+    fn check_request(&self, now: &Asked) -> Result<(), String> {
+        if let Some(w) = now.vertical {
+            self.target(&w)?;
+        }
+        if let (Some(w), Some(other)) = (now.other, self.other.as_ref()) {
+            vertical(&w, other.settings, &other.cal, &other.book)?;
+        }
+        Ok(())
+    }
+
     /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep and CH4's setting the
     /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then
     /// every `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
-    /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
-    /// the screen's stamp of the request the capture was armed for (`Asked::stamp`); after a SINGLE's frame the stop,
-    /// and nothing armed while the screen asks the SINGLE of that stamp. Err stops the thread.
+    /// anew), AUTO's limit, a queued FORCE and the gate, until frames are readable; the read and the frames handed to
+    /// the screen with the screen's stamp of the arm; after a SINGLE's frame the stop. Err stops the thread.
     fn pass(
         &mut self,
         io: &mut impl ff::Io,
@@ -525,12 +591,25 @@ impl Own {
             return Ok(Pass::Held);
         }
         self.single_done = None;
+        let holdoff = match now.holdoff {
+            Ok(holdoff) => holdoff,
+            Err(why) => {
+                self.idle(io);
+                lock(out).status = format!("{}; not applied: {}", self.status(), why);
+                return Ok(Pass::Held);
+            }
+        };
         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
-        if sweep != self.settings.sweep {
+        if let Err(why) = self.check_request(&now) {
+            // A successful continuous read leaves playback requested even though its frame has been published.
             self.idle(io);
-            self.scope.sweep(io, sweep, &self.view);
-            self.settings.sweep = sweep;
+            if self.scope.pair() || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
+                self.waiting = false;
+                lock(out).status = format!("{}; not applied: {}", self.status(), why);
+            }
+            return Ok(Pass::Held);
         }
+        self.follow_timers(io, sweep, holdoff)?;
         if self.scope.pair() {
             if !self.follow_pair(io, out, &now)? {
                 self.idle(io);
@@ -561,6 +640,9 @@ impl Own {
                     "no frame readable within {} s of the arm with the sweep AUTO, which triggers by itself",
                     ff::TRIGGER_LIMIT_US / 1_000_000
                 ));
+            }
+            if std::mem::take(&mut lock(out).force) {
+                self.scope.force(io);
             }
             if let Some(n) = self.scope.gate(io, base, frames)? {
                 break n;
@@ -615,7 +697,7 @@ fn vertical(
     let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, ..from };
     let key = |v: ff::Vertical| (v.scale_nv, v.band);
     let cal = if key(vertical) == key(from.vertical) { current.clone() } else { book.cal(&vertical)? };
-    ff::check_settings(&to, cal.offset_limit_nv())?;
+    w.filter.coupling.check(&to, cal.offset_limit_nv())?;
     Ok((to, cal))
 }
 
@@ -977,6 +1059,7 @@ mod tests {
         afe: Vec<(usize, u8, u16)>,
         gears: Vec<u8>,
         pair: bool,
+        force_releases: bool,
     }
 
     impl Bus for Board {
@@ -985,6 +1068,9 @@ mod tests {
             if off == 0x4014 {
                 self.base = v;
                 self.looks = 0;
+            }
+            if self.force_releases && off == ff::trig::MODE && v & ff::trig::FORCE != 0 {
+                self.never = false;
             }
         }
         fn rd(&mut self, off: u32) -> u32 {
@@ -1050,7 +1136,7 @@ mod tests {
         super::super::Want {
             chans: Vec::new(),
             tdiv: 200e-6,
-            trig: super::super::Trig { ch: 4, level: 0.0, slope: oos_hal::mho::tpu::Slope::Rising },
+            trig: super::super::Trig { ch: 4, level: 0.0, slope: Slope::Rising, filter: ff::EdgeFilter::default() },
             peak: false,
             depth: Some((5e6, 10_000)),
             la: None,
@@ -1136,6 +1222,7 @@ mod tests {
         afe[7] = 0xc440;
         afe[0x2e] = 0x1ecb;
         Own {
+            slope: Slope::Rising,
             scope,
             view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
@@ -1156,6 +1243,8 @@ mod tests {
     /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
+            slope: Slope::Rising,
+            filter: ff::EdgeFilter::default(),
             scale_nv: Some(ff::SCALE_NV),
             offset_nv,
             level_nv,
@@ -1170,28 +1259,6 @@ mod tests {
 
     fn ok() -> Result<(), String> {
         Ok(())
-    }
-
-    #[test]
-    fn a_missing_selected_input_stops_playback_once() {
-        let out = shared(want_at(true, 0.0, 0.0));
-        let mut io = Board { ready: 1, ..Default::default() };
-        let mut o = own();
-        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
-        assert!(o.busy && o.scope.fpga.s4004 & ff::SCU_RUN != 0);
-        let seq = lock(&out).frame.seq;
-        lock(&out).want.as_mut().unwrap().chans.clear();
-        let mut stopped = o.scope;
-        let mut stop = Board::default();
-        stopped.stop(&mut stop);
-        io.log.clear();
-        for _ in 0..2 {
-            assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
-            assert!(!o.busy);
-            assert_eq!(o.scope, stopped);
-            assert_eq!(io.log, stop.log);
-            assert_eq!(lock(&out).frame.seq, seq);
-        }
     }
 
     fn writes(b: &Board, off: u32) -> Vec<u32> {
@@ -1227,6 +1294,7 @@ mod tests {
             w.chans[0].vertical.offset = -0.02;
             w.chans[0].vertical.bw_mhz = 20;
             w.chans[0].vertical.ac = true;
+            w.trig.filter = ff::EdgeFilter { coupling: ff::EdgeCoupling::Ac, noise_reject: true };
         }
         let at = io.log.len();
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
@@ -1234,6 +1302,7 @@ mod tests {
             io.log[at..].iter().position(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN == 0).unwrap();
         let change = io.log[at..].iter().position(|x| x.0 == 'a').unwrap();
         assert!(stop < change);
+        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x8003));
         assert!(!io.afe.is_empty() && io.afe.iter().all(|a| a.0 == 0));
         assert_eq!(o.scope.s1004 & ff::spu::FILTER_FLAGS, 0x0030_0000);
         let second = lock(&out).frame.clone();
@@ -1258,13 +1327,35 @@ mod tests {
             "apply fine delays once, at the new rate"
         );
         assert_eq!(writes(&io, ff::spu::RATE).last(), Some(&0x8004));
-        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800c));
+        assert_eq!(writes(&io, ff::trig::IIR).last(), Some(&0x800f), "same coupling, a different source");
+        assert_eq!(writes(&io, ff::trig::LEVEL_A[3]).last().unwrap() & 0xffff, 0x8000);
+        assert_eq!(writes(&io, 0x2004).last().unwrap() & 0xffff, 0x8000, "CH1's dormant comparator is centred");
         assert_eq!(o.scope.mask(), ff::PAIR_MASK);
         assert_eq!(lock(&out).frame.ch, second.ch);
         lock(&out).want.as_mut().unwrap().chans[1].fifty = true;
         assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("50 Ohm"));
         assert_eq!(io.reads.len(), 3);
+    }
+
+    #[test]
+    fn slope_changes_before_arm_and_only_once() {
+        let mut w = want_at(true, 0.0, 0.0);
+        w.trig.slope = Slope::Either;
+        let out = shared(w);
+        let mut b = Board { ready: 1, ..Default::default() };
+        let mut o = own();
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        assert_eq!(o.slope, Slope::Either);
+        let mode = b.log.iter().position(|x| *x == ('w', 0x205c, 1)).unwrap();
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
+        assert!(mode < arm);
+        let n = b.log.len();
+        o.pass(&mut b, &out, &mut ok).unwrap();
+        assert!(!b.log[n..].iter().any(|x| x.1 == 0x205c));
+        let before = asked(&out, o.scope).unwrap();
+        lock(&out).want.as_mut().unwrap().trig.slope = Slope::Falling;
+        assert!(o.changed(asked(&out, o.scope), &before));
     }
 
     // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
@@ -1354,14 +1445,17 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty(), "not seeded: the start's setting stays");
         lock(&out).want = Some(want_at(true, 1.5, 0.0));
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        let writes_before = b.log.len();
         assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty());
         assert!(lock(&out).status.contains("not applied: the offset is beyond ±1000 mV"), "{}", lock(&out).status);
         lock(&out).status.clear();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.is_empty(), "said once");
         lock(&out).want = Some(want_at(true, 0.0, 0.3));
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        lock(&out).want.as_mut().unwrap().auto = false;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert_eq!(b.log.len(), writes_before, "a refused vertical setting cannot apply a valid sweep change");
         assert!(lock(&out).status.contains("not applied: the trigger level is outside -225 to 225 mV"));
         assert_eq!((o.settings.offset_nv, o.settings.level_nv), (0, 0), "the last good setting");
         // back at the setting on the board: the refusal no longer said; a NORMAL capture's waiting note said again
@@ -1401,6 +1495,64 @@ mod tests {
         m.slope = crate::model::Slope::Fall;
         assert!(!seed(&start, &mut m) && m.trig_level == 0.0);
         assert_eq!(m.slope, crate::model::Slope::Fall);
+    }
+
+    #[test]
+    fn held_quiesces_playback_once_without_changing_the_accepted_frame() {
+        for pair in [false, true] {
+            for refusal in ["invalid", "holdoff", "missing", "no channel", "before seeding"] {
+                if refusal == "before seeding" && !pair {
+                    continue; // An unseeded single takes the hand-over settings.
+                }
+                let mut o = own();
+                let mut w = want_at(true, 0.0, 0.0);
+                if pair {
+                    let first = book_for(0);
+                    o.other =
+                        Some(Other { settings: o.settings, cal: o.cal.clone(), book: o.book, afe: o.afe, probe: 1.0 });
+                    o.cal = first.cal(&ff::FIRST).unwrap();
+                    o.book = first;
+                    o.scope.shape = ff::AcquisitionShape::from_mask(9, ff::AnalogChannel::Ch1).unwrap();
+                    o.scope.fpga.s105c = ff::coarse_gain_word(1);
+                    o.view = ff::view_for(&ff::FIRST_HORIZONTAL, true).unwrap();
+                    w.chans.insert(0, super::super::Chan { ch: 1, ..w.chans[0].clone() });
+                    w.trig.ch = 1;
+                }
+                let out = shared(w.clone());
+                let mut io = Board { pair, ready: 1, ..Default::default() };
+                assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
+                assert!(o.busy && o.scope.fpga.s4004 & ff::SCU_RUN != 0);
+                let before = (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings));
+                let mut stopped = o.scope;
+                let mut stop = Board::default();
+                stopped.stop(&mut stop);
+                w.auto = false;
+                match refusal {
+                    "invalid" => w.chans.last_mut().unwrap().vertical.offset = 2.0,
+                    "holdoff" => w.holdoff = 2.0,
+                    "no channel" => {
+                        w.chans.pop();
+                    }
+                    "before seeding" => w.own_seeded = false,
+                    _ => {}
+                }
+                lock(&out).want = (refusal != "missing").then_some(w);
+                io.log.clear();
+                let reads = io.reads.clone();
+                for _ in 0..2 {
+                    assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Held, "{pair} {refusal}");
+                    assert!(!o.busy && o.scope.fpga.s4004 & ff::SCU_RUN == 0);
+                    assert_eq!(o.scope, stopped);
+                    assert_eq!(io.log, stop.log, "only one stop for {pair} {refusal}");
+                    assert_eq!(io.reads, reads, "no DMA read");
+                    assert_eq!(
+                        (o.settings, o.view, o.slope, o.bank, o.seq, o.other.as_ref().map(|o| o.settings)),
+                        before
+                    );
+                    assert_eq!(lock(&out).frame.seq, before.4);
+                }
+            }
+        }
     }
 
     /// `want_at` with CH4 at `scale` V/div, the probe ratio `probe`, the coupling (dc, ac, gnd or 50) and the bandwidth
@@ -1468,7 +1620,7 @@ mod tests {
         assert_eq!((f.ch[3].len(), f.pre, f.acq), (5000, 2500, (10e6, 10_000)));
         lock(&out).want = Some(want_h(200e-6, Some(1_000_000), 0.0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        // not covered: refused and said once, the board's setting kept
+        // Not covered: stop the previous playback once, then refuse without changing the board's setting.
         for (w, why) in [
             (want_h(1e-6, Some(10_000), 0.0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
             (want_h(200e-6, None, 0.0), "the memory depth Auto is not covered yet"),
@@ -1478,8 +1630,13 @@ mod tests {
         ] {
             lock(&out).want = Some(w);
             let n = b.log.len();
-            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-            assert!(!b.log[n..].iter().any(|x| x.1 == 0x10e4), "{}", why);
+            let mut stop = Board::default();
+            if o.busy {
+                let mut stopped = o.scope;
+                stopped.stop(&mut stop);
+            }
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert_eq!(b.log[n..], stop.log, "{}", why);
             assert!(lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
             assert_eq!(o.view.h, ff::Horizontal { timebase_fs: 200_000_000_000, depth: 1_000_000, delay_fs: 0 });
         }
@@ -1565,16 +1722,16 @@ mod tests {
         let out = shared(want_ch4(0.05, 1.0, 0.0, 0.0, "50", 0));
         let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
         let mut o = own();
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        assert!(b.afe.is_empty() && lock(&out).status.contains("not applied: 50 Ohm"), "{}", lock(&out).status);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(b.log.is_empty() && lock(&out).status.contains("not applied: 50 Ohm"), "{}", lock(&out).status);
         for (w, why) in [
             (want_ch4(0.05, 1.0, 0.0, 0.0, "dc", 100), "only 20 MHz"),
             (want_ch4(0.0505, 1.0, 0.0, 0.0, "dc", 0), "not one of the 1 MOhm grid"),
             (want_ch4(0.065, 1.0, -1.5, 1.5, "dc", 0), "beyond ±1000 mV at 65 mV/div"),
         ] {
             lock(&out).want = Some(w);
-            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-            assert!(b.afe.is_empty() && lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert!(b.log.is_empty() && lock(&out).status.contains(why), "{}: {}", why, lock(&out).status);
         }
         lock(&out).want = Some(want_ch4(0.05, 1.0, 0.0, 0.0, "ac", 0));
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
@@ -1745,6 +1902,134 @@ mod tests {
         let stops = b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
         assert!(stops >= 6, "the capture's stop and the stop after it: {}", stops);
         assert!(b.reads.is_empty());
+    }
+
+    #[test]
+    fn slope_only_change_stops_an_armed_capture_before_rearming() {
+        let w = want_at(false, 0.0, 0.0);
+        let out = shared(w.clone());
+        let mut next = w;
+        next.trig.slope = Slope::Falling;
+        let mut b = Board { never: true, ..Default::default() };
+        let mut o = own();
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
+        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(!o.busy && b.reads.is_empty());
+        assert_eq!(o.slope, Slope::Rising);
+        assert!(writes(&b, 0x205c).is_empty());
+        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
+        let mut stopped = Board::default();
+        o.scope.stop(&mut stopped);
+        assert!(b.log[arm + 1..].ends_with(&stopped.log), "full stop after arm");
+        let n = b.log.len();
+        b.never = false;
+        b.ready = 1;
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let writes = &b.log[n..];
+        assert_eq!(writes[0].0, 'w');
+        assert_eq!(writes[0].1, 0x1004, "slope only after the completed stop");
+        let mode = writes.iter().rposition(|x| x.0 == 'w' && x.1 == 0x205c).unwrap();
+        let arm = writes.iter().position(|x| x.0 == 'w' && x.1 == 0x4004 && x.2 & 1 != 0).unwrap();
+        assert!(mode < arm);
+        assert_eq!(o.slope, Slope::Falling);
+    }
+
+    #[test]
+    fn filter_change_stops_an_armed_capture_before_writing_levels() {
+        let w = want_at(false, 0.02, 0.0);
+        let out = shared(w.clone());
+        let mut next = w;
+        next.trig.filter = ff::EdgeFilter { coupling: ff::EdgeCoupling::Ac, noise_reject: true };
+        // The AC comparator still accepts a zero crossing with the waveform offset beyond 4.5 divisions.
+        next.chans[0].vertical.offset = 0.3;
+        let mut b = Board { never: true, ..Default::default() };
+        let mut o = own();
+        let mut looks = 0;
+        let mut io = Watch { b: &mut b, at: 1, out: out.clone(), looks: &mut looks, swap: Some(next) };
+        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
+        assert!(!o.busy && writes(&b, ff::trig::IIR).is_empty());
+        b.never = false;
+        b.ready = 1;
+        let at = b.log.len();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let events = &b.log[at..];
+        let iir = events.iter().position(|&e| e == ('w', ff::trig::IIR, 0x800f)).unwrap();
+        let a = events
+            .iter()
+            .position(|&(op, r, w)| op == 'w' && r == ff::trig::LEVEL_A[3] && w & 0xffff == 0x8000)
+            .unwrap();
+        let arm = events.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        assert!(iir < a && a < arm);
+        assert_eq!(o.settings.offset_nv, 300_000_000);
+    }
+
+    #[test]
+    fn holdoff_changes_before_arm_and_refuses_an_over_budget_wait() {
+        let mut w = want_at(false, 0.0, 0.0);
+        w.holdoff = 0.0015;
+        let out = shared(w);
+        let mut b = Board { ready: 1, ..Default::default() };
+        let mut o = own();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        let low = b.log.iter().position(|&e| e == ('w', 0x2084, 375_000)).unwrap();
+        let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        assert!(low < arm);
+        assert_eq!(writes(&b, 0x2274), [1_250_000], "the 5 ms floor exceeds the requested holdoff");
+        let old = asked(&out, o.scope).unwrap();
+        lock(&out).want.as_mut().unwrap().holdoff = 1.0;
+        assert!(o.changed(asked(&out, o.scope), &old));
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        assert!(lock(&out).status.contains("990 ms maximum"));
+        assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");
+    }
+
+    #[test]
+    fn force_pulses_once_on_a_waiting_normal_capture() {
+        let out = shared(want_at(false, 0.0, 0.0));
+        let mut b = Board { never: true, ready: 1, force_releases: true, ..Default::default() };
+        let mut o = own();
+        o.scope.s205c = 0x8000_1041;
+        let mut looks = 0;
+        let mut watch = || {
+            looks += 1;
+            if looks == 3 {
+                lock(&out).force = true;
+            }
+            Ok(())
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut watch).unwrap(), Pass::Published(1));
+        assert_eq!(writes(&b, ff::trig::MODE), [0x8000_1061, 0x8000_1041]);
+        let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+        let pulse = b.log.iter().position(|&e| e == ('w', ff::trig::MODE, 0x8000_1061)).unwrap();
+        let c2h = b.log.iter().position(|e| e.0 == 'c').unwrap();
+        assert!(arm < pulse && pulse < c2h);
+        assert_eq!(b.log[pulse + 1], ('w', ff::trig::MODE, 0x8000_1041));
+        assert_eq!(o.scope.s205c, 0x8000_1041);
+        assert!(!lock(&out).force);
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+        assert_eq!(writes(&b, ff::trig::MODE).len(), 2);
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn stop_cancels_the_old_force_but_not_a_new_force_from_stop() {
+        let out = shared(want_at(false, 0.0, 0.0));
+        let src = crate::wave::Source::Hw { shared: out.clone(), seen: 0 };
+        let mut m = Model::default();
+        assert!(src.force_hw());
+        src.hw_hold(&mut m, true, 1, false, false, |_| {});
+        assert!(!lock(&out).force);
+        assert!(src.force_hw());
+        src.hw_hold(&mut m, true, 1, false, false, |_| {});
+        src.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert!(lock(&out).force);
+        src.hw_hold(&mut m, true, 1, false, true, |_| {});
+        assert!(!lock(&out).force);
+        src.force_hw();
+        src.hw_hold(&mut m, true, 1, false, true, |_| {});
+        src.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert!(!lock(&out).force, "memory containment leaves no FORCE for the next run");
     }
 
     /// The board, and the screen pressing STOP at a given look at the gate.
