@@ -142,6 +142,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0125](process/0125-work-flows-from-discussion-to-issue-to-pull-request-to-release.md) | process | Work flows from a discussion to an issue, a pull request, main and a release, and each place has one job | accepted |
 | [0126](system/0126-the-data-area-repairs-the-leftovers-of-a-cut-by-itself.md) | system | The data area repairs the leftovers of a cut by itself, and nothing else | proposed |
 | [9001](hardware/9001-the-mho900-acquires-only-through-oos-s-own-start.md) | hardware | The MHO900 acquires only through OOS's own start, from OOS's own source | proposed |
+| [9002](code/9002-the-screen-keeps-requests-and-shows-effective-settings.md) | code | The screen keeps requests and shows effective settings on the MHO900 and DHO800/DHO900 | accepted |
 <!-- end of the index -->
 
 ## Reading order for agents
