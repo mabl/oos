@@ -354,14 +354,16 @@ pub fn auto_depth(timebase_fs: i64, layout: LaneMode, cells: RateCells) -> u32 {
     auto_record(timebase_fs, layout, Processing::Normal, cells).0
 }
 
-/// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal, from the
-/// layout's maximum in another mode, which keeps the stock rate. Where the screen at that rate holds fewer than
-/// `AUTO_POINTS_MIN` points, that depth at the rate an explicit depth gets. A record that is not a whole thousand
-/// points (2500 at 500 ns/div and 500 MSa/s: a fraction of a sample per pixel) is taken up to the next thousand, the
-/// whole samples per pixel of its window (3000): the window is then the whole record and its transfer a multiple of
-/// eight. OOS's choice, as the floor is: the stock system's Auto there is not known.
+/// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal and
+/// Average, so that stock's rate is taken where it is admitted and otherwise the highest admitted rate (500 MSa/s; the
+/// 1 GSa/s cell is Normal's, never a fallback), and the time base stays; from the layout's maximum in Peak and High
+/// res, which keep the stock rate. Where the screen at that rate holds fewer than `AUTO_POINTS_MIN` points, that depth
+/// at the rate an explicit depth gets. A record that is not a whole thousand points (2500 at 500 ns/div and 500 MSa/s:
+/// a fraction of a sample per pixel) is taken up to the next thousand, the whole samples per pixel of its window
+/// (3000): the window is then the whole record and its transfer a multiple of eight. OOS's choice, as the floor is: the
+/// CPU's Auto there is not known.
 fn auto_record(s: i64, layout: LaneMode, processing: Processing, cells: RateCells) -> (u32, u64) {
-    if processing != Processing::Normal {
+    if !matches!(processing, Processing::Normal | Processing::Average(_)) {
         return auto_depth_rate(s, layout.max_rate());
     }
     let (depth, rate) = auto_depth_rate(s, cells.rate_max(layout, processing));
@@ -506,13 +508,20 @@ impl Processing {
     }
 }
 
-/// Stock's explicit depth setter has a different limit from mode entry.
-pub fn average_depth_limit(pair: bool, entering: bool) -> u32 {
-    match (pair, entering) {
-        (false, true) => 10_000_000,
-        (true, true) => 1_000_000,
-        (false, false) => 50_000_000,
-        (true, false) => 25_000_000,
+/// The deepest explicit record Average takes, a provisional bound: 50M on one input, 25M on a pair, the bound of the
+/// stock application's depth setter in Average. It is not a known hardware limit: the FPGA's averaging engine's
+/// capacity per layout is not established. What would show it is a counted Average at a deeper depth agreeing with the
+/// integer model on the bench, per layout (the build's gap G-ACQ-78); until then the bound is not raised.
+///
+/// The stock application caps an explicit depth harder when Average is entered (10M on one input, 1M on a pair), so
+/// the same final setting gets another depth depending on whether the depth was set before or after the mode. That
+/// entry cap is no hardware limit either, since the setter in Average admits more, so OOS does not copy it: this one
+/// bound applies in both orders.
+pub fn average_depth_bound(pair: bool) -> u32 {
+    if pair {
+        25_000_000
+    } else {
+        50_000_000
     }
 }
 
@@ -653,8 +662,8 @@ pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: 
         if !(2..=65_536).contains(&count) || !count.is_power_of_two() {
             return Err("Average requires a power-of-two count from 2 through 65536".into());
         }
-        if d > average_depth_limit(layout == LaneMode::Pair, false) {
-            return Err("the requested depth exceeds the Average limit for this lane count".into());
+        if d > average_depth_bound(layout == LaneMode::Pair) {
+            return Err("the requested depth exceeds Average's provisional depth bound for this lane count".into());
         }
     }
     let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
@@ -797,6 +806,29 @@ mod tests {
 
     fn h(timebase_fs: i64, depth: u32, delay_fs: i64) -> Horizontal {
         Horizontal { timebase_fs, depth, delay_fs }
+    }
+
+    // Break it catches: Average's provisional bound raised or lowered without the evidence it names (50M on one input,
+    // 25M on a pair), a bound refusal named as another limit; Auto's record in Average at the layout's stock rate
+    // (refused above 500 MSa/s) instead of the highest rate admitted, or at the 1 GSa/s cell.
+    #[test]
+    fn averages_bound_and_auto_record_are_the_provisional_bound_and_the_rates_admitted() {
+        let average = Processing::Average(16);
+        let at = |depth, layout| view_at(&h(20_000 * US, depth, 0), layout, average, RateCells::STANDARD);
+        for (layout, kept, refused) in
+            [(LaneMode::Single, 50_000_000, 100_000_000), (LaneMode::Pair, 25_000_000, 50_000_000)]
+        {
+            assert_eq!(average_depth_bound(layout == LaneMode::Pair), kept);
+            assert_eq!(at(kept, layout).map(|v| v.depth), Ok(kept), "{layout:?}");
+            assert!(layout.supported_depth(refused), "{layout:?}: the lanes cover {refused}");
+            assert!(at(refused, layout).unwrap_err().contains("provisional depth bound"), "{layout:?}");
+        }
+        for (layout, cells) in [(LaneMode::Single, RateCells::HIGH), (LaneMode::Single, RateCells::STANDARD)] {
+            let auto = view_at(&h(2 * US, AUTO_DEPTH, 0), layout, average, cells).unwrap();
+            assert_eq!((auto.depth, auto.rate), (10_000, RATE_MAX), "{cells:?}");
+        }
+        let auto = view_at(&h(2 * US, AUTO_DEPTH, 0), LaneMode::Pair, average, RateCells::STANDARD).unwrap();
+        assert_eq!((auto.depth, auto.rate), (10_000, RATE_MAX));
     }
 
     #[test]
@@ -1096,7 +1128,10 @@ mod tests {
                 (RATE_MAX, RateCells::STANDARD, RateCells::HIGH)
             );
             assert!(view_for_mode(&h, false, Processing::Peak).is_err());
-            assert!(view_for_mode(&h, false, Processing::Average(16)).is_err());
+            // Average keeps an explicit depth's stock rate, 1 GSa/s here, which it does not take; its Auto record takes
+            // 500 MSa/s, never the cell
+            let average = view_for_mode(&h, false, Processing::Average(16)).map(|v| v.rate);
+            assert_eq!(average.ok(), (depth == AUTO_DEPTH).then_some(RATE_MAX), "{fs} fs/div at {depth}");
         }
         // the 2 or 4 GSa/s with the cell: 500 MSa/s, never 1 GSa/s
         let high = |h: &Horizontal| view_at(h, LaneMode::Single, Processing::Normal, RateCells::HIGH).map(|v| v.rate);

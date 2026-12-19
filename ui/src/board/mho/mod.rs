@@ -498,7 +498,7 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
         && shape.supports_processing(own_processing(m))
     {
-        own_mode_entry(m, shape.is_pair());
+        own_mode_entry(m);
     }
     #[cfg(target_os = "linux")]
     let mut back = if test.is_some() {
@@ -879,6 +879,7 @@ fn own_target_shape(
 
 const DEPTH_CEILING_HOLD: &str = "the memory depth above the unit's memory limit";
 const AUTO_CEILING_HOLD: &str = "Auto's memory depth above the unit's memory limit";
+const AVERAGE_BOUND_HOLD: &str = "the Average depth (provisional bound)";
 
 /// `own_target_within` at the unit's memory limit for the layout's wire lanes (`own_ceiling`).
 fn own_target_with_stray(
@@ -936,6 +937,9 @@ fn own_target_within(
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
+    // the model and the holds before Average's bound, taken again in Normal where the bound cut the depth and Average
+    // is then not covered (below)
+    let mut before_bound: Option<Model> = None;
     let mut pin = |differs: bool, what: &'static str| {
         if differs {
             back.push(what);
@@ -965,17 +969,22 @@ fn own_target_within(
     }
     let depths = crate::model::mdepths();
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
-    if m.acq == AcqMode::Average {
-        let max = ff::average_depth_limit(shape.is_pair(), false) as u64;
-        if pin(points(m.mdepth) > max, "the Average depth") {
-            m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
-        }
-    }
+    // a depth the lanes do not cover falls back to 10k in every mode before Average's limit is judged, so that a depth
+    // set before Average is entered and one set in it end alike (a pair's 100M: 10k either way)
     if pin(
         m.mdepth != 0 && !shape.lane_mode().supported_depth(points(m.mdepth) as u32),
         "the memory depth for the active channels",
     ) {
         m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
+    }
+    if m.acq == AcqMode::Average {
+        let max = ff::average_depth_bound(shape.is_pair()) as u64;
+        if points(m.mdepth) > max {
+            before_bound = Some(m.clone());
+        }
+        if pin(points(m.mdepth) > max, AVERAGE_BOUND_HOLD) {
+            m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
+        }
     }
     let selector = depths.iter().position(|d| d.1 == u64::from(ceiling.selector()));
     if pin(points(m.mdepth) > u64::from(ceiling.points()), DEPTH_CEILING_HOLD) {
@@ -1025,6 +1034,8 @@ fn own_target_within(
         && at(m.tscale).is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
     if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
+    } else {
+        before_bound = None;
     }
     if pin(!matches!(m.trig_type, TrigType::Edge | TrigType::Pulse), "the trigger type") {
         m.trig_type = TrigType::Edge;
@@ -1044,16 +1055,30 @@ fn own_target_within(
     if m.acq == AcqMode::Average && pin(!m.avg_hw, "disabling FPGA Average") {
         m.avg_hw = true;
     }
-    // the mode or the trigger type held above can change the rate cells the time base, the band and the position were
-    // judged with: judged once more with the final ones, so that the next look holds nothing
-    if ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m)) != cells {
-        for why in own_target_within(m, limits, last, shape, stray_ready, ceiling) {
-            if !back.contains(&why) {
-                back.push(why);
-            }
-        }
+    // Average not applied after its bound cut the depth: the bound does not apply to Normal, so the depth asked is
+    // judged again in Normal from where the bound was taken, its hold dropped (a depth ends alike whether Average was
+    // entered before or after it)
+    if let Some(mut taken) = before_bound {
+        back.truncate(back.iter().position(|&w| w == AVERAGE_BOUND_HOLD).unwrap_or(back.len()));
+        taken.acq = AcqMode::Normal;
+        *m = taken;
+        merge_holds(&mut back, vec!["the acquisition mode"]);
+        merge_holds(&mut back, own_target_within(m, limits, last, shape, stray_ready, ceiling));
+    } else if ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m)) != cells {
+        // the mode or the trigger type held above can change the rate cells the time base, the band and the position
+        // were judged with: judged once more with the final ones, so that the next look holds nothing
+        merge_holds(&mut back, own_target_within(m, limits, last, shape, stray_ready, ceiling));
     }
     back
+}
+
+/// `more` after `back`, each hold named once.
+fn merge_holds(back: &mut Vec<&'static str>, more: Vec<&'static str>) {
+    for why in more {
+        if !back.contains(&why) {
+            back.push(why);
+        }
+    }
 }
 
 fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str> {
@@ -1073,18 +1098,21 @@ fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str
     Pulse::new(polarity, when, bounds)
 }
 
-fn own_mode_entry(m: &mut Model, pair: bool) {
+/// The depth a mode takes when it is entered: High res 1k from Auto; any other depth stays. Entering Average keeps
+/// the depth as it is: Auto takes Auto's own record at the time base, as in every mode, and an explicit depth deeper
+/// than Average takes is then held at its provisional bound (`average_depth_bound`) as a setting not applied, as when
+/// it is set in Average, while Average is applied (`own_target_within`). The stock application has two entry rules here
+/// that OOS does not copy, since each makes the result depend on the order of the depth and the mode: it takes 10k on
+/// entering Average from Auto (an entry default, where Auto set in Average keeps Auto), and it caps an explicit depth
+/// on entry at 10M (one input) or 1M (a pair), which is no hardware limit (its setter in Average admits more).
+fn own_mode_entry(m: &mut Model) {
     let depths = crate::model::mdepths();
     let requested = depths.get(m.mdepth).map_or(0, |d| d.1);
     let depth = match m.acq {
         AcqMode::HiRes if requested == 0 => 1000,
         AcqMode::Average => {
             m.avg_hw = true;
-            if requested == 0 {
-                10_000
-            } else {
-                requested.min(u64::from(oos_hal::mho::first_frame::average_depth_limit(pair, true)))
-            }
+            requested
         }
         _ => requested,
     };
@@ -1374,7 +1402,7 @@ mod tests {
         own_target(&mut m, None);
         m.mdepth = 0;
         m.acq = AcqMode::HiRes;
-        own_mode_entry(&mut m, false);
+        own_mode_entry(&mut m);
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 1000);
         for (eight, profile) in [(false, HighRes::Six), (true, HighRes::Eight)] {
             m.mho_hires_eight = eight;
@@ -1582,7 +1610,7 @@ mod tests {
     }
 
     // Break it catches: the selector judged at the time base, the 1 GSa/s band hold and the position of the depth it
-    // replaced; the fallback of a depth the lanes do not cover or of Average's entry left above the limit.
+    // replaced; the fallback of a depth the lanes do not cover or Average's Auto left above the limit.
     #[test]
     fn a_held_depth_re_evaluates_the_time_base_band_and_position() {
         let ts = crate::model::tscales();
@@ -1623,15 +1651,39 @@ mod tests {
             own_target_within(&mut m, [None; 4], None, pair, false, ceiling(2, points));
             assert_eq!(depths[m.mdepth].1, depth);
         }
-        // Average's entry from Auto takes 10k, then the limit
-        for (points, depth) in [(100_000_000, 10_000), (1000, 1000)] {
+        // Average's entry from Auto keeps Auto; Auto's record above a 1k limit takes 1k, as in Normal
+        for (points, depth) in [(100_000_000, 0), (1000, 1000)] {
             let mut m = Model { tscale: step(200e-6), mdepth: 0, acq: AcqMode::Average, ..Model::default() };
-            own_mode_entry(&mut m, false);
+            own_mode_entry(&mut m);
+            assert_eq!(m.mdepth, 0, "the entry keeps Auto");
             let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, points));
             assert_eq!(
-                (depths[m.mdepth].1, m.acq, held.contains(&DEPTH_CEILING_HOLD)),
-                (depth, AcqMode::Average, points == 1000)
+                (depths[m.mdepth].1, m.acq, held.contains(&AUTO_CEILING_HOLD)),
+                (depth, AcqMode::Average, points == 1000),
+                "{held:?}"
             );
+        }
+        // Average's entry keeps an explicit depth; one above the provisional bound is then held at it and named, one
+        // the pair's lanes do not cover falls back to 10k first
+        const BOUND: &str = "the Average depth (provisional bound)";
+        const LANES: &str = "the memory depth for the active channels";
+        for (shape, lanes, asked, depth, why) in [
+            (single, 1, 10_000_000, 10_000_000, None),
+            (single, 1, 100_000_000, 50_000_000, Some(BOUND)),
+            (pair, 2, 1_000_000, 1_000_000, None),
+            (pair, 2, 10_000_000, 10_000_000, None),
+            (pair, 2, 50_000_000, 25_000_000, Some(BOUND)),
+            (pair, 2, 100_000_000, 10_000, Some(LANES)),
+        ] {
+            let mut m = Model { tscale: step(20e-3), mdepth: at(asked), acq: AcqMode::Average, ..Model::default() };
+            for (c, k) in m.ch.iter_mut().enumerate() {
+                k.on = shape.mask() & (1 << c) != 0;
+            }
+            own_mode_entry(&mut m);
+            assert_eq!(depths[m.mdepth].1, asked, "the entry keeps {asked}");
+            let held = own_target_within(&mut m, [None; 4], None, shape, false, ceiling(lanes, 100_000_000));
+            assert_eq!((depths[m.mdepth].1, m.acq), (depth, AcqMode::Average), "{asked}: {held:?}");
+            assert!(why.map_or(held.is_empty(), |w| held.contains(&w)), "{asked}: {held:?}");
         }
     }
 

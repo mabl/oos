@@ -320,8 +320,10 @@ record when it came from one; a rate that was set stays, and the page asks for a
 ## Average
 
 **Acquire > Average** averages the records, and the measurements read that average of their samples: noise falls as
-the count grows. The memory depth is at most 1M in Average; a deeper choice shows as `10M -> 1M`, and a new depth
-starts the average over. Once the count is reached the measurements follow a change of the signal later than the
+the count grows. On the DHO800/DHO900 the memory depth is at most 1M in Average; a deeper choice shows as `10M -> 1M`.
+On the MHO900 Average keeps the depth up to 50M with one input and 25M with two (a provisional bound, the stock
+system's), whether it is chosen before or after Average; a deeper one shows as not applied. A new depth starts the
+average over. Once the count is reached the measurements follow a change of the signal later than the
 picture: only the records the screen takes one by one feed their average, so they settle in about the count divided
 by the screen's frame rate, tens of seconds at 1024.
 The trace is a thin line also where the record holds several samples a screen point (from about 1 us/div at Auto

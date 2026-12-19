@@ -512,3 +512,143 @@ fn the_one_gigasample_setting_without_its_stray_table_keeps_the_time_base_at_500
         crate::board::mho::test_stray_ready(true);
     }
 }
+
+/// The holds a toast names among those a depth and Average can give (a hold's own text can hold a comma).
+fn named_holds(toast: Option<String>) -> Vec<&'static str> {
+    let toast = toast.unwrap_or_default();
+    let named = toast.split_once("not applied: ").map_or("", |(_, holds)| holds);
+    [
+        AVERAGE_BOUND,
+        LANES,
+        MODE,
+        "the memory depth above the unit's memory limit",
+        "Auto's memory depth",
+        "the time base",
+    ]
+    .into_iter()
+    .filter(|hold| named.contains(hold))
+    .collect()
+}
+
+const AVERAGE_BOUND: &str = "the Average depth (provisional bound)";
+const LANES: &str = "the memory depth for the active channels";
+const MODE: &str = "the acquisition mode";
+
+/// From `start` points at `tdiv`, `lines` sent one at a time (the screen's holds at each), then the step: the type,
+/// depth and rate answered, and the holds named at each line and at the step.
+fn sent(mask: u32, source: usize, (tdiv, start): (f32, u64), lines: &[&str]) -> (String, Vec<Vec<&'static str>>) {
+    let mut s = running(&Default::default(), mask, source, tdiv, start);
+    s.ui.take_toast();
+    let mut named = Vec::new();
+    for line in lines {
+        s.scpi_line(line);
+        named.push(named_holds(s.ui.take_toast()));
+    }
+    s.ui.step(0.02);
+    named.push(named_holds(s.ui.take_toast()));
+    (q(&mut s, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?"), named)
+}
+
+/// The type, depth and rate of an answer of `sent`.
+fn type_depth_rate(answer: &str) -> (String, u64, f64) {
+    let f: Vec<&str> = answer.split(';').collect();
+    (f[0].to_owned(), f[1].parse::<f64>().unwrap() as u64, f[2].parse().unwrap())
+}
+
+// Break it catches: an explicit depth taken one way when it is set before Average is entered and another when it is
+// set in Average (the stock application's entry cap of 10M on one input and 1M on a pair; on unit 2, 2026-12-19, with
+// CH1+CH4 at 200 us/div, `:ACQ:MDEP 10M` then `:ACQ:TYPE AVER` gave 1M), a depth above Average's provisional bound
+// kept or taken elsewhere than at the bound (50M on one input, 25M on a pair) while Average stays, the bound kept or
+// named where Average is then not covered and Normal takes the depth asked (CH1 at 200 us/div: 100M, not 50M; a pair:
+// 50M, not 25M), a depth the pair's lanes do not cover (100M) ending at the bound in one order and at 10k in the other,
+// Auto replaced on entering Average (the stock application's 10k) or Average not applied with Auto where its record at
+// 500 MSa/s is covered, another hold named in one order than in the other, a time base (20 us, 200 us, 2 ms and
+// 20 ms/div), a starting depth (10k, 10M), a layout or a layout of three or four inputs left in Average. Held one
+// command at a time, Average sent first is held against the depth in force when it arrives: from 10M at 20 or 200
+// us/div, which Average does not cover, it is not applied, and the depth sent after it is Normal's (as that depth sent
+// alone gives); the holds at the step only end as the holds at the command from 10k.
+#[test]
+fn an_explicit_depth_and_average_end_alike_in_either_order() {
+    let depth = |text: &str| match text {
+        "AUTO" => 0,
+        t => t.trim_end_matches(['K', 'M']).parse::<u64>().unwrap() * if t.ends_with('M') { 1_000_000 } else { 1000 },
+    };
+    let distinct = |named: &[Vec<&'static str>]| {
+        let mut all: Vec<&str> = named.concat();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    for (mask, source) in layouts().filter(|&(mask, source)| source == mask.trailing_zeros() as usize) {
+        let shape = own_shape_of(mask, source);
+        let averages = shape.supports_processing(ff::Processing::Average(16));
+        let bound = u64::from(ff::average_depth_bound(shape.is_pair()));
+        for start in [10_000, 10_000_000] {
+            for tdiv in [20e-6f32, 200e-6, 2e-3, 20e-3] {
+                for asked in ["1K", "10K", "1M", "10M", "25M", "50M", "100M", "AUTO"] {
+                    let case = format!("{mask:#06b} CH{} from {start} at {tdiv} s/div, {asked}", source + 1);
+                    let set = format!(":ACQ:MDEP {asked}");
+                    let at = (tdiv, start);
+                    let (depth_first, depth_named) = sent(mask, source, at, &[&set, ":ACQ:TYPE AVER"]);
+                    let (mode_first, mode_named) = sent(mask, source, at, &[":ACQ:TYPE AVER", &set]);
+                    if averages && mode_named[0].contains(&MODE) {
+                        // Average held against the starting depth when it arrived: the depth is Normal's
+                        assert_eq!(start, 10_000_000, "{case}: Average held at its arrival from 10k");
+                        assert_eq!(mode_first, sent(mask, source, at, &[&set]).0, "{case}: the depth in Normal");
+                        continue;
+                    }
+                    assert_eq!(depth_first, mode_first, "{case}: both orders");
+                    assert_eq!(distinct(&depth_named), distinct(&mode_named), "{case}: the holds named");
+                    if start == 10_000 {
+                        let line = format!("{set};:ACQ:TYPE AVER");
+                        let stepped = after_line(mask, source, at, &line, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?", false);
+                        assert_eq!(stepped, depth_first, "{case}: the holds at the step only end alike");
+                    }
+                    let (kind, got, rate) = type_depth_rate(&depth_first);
+                    let named = distinct(&depth_named);
+                    let d = depth(asked);
+                    let lanes = if d == 0 || shape.lane_mode().supported_depth(d as u32) { d } else { 10_000 };
+                    assert_eq!(named.contains(&LANES), lanes != d, "{case}: {named:?}");
+                    match (averages, kind.as_str()) {
+                        (true, "AVER") => {
+                            assert!(rate <= 500e6, "{case}: Average above 500 MSa/s: {depth_first}");
+                            if d != 0 {
+                                assert_eq!(got, lanes.min(bound), "{case}: {depth_first}");
+                            }
+                            assert_eq!(named.contains(&AVERAGE_BOUND), lanes > bound, "{case}: {named:?}");
+                            assert!(!named.contains(&MODE), "{case}: {named:?}");
+                        }
+                        (_, "NORM") => {
+                            assert!(named.contains(&MODE) && !named.contains(&AVERAGE_BOUND), "{case}: {named:?}");
+                            assert!(d != 0 || !averages, "{case}: Average with Auto not applied");
+                            if d != 0 {
+                                assert_eq!(got, lanes, "{case}: the depth asked, in Normal: {depth_first}");
+                            }
+                        }
+                        _ => panic!("{case}: {depth_first}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Break it catches: Average with Auto depth held to Normal where stock's Auto rate is above the rates the own path
+// takes (CH1 at 10 to 100 us/div gave Normal at 1 GSa/s, CH1+CH4 Normal at 500 MSa/s, where Average ran 10k before),
+// Auto's record in Average taken at another rate than stock's where it is admitted or than 500 MSa/s where it is not
+// (never 1 GSa/s), the time base moved, a single input or a pair left out.
+#[test]
+fn average_with_auto_takes_autos_record_at_the_rates_admitted_and_keeps_the_time_base() {
+    let records = [(2e-6f32, 10_000, 5e8), (20e-6, 100_000, 5e8), (200e-6, 1_000_000, 5e8), (2e-3, 1_000_000, 5e7)];
+    for (mask, source) in layouts().filter(|&(mask, _)| mask.count_ones() <= 2) {
+        for (tdiv, depth, rate) in records.into_iter().chain([(20e-3, 1_000_000, 5e6)]) {
+            let case = format!("{mask:#06b} CH{} at {tdiv} s/div", source + 1);
+            for line in [":ACQ:MDEP AUTO;:ACQ:TYPE AVER", ":ACQ:TYPE AVER;:ACQ:MDEP AUTO"] {
+                let answer = after_line(mask, source, (tdiv, 10_000), line, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?", true);
+                assert_eq!(type_depth_rate(&answer), ("AVER".to_owned(), depth, rate), "{case} {line}");
+                let kept = after_line(mask, source, (tdiv, 10_000), line, ":TIM:SCAL?", true);
+                assert_eq!(kept.parse::<f32>().unwrap(), tdiv, "{case} {line}: the time base");
+            }
+        }
+    }
+}

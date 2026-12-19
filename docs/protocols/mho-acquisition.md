@@ -634,8 +634,9 @@ nearest one covered at 1k below 1 GSa/s, 200 ns/div, then 10k there, where the s
 at 10M and 5 ms/div `:TIM:MAIN:SCAL 0.0002` keeps 200 us/div at 500 MSa/s, where the stock system runs 2 GSa/s (on an
 MHO984 on 2026-12-18 the first gave 2 us/div and the second 2 ms/div);
 `:ACQ:TYPE HRES;:ACQ:MDEP AUTO` keeps Auto, High res's Auto record (1M at 200 us/div), where the mode's entry took 1k
-before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). Several holds in one line each show their message in turn, the
-last one staying. A Single, its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
+before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). A depth and Average, Auto included, end alike in either order
+(below, Average's depth). Several holds in one line each show their message in turn, the last one staying. A Single,
+its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
 generation and the settings after the step move exactly as when the step held the settings (a host test compares both
 for edits the holds put back, edits within the same sample, real changes, `:SING` before and after a setting, RUN, STOP,
 FORCE and CLEAR, running, in a waiting Single, a claimed counted Average Single and STOP with a record held). Host tests
@@ -782,11 +783,34 @@ first-frame` (one input, 10k) refuse a record above the limit before they take t
 included; the owner refuses such a hand-over and every such request, a
 Single's too, as not applied. A depth edit during a Single that the limit resolves to the depth the Single has keeps
 it (above). The screen holds it before it is published: an explicit depth above the limit, Auto
-whose record is above it, the 10k fallback of a depth the lanes do not cover and Average's entry depth take the
+whose record is above it, the 10k fallback of a depth the lanes do not cover and High res's entry depth take the
 deepest selector within the limit (`2.5k` gives 1k, `5M` gives 1M), named in the line of settings not applied; the
 time base, the 1 GSa/s band hold, the offsets, the level and the position are then judged at that depth. Auto stays
-where its record fits. Average keeps its own depth rules. The standard limits are the caps above, so nothing changes
-without a lowered profile (the build's gap G-ACQ-65). Host tests only.
+where its record fits. Average keeps its own depth rules (Average's depth, below). The standard limits are the caps
+above, so nothing changes without a lowered profile (the build's gap G-ACQ-65). Host tests only.
+
+**Average's depth.** Entering Average keeps the depth as it is, and an explicit depth stays. Auto takes Auto's own
+record at the time base, by the rule Normal's Auto follows (stock's rate where it is admitted, else 500 MSa/s, never the
+1 GSa/s cell; the time base stays): at 2 us/div 10k at 500 MSa/s, at 20 us/div 100k at 500 MSa/s, at 200 us/div 1M at
+500 MSa/s, at 2 ms/div 1M at 50 MSa/s, on one input and on a pair (before, Average with Auto below 200 us/div took the
+stock rate, which the own path does not take, and was held to Normal). Average's provisional bound is 50M on one input
+and 25M on a pair (`average_depth_bound`; three or four inputs keep Normal). While Average is applied, a deeper explicit
+depth takes the bound, named in the line of settings not applied; where Average is then not covered at the time base and
+is held to Normal, the bound does not apply and Normal takes the depth asked (CH1 at 200 us/div: 100M, not 50M). A depth
+the lanes do not cover (a pair's 100M) falls back to 10k first in every mode. So a depth and Average end alike in either
+order, Auto included. One exception remains while remote commands are held one at a time: Average sent first is held
+against the depth in force when it arrives, so from a depth Average does not cover at the time base (10M at 200 us/div)
+it is not applied, and the depth sent after it is Normal's. The stock application has two entry rules here that OOS
+copies neither of: it takes 10k on entering Average from Auto, where Auto set in Average keeps Auto, and it caps an
+explicit depth harder on entering Average (10M on one input, 1M on a pair) than its setter in Average does (50M, 25M);
+the order dependence follows from these two rules and has not been observed on the stock system. The own
+path followed both before: on unit 2 on 2026-12-19 with CH1+CH4 at 200 us/div, `:ACQ:MDEP 10M` then `:ACQ:TYPE AVER`
+gave Average at 1M; the reverse order was not run there, and on the host it kept 10M in Normal (Average does not cover
+10M at 200 us/div). Now both orders give Normal at 10M and 500 MSa/s with Average named as not applied (host tests). The
+entry cap is no hardware limit (the setter admits more). The bound itself is also the stock application's, not a known
+limit of the FPGA's averaging: it is provisional, and is not raised until the averaging engine's capacity is shown per
+layout, a counted Average at the deeper depth agreeing with the integer model on the bench (the build's gap G-ACQ-78).
+High res's entry from Auto (1k) is unchanged. Host tests only.
 
 **Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.
 A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the

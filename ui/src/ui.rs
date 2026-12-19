@@ -963,6 +963,12 @@ impl Ui {
         self.toast = Some((s.to_string(), self.now + 2.5));
     }
 
+    /// The toast shown, taken off the screen: what a step or a command said last.
+    #[cfg(all(test, oos_board = "mho"))]
+    pub(crate) fn take_toast(&mut self) -> Option<String> {
+        self.toast.take().map(|t| t.0)
+    }
+
     /// Clear (CLEAR key, Display > Clear, Quick key, SCPI :CLEar): empties the screen like a scope does. The
     /// waveforms, persistence / colour-grade maps, averaging, measurements and their statistics, mask counts and
     /// search marks start over; in STOP the screen stays empty until the next acquisition (RUN draws again at once).

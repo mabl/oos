@@ -435,6 +435,10 @@ impl Ui {
             ch.on |= needed;
         }
         let own = self.own_preview_depth();
+        // On the MHO's own path the model's choice is not the record the owner takes (its Average cap of 1M among
+        // them, where the own path's Average keeps 50M or 25M): without the owner's preview the setting stands.
+        #[cfg(oos_board = "mho")]
+        let own = own.or(self.src.mho_own().then_some(want));
         let applied = match self.held_rate_depth() {
             Some(held) if board().slow_mode(&acquired) == crate::board::Slow::Off => {
                 Some(held.map_or_else(|| own.unwrap_or_else(|| acquired.srate_depth().1), |(_, n)| n as u64))
@@ -786,6 +790,35 @@ mod depth_tests {
             ui.select_option(Item::AcqDepth, "125M");
             assert_eq!(ui.value_shown(Item::AcqDepth), "125M");
             ui.select_option(Item::AcqDepth, "10M");
+        }
+    }
+}
+
+// the MHO900's own path without the owner's preview
+#[cfg(test)]
+#[cfg(oos_board = "mho")]
+mod mho_depth_tests {
+    use super::*;
+    use crate::board::HwShared;
+
+    // Break it catches: the memory depth stated from the screen model's choice where the own path has no preview of
+    // its own (no own start acquiring yet, a request the owner refuses), which shows Average's 10M as `10M -> 1M` (the
+    // model's Average cap of the DHO800/DHO900) where the own path's Average keeps up to 50M on one input; running and
+    // stopped.
+    #[test]
+    fn the_own_paths_depth_is_not_the_models_choice_without_a_preview() {
+        let shared: HwShared = Default::default();
+        shared.lock().unwrap().mho_raw.own = true;
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        for c in 0..NCH {
+            ui.m.ch[c].on = c == 0;
+        }
+        ui.m.acq = crate::model::AcqMode::Average;
+        ui.select_option(Item::AcqDepth, "10M");
+        assert!(ui.m.srate_depth().1 < 10_000_000, "the model's Average cap");
+        for run in [RunState::Run, RunState::Stop] {
+            ui.m.run = run;
+            assert_eq!(ui.value_shown(Item::AcqDepth), "10M", "{run:?}");
         }
     }
 }
