@@ -806,12 +806,12 @@ fn numbers(s: &mut Screen, line: &str) -> (f64, u64) {
 
 // Break it catches (G-ACQ-73): while running, a query after a setting (in its line, or in a later line before the
 // screen's next step) answered from the previous request's latest frame, which counts as current until that step
-// publishes the new request: Auto depth with High res stated at 5 MSa/s and 10k for the owner's 500 kSa/s and 1k one
-// input takes, Normal at 10k at 500 kSa/s for its 5 MSa/s, Average with Auto depth at another rate or depth than its
-// Auto record (1M at 500 MSa/s at 200 us/div), or a depth above the unit's memory limit (10M at a limit of 999999), or
-// on four inputs Auto, 1k and 10k, at the frame's rate and depth (set apart from the preview here, so stating it fails
-// at the setting); the query moving the request; the request's preview stated over a current frame of the request (only
-// the frame can give its numbers), before a setting or once a frame of the new request came; one input or layout only.
+// publishes the new request: High res or Average with Auto depth stated at another rate or depth than its Auto record
+// (1M at 500 MSa/s at 200 us/div), Normal at 10k at 500 kSa/s for its 5 MSa/s, or a depth above the unit's memory
+// limit (10M at a limit of 999999), or on four inputs Auto, 1k and 10k, at the frame's rate and depth (set apart from
+// the preview here, so stating it fails at the setting); the query moving the request; the request's preview stated
+// over a current frame of the request (only the frame can give its numbers), before a setting or once a frame of the
+// new request came; one input or layout only.
 #[test]
 fn a_query_after_a_setting_states_the_request_the_step_publishes() {
     const QUERY: &str = ":ACQ:SRAT?;:ACQ:MDEP?";
@@ -823,7 +823,7 @@ fn a_query_after_a_setting_states_the_request_the_step_publishes() {
         (
             None,
             &[0b0001, 0b0010, 0b0100, 0b1000, 0b1001, 0b0110][..],
-            vec![HRES, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", HRES, NORMAL],
+            vec![HRES, NORMAL, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", NORMAL],
         ),
         (Some([999_999; 3]), &[0b0001, 0b0010, 0b0100, 0b1000, 0b1001, 0b0110][..], vec![":ACQ:MDEP 10M", NORMAL]),
         (None, &[QUAD][..], vec![":ACQ:MDEP AUTO", ":ACQ:MDEP 1K", NORMAL]),
@@ -868,7 +868,7 @@ fn a_query_after_a_setting_states_the_request_the_step_publishes() {
                     assert_eq!(stated_rate_depth(&mut s), (after, after), "{case}: after the step");
                     if mask.count_ones() == 1 && edits.len() > 2 {
                         let pinned = match edit {
-                            HRES => (500e3, 1000),
+                            HRES => (500e6, 1_000_000),
                             NORMAL => (5e6, 10_000),
                             _ => (500e6, 1_000_000),
                         };
@@ -884,16 +884,16 @@ fn a_query_after_a_setting_states_the_request_the_step_publishes() {
 
 // Break it catches (G-ACQ-70): a remote session asking for the rate and depth in the line that changed the settings,
 // before the screen's step holds them, answered with the settings as edited instead of the request the owner then
-// takes: Average or High res chosen with Auto depth (Average keeps Auto's record, High res's entry takes 1k), a time
-// base the depth does not cover as it stands, a depth above the layout's limit; the alias warning at the model's 2 MHz
-// for the owner's 5 MSa/s, or shown in Peak, also in Peak as the holds leave it.
+// takes: Average or High res chosen with Auto depth (each keeps Auto's record), a time base the depth does not cover as
+// it stands, a depth above the layout's limit; the alias warning at the model's 2 MHz for the owner's 5 MSa/s, or shown
+// in Peak, also in Peak as the holds leave it.
 #[test]
 fn a_query_in_the_editing_line_states_the_held_request() {
     use crate::model::AcqMode;
     const PAIR: u32 = 0b1001;
     for (mask, edit, want) in [
         (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (500e6, 1_000_000)),
-        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e3, 1000)),
+        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e6, 1_000_000)),
         (PAIR, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 1000)),
         (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (50e3, 10_000)),
     ] {

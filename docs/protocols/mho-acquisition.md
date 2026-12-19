@@ -504,12 +504,12 @@ trigger), composed for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisit
   one above 500 MSa/s;
 - with Auto depth, compute visible points at the lane maximum and cap at 1,000,000. If the cap binds, derive the rate
   from the capped depth. After a rate substitution, recompute Auto depth from the new rate and the screen span. An
-  explicit depth does not change. The own path's Auto in Normal starts from the highest rate admitted (500 MSa/s, or
-  1 GSa/s with the cell) instead of the lane maximum, which gives the stock record from 200 us/div (100 us/div with the
-  cell) and the screen at that rate below (10k at 2 us/div); where that is fewer than 1000 points it takes 1k as an
-  explicit depth, and a record that is not a whole thousand points (2500 at 500 ns/div, half a sample a pixel) is taken
-  up to the next one (3000, the window its whole record and its transfer a multiple of eight): OOS's choices, the stock
-  system's Auto there is not known;
+  explicit depth does not change. The own path's Auto in Normal, Average and High res starts from the highest rate
+  admitted (500 MSa/s, or 1 GSa/s with the cell in Normal) instead of the lane maximum, which gives the record
+  from 200 us/div (100 us/div with the cell) and the screen at that rate below (10k at 2 us/div); where that is fewer
+  than 1000 points it takes 1k as an explicit depth, and a record that is not a whole thousand points (2500 at 500
+  ns/div, half a sample a pixel) is taken up to the next one (3000, the window its whole record and its transfer a
+  multiple of eight): OOS's choices, the stock system's Auto there is not known;
 - the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with q the smallest whole
   number of samples per pixel whose 1000 pixels cover the screen (`ceil(S / 100 / dt)`), the selected memory range is
   `L = min(1000 q, D)` points from `(D - L) / 2` whatever the position, with no fraction. Where `S / 100 / dt` is
@@ -633,14 +633,14 @@ nearest one covered at 1k below 1 GSa/s, 200 ns/div, then 10k there, where the s
 `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both take 1 us/div at 1k and 50 MSa/s, as the stock system does, and from CH1+CH4
 at 10M and 5 ms/div `:TIM:MAIN:SCAL 0.0002` keeps 200 us/div at 500 MSa/s, where the stock system runs 2 GSa/s (on an
 MHO984 on 2026-12-18 the first gave 2 us/div and the second 2 ms/div);
-`:ACQ:TYPE HRES;:ACQ:MDEP AUTO` keeps Auto, High res's Auto record (1M at 200 us/div), where the mode's entry took 1k
-before (as `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` still does). A depth and Average, Auto included, end alike in either order
-(below, Average's depth). Several holds in one line each show their message in turn, the last one staying. A Single,
-its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of STOP, the
-generation and the settings after the step move exactly as when the step held the settings (a host test compares both
-for edits the holds put back, edits within the same sample, real changes, `:SING` before and after a setting, RUN, STOP,
-FORCE and CLEAR, running, in a waiting Single, a claimed counted Average Single and STOP with a record held). Host tests
-only.
+`:ACQ:TYPE HRES;:ACQ:MDEP AUTO` and `:ACQ:MDEP AUTO;:ACQ:TYPE HRES` both keep Auto, High res's Auto record (1M at 200
+us/div and 500 MSa/s), where entering High res took 1k before. A depth and Average or High res, Auto included, end
+alike in either order (below, Average's depth and High res's depth). Several holds in one line each show their message
+in turn, the last one staying. A Single, its receipt, a counted Average claim, a FORCE, CLEAR, the acknowledgement of
+STOP, the generation and the settings after the step move exactly as when the step held the settings (a host test
+compares both for edits the holds put back, edits within the same sample, real changes, `:SING` before and after a
+setting, RUN, STOP, FORCE and CLEAR, running, in a waiting Single, a claimed counted Average Single and STOP with a
+record held). Host tests only.
 
 History keeps the rate and depth of each own-path record alongside the points drawn on the screen. It drops the
 native frame. At 200 us/div the screen can show 3600 points from a 10k record. Playback reports 10k. The depth menu
@@ -783,7 +783,7 @@ first-frame` (one input, 10k) refuse a record above the limit before they take t
 included; the owner refuses such a hand-over and every such request, a
 Single's too, as not applied. A depth edit during a Single that the limit resolves to the depth the Single has keeps
 it (above). The screen holds it before it is published: an explicit depth above the limit, Auto
-whose record is above it, the 10k fallback of a depth the lanes do not cover and High res's entry depth take the
+whose record is above it and the 10k fallback of a depth the lanes do not cover take the
 deepest selector within the limit (`2.5k` gives 1k, `5M` gives 1M), named in the line of settings not applied; the
 time base, the 1 GSa/s band hold, the offsets, the level and the position are then judged at that depth. Auto stays
 where its record fits. Average keeps its own depth rules (Average's depth, below). The standard limits are the caps
@@ -810,7 +810,17 @@ gave Average at 1M; the reverse order was not run there, and on the host it kept
 entry cap is no hardware limit (the setter admits more). The bound itself is also the stock application's, not a known
 limit of the FPGA's averaging: it is provisional, and is not raised until the averaging engine's capacity is shown per
 layout, a counted Average at the deeper depth agreeing with the integer model on the bench (the build's gap G-ACQ-78).
-High res's entry from Auto (1k) is unchanged. Host tests only.
+Host tests only.
+
+**High res's depth.** Entering High res keeps the depth as it is: Auto takes Auto's own record at the time base by the
+rule Normal's and Average's Auto follow (stock's rate where it is admitted, else 500 MSa/s; at 200 us/div 1M at 500
+MSa/s), and an explicit depth stays; High res has no depth bound of its own. The stock application takes 1k on entering
+High res from Auto, an entry default where Auto set in High res keeps Auto, so its result depends on the order of the
+depth and the mode and High res at 200 us/div ran at 500 kSa/s; OOS does not copy it. The profile alone selects the
+filter's taps; no rate or depth selects another design. Where High res does not cover a setting (three or four inputs,
+a rate above 500 MSa/s, a fraction of a sample per pixel) it is held to Normal, as before, and one held when it arrives
+against the depth in force keeps the exception Average has. Host tests only: High res records have run on a unit only
+at 5 MSa/s and 10k and at 500 kSa/s and 1k, so Auto's records at 500 MSa/s are not yet shown on the bench.
 
 **Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.
 A frame is the native record only where the view's main window is the record (`memory_start` 0, `memory_length` the

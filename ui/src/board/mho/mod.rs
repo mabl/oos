@@ -1098,26 +1098,17 @@ fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str
     Pulse::new(polarity, when, bounds)
 }
 
-/// The depth a mode takes when it is entered: High res 1k from Auto; any other depth stays. Entering Average keeps
-/// the depth as it is: Auto takes Auto's own record at the time base, as in every mode, and an explicit depth deeper
-/// than Average takes is then held at its provisional bound (`average_depth_bound`) as a setting not applied, as when
-/// it is set in Average, while Average is applied (`own_target_within`). The stock application has two entry rules here
-/// that OOS does not copy, since each makes the result depend on the order of the depth and the mode: it takes 10k on
-/// entering Average from Auto (an entry default, where Auto set in Average keeps Auto), and it caps an explicit depth
-/// on entry at 10M (one input) or 1M (a pair), which is no hardware limit (its setter in Average admits more).
+/// What entering a mode sets: Average is the FPGA's. The depth stays as it is in every mode: Auto takes Auto's own
+/// record at the time base, and an explicit depth stays (Average's provisional bound, `average_depth_bound`, then holds
+/// a deeper one as a setting not applied while Average is applied, `own_target_within`). The stock application has
+/// three entry rules here that OOS does not copy, since each makes the result depend on the order of the depth and the
+/// mode, and none is a hardware limit: it takes 1k on entering High res from Auto and 10k on entering Average from Auto
+/// (entry defaults, where Auto set in the mode keeps Auto; High res at 200 us/div then ran at 500 kSa/s instead of
+/// Auto's 500 MSa/s), and it caps an explicit depth on entering Average at 10M (one input) or 1M (a pair), where its
+/// setter in Average admits more.
 fn own_mode_entry(m: &mut Model) {
-    let depths = crate::model::mdepths();
-    let requested = depths.get(m.mdepth).map_or(0, |d| d.1);
-    let depth = match m.acq {
-        AcqMode::HiRes if requested == 0 => 1000,
-        AcqMode::Average => {
-            m.avg_hw = true;
-            requested
-        }
-        _ => requested,
-    };
-    if depth != requested {
-        m.mdepth = depths.iter().position(|d| d.1 == depth).unwrap_or(m.mdepth);
+    if m.acq == AcqMode::Average {
+        m.avg_hw = true;
     }
 }
 
@@ -1395,15 +1386,17 @@ mod tests {
         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
     }
 
+    // Break it catches: High res entered from Auto taking 1k (the stock application's entry default), a profile not
+    // taking effect in High res.
     #[test]
-    fn high_res_entry_from_auto_uses_1k_and_keeps_both_profiles() {
+    fn high_res_entry_from_auto_keeps_auto_and_both_profiles() {
         use oos_hal::mho::first_frame::{HighRes, Processing};
         let mut m = Model::default();
         own_target(&mut m, None);
         m.mdepth = 0;
         m.acq = AcqMode::HiRes;
         own_mode_entry(&mut m);
-        assert_eq!(crate::model::mdepths()[m.mdepth].1, 1000);
+        assert_eq!(m.mdepth, 0, "Auto stays");
         for (eight, profile) in [(false, HighRes::Six), (true, HighRes::Eight)] {
             m.mho_hires_eight = eight;
             assert!(!own_target(&mut m, None).contains(&"the acquisition mode"));

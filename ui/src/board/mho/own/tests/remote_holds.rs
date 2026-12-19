@@ -158,9 +158,8 @@ fn the_1_gsas_band_hold_is_answered_at_once() {
 // the other as separate lines are: from 2 us/div and 1k on one input, `:TIMebase:SCALe 2e-8;:ACQuire:MDEPth 10K`
 // takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read): held to the nearest time
 // base covered at 1k that is not the 1 GSa/s cell, 200 ns/div, then 10k there. The step's view of both at once took
-// 20 ns/div at 10k (500 MSa/s).
-// Likewise `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps
-// Auto, which the mode's entry replaced when the step saw both at once. Also the outcome depending on the line's split.
+// 20 ns/div at 10k (500 MSa/s). `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps High res and Auto whether it is one
+// line or two. Also the outcome depending on the line's split.
 #[test]
 fn a_line_of_settings_is_held_one_command_at_a_time() {
     for source in 0..4 {
@@ -175,7 +174,7 @@ fn a_line_of_settings_is_held_one_command_at_a_time() {
         }
         assert_eq!(outcomes[0], outcomes[1], "CH{}: one line as two", source + 1);
         assert_eq!(outcomes[0], "2.000000E-07;1.000000E+04", "CH{}", source + 1);
-        // High res, then Auto: the mode's entry takes its depth at the first command, Auto is the second's
+        // High res, then Auto: High res and Auto kept in either split
         let mut depths = Vec::new();
         for lines in [&[":ACQ:TYPE HRES;:ACQ:MDEP AUTO"][..], &[":ACQ:TYPE HRES", ":ACQ:MDEP AUTO"][..]] {
             let mut s = running(&Default::default(), 1 << source, source, 200e-6, 10_000);
@@ -399,14 +398,13 @@ fn answers(a: [&str; 3]) -> [String; 3] {
     a.map(String::from)
 }
 
-// Break it catches: a setting limited by another held against a limit other than the one in force when it arrives
-// (one command at a time, in order), or the limiting setting sent first giving other than the step's view of the
-// line gave: an offset against the scale or probe the line sets after it, a trigger level against its source's scale
-// set after it, a position against a time base and depth set after it, a time base against a depth set after it, High
-// res's entry depth replacing an Auto set after it; an input, a source or a layout left out where the case applies. On
-// one input alone the limited setting first gives 1.0 V where the step gave 2.0 V (the scale, or the probe of 10, set
-// after; 5.0 V first), 0.225 V for 3 V, 9.998 us for 99999.994 us, and High res's Auto record at 200 us/div (1M) for
-// 1k. A time base and a depth set after it no longer depend on their order where stock's rate gives the record
+// Break it catches: a setting limited by another held against a limit other than the one in force when it arrives (one
+// command at a time, in order), or the limiting setting sent first giving other than the step's view of the line gave:
+// an offset against the scale or probe the line sets after it, a trigger level against its source's scale set after it,
+// a position against a time base and depth set after it, a time base against a depth set after it; an input, a source
+// or a layout left out where the case applies. On one input alone the limited setting first gives 1.0 V where the step
+// gave 2.0 V (the scale, or the probe of 10, set after; 5.0 V first), 0.225 V for 3 V and 9.998 us for 99999.994 us. A
+// time base and a depth set after it no longer depend on their order where stock's rate gives the record
 // (`a_time_base_and_a_depth_give_stocks_time_base_in_either_order`).
 #[test]
 fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
@@ -433,14 +431,6 @@ fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
         if mask.count_ones() == 1 {
             assert_eq!(level, answers(["2.250000E-01", "3.000000E+00", "3.000000E+00"]), "CH{n} alone");
             assert_eq!(position, answers(["9.998000E-06", "9.9999994E-02", "9.9999994E-02"]), "CH{n} alone");
-        }
-        if own_shape_of(mask, source).supports_processing(ff::Processing::HighRes(ff::HighRes::Six)) {
-            let line = ":ACQ:TYPE HRES;:ACQ:MDEP AUTO";
-            let first = ":ACQ:MDEP AUTO;:ACQ:TYPE HRES";
-            let depth = both_orders((mask, source), (200e-6, 10_000), (line, first), ":ACQ:MDEP?");
-            if mask.count_ones() == 1 {
-                assert_eq!(depth, answers(["1.000000E+06", "1.000000E+03", "1.000000E+03"]), "CH{n} alone");
-            }
         }
     }
 }
@@ -569,6 +559,35 @@ fn type_depth_rate(answer: &str) -> (String, u64, f64) {
 // alone gives); the holds at the step only end as the holds at the command from 10k.
 #[test]
 fn an_explicit_depth_and_average_end_alike_in_either_order() {
+    let bound = |shape: ff::AcquisitionShape| Some(u64::from(ff::average_depth_bound(shape.is_pair())));
+    a_depth_and_a_mode_end_alike_in_either_order("AVER", ff::Processing::Average(16), bound, false);
+}
+
+// Break it catches: High res entered from Auto taking 1k (the stock application's entry default: at 200 us/div 1k at
+// 500 kSa/s where Auto set in High res takes 1M at 500 MSa/s), an explicit depth taken otherwise in High res than when
+// it is set before High res, High res with Auto held to Normal where its record at 500 MSa/s is covered, a depth the
+// lanes do not cover ending otherwise in one order, another hold named in one order than in the other, a time base
+// (20 us, 200 us, 2 ms and 20 ms/div), a starting depth (10k, 10M) or a layout left out, a source left out at Auto or
+// 1M at 200 us/div, a layout of three or four inputs left in High res. Held one command at a time, High res sent first
+// is held against the depth in force when it arrives, as Average is
+// (`an_explicit_depth_and_average_end_alike_in_either_order`).
+#[test]
+fn a_depth_and_high_res_end_alike_in_either_order() {
+    a_depth_and_a_mode_end_alike_in_either_order("HRES", ff::Processing::HighRes(ff::HighRes::Six), |_| None, true);
+}
+
+/// From 10k and 10M at 20 us to 20 ms/div, every depth and Auto set before `:ACQ:TYPE {mode}` and after it end alike
+/// on every layout with its first input as the source (with `every_source` also each other input, for Auto and 1M at
+/// 200 us/div: the source sets trigger and delay words, not the depth rules): the mode applied where the own path
+/// covers it, at the depth asked within the lanes and the mode's `bound`, else Normal at the depth asked; the same
+/// holds named; and the holds at the step only alike. Held one command at a time, the mode sent first from 10M
+/// is held against 10M where it does not cover it, and the depth sent after it is then Normal's.
+fn a_depth_and_a_mode_end_alike_in_either_order(
+    mode: &str,
+    processing: ff::Processing,
+    bound: impl Fn(ff::AcquisitionShape) -> Option<u64>,
+    every_source: bool,
+) {
     let depth = |text: &str| match text {
         "AUTO" => 0,
         t => t.trim_end_matches(['K', 'M']).parse::<u64>().unwrap() * if t.ends_with('M') { 1_000_000 } else { 1000 },
@@ -579,28 +598,33 @@ fn an_explicit_depth_and_average_end_alike_in_either_order() {
         all.dedup();
         all
     };
-    for (mask, source) in layouts().filter(|&(mask, source)| source == mask.trailing_zeros() as usize) {
+    let set_mode = format!(":ACQ:TYPE {mode}");
+    for (mask, source) in layouts().filter(|&(mask, source)| every_source || source == mask.trailing_zeros() as usize) {
+        let first = source == mask.trailing_zeros() as usize;
         let shape = own_shape_of(mask, source);
-        let averages = shape.supports_processing(ff::Processing::Average(16));
-        let bound = u64::from(ff::average_depth_bound(shape.is_pair()));
+        let takes = shape.supports_processing(processing);
+        let bound = bound(shape).unwrap_or(u64::MAX);
         for start in [10_000, 10_000_000] {
             for tdiv in [20e-6f32, 200e-6, 2e-3, 20e-3] {
                 for asked in ["1K", "10K", "1M", "10M", "25M", "50M", "100M", "AUTO"] {
-                    let case = format!("{mask:#06b} CH{} from {start} at {tdiv} s/div, {asked}", source + 1);
+                    if !first && (tdiv != 200e-6 || !matches!(asked, "AUTO" | "1M")) {
+                        continue;
+                    }
+                    let case = format!("{mask:#06b} CH{} from {start} at {tdiv} s/div, {asked} {mode}", source + 1);
                     let set = format!(":ACQ:MDEP {asked}");
                     let at = (tdiv, start);
-                    let (depth_first, depth_named) = sent(mask, source, at, &[&set, ":ACQ:TYPE AVER"]);
-                    let (mode_first, mode_named) = sent(mask, source, at, &[":ACQ:TYPE AVER", &set]);
-                    if averages && mode_named[0].contains(&MODE) {
-                        // Average held against the starting depth when it arrived: the depth is Normal's
-                        assert_eq!(start, 10_000_000, "{case}: Average held at its arrival from 10k");
+                    let (depth_first, depth_named) = sent(mask, source, at, &[&set, &set_mode]);
+                    let (mode_first, mode_named) = sent(mask, source, at, &[&set_mode, &set]);
+                    if takes && mode_named[0].contains(&MODE) {
+                        // the mode held against the starting depth when it arrived: the depth is Normal's
+                        assert_eq!(start, 10_000_000, "{case}: the mode held at its arrival from 10k");
                         assert_eq!(mode_first, sent(mask, source, at, &[&set]).0, "{case}: the depth in Normal");
                         continue;
                     }
                     assert_eq!(depth_first, mode_first, "{case}: both orders");
                     assert_eq!(distinct(&depth_named), distinct(&mode_named), "{case}: the holds named");
                     if start == 10_000 {
-                        let line = format!("{set};:ACQ:TYPE AVER");
+                        let line = format!("{set};{set_mode}");
                         let stepped = after_line(mask, source, at, &line, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?", false);
                         assert_eq!(stepped, depth_first, "{case}: the holds at the step only end alike");
                     }
@@ -609,18 +633,18 @@ fn an_explicit_depth_and_average_end_alike_in_either_order() {
                     let d = depth(asked);
                     let lanes = if d == 0 || shape.lane_mode().supported_depth(d as u32) { d } else { 10_000 };
                     assert_eq!(named.contains(&LANES), lanes != d, "{case}: {named:?}");
-                    match (averages, kind.as_str()) {
-                        (true, "AVER") => {
-                            assert!(rate <= 500e6, "{case}: Average above 500 MSa/s: {depth_first}");
+                    match kind.as_str() {
+                        k if takes && k == mode => {
+                            assert!(rate <= 500e6, "{case}: above 500 MSa/s: {depth_first}");
                             if d != 0 {
                                 assert_eq!(got, lanes.min(bound), "{case}: {depth_first}");
                             }
                             assert_eq!(named.contains(&AVERAGE_BOUND), lanes > bound, "{case}: {named:?}");
                             assert!(!named.contains(&MODE), "{case}: {named:?}");
                         }
-                        (_, "NORM") => {
+                        "NORM" => {
                             assert!(named.contains(&MODE) && !named.contains(&AVERAGE_BOUND), "{case}: {named:?}");
-                            assert!(d != 0 || !averages, "{case}: Average with Auto not applied");
+                            assert!(d != 0 || !takes, "{case}: the mode with Auto not applied");
                             if d != 0 {
                                 assert_eq!(got, lanes, "{case}: the depth asked, in Normal: {depth_first}");
                             }
@@ -633,21 +657,25 @@ fn an_explicit_depth_and_average_end_alike_in_either_order() {
     }
 }
 
-// Break it catches: Average with Auto depth held to Normal where stock's Auto rate is above the rates the own path
-// takes (CH1 at 10 to 100 us/div gave Normal at 1 GSa/s, CH1+CH4 Normal at 500 MSa/s, where Average ran 10k before),
-// Auto's record in Average taken at another rate than stock's where it is admitted or than 500 MSa/s where it is not
-// (never 1 GSa/s), the time base moved, a single input or a pair left out.
+// Break it catches: Average or High res with Auto depth held to Normal where stock's Auto rate is above the rates the
+// own path takes (CH1 at 10 to 100 us/div gave Normal at 1 GSa/s, CH1+CH4 Normal at 500 MSa/s, where Average ran 10k
+// before; High res entered from Auto took 1k, at 200 us/div at 500 kSa/s), Auto's record in either taken at another
+// rate than stock's where it is admitted or than 500 MSa/s where it is not (never 1 GSa/s), the time base moved, a
+// single input, a pair or a source left out.
 #[test]
-fn average_with_auto_takes_autos_record_at_the_rates_admitted_and_keeps_the_time_base() {
+fn average_and_high_res_with_auto_take_autos_record_at_the_rates_admitted_and_keep_the_time_base() {
     let records = [(2e-6f32, 10_000, 5e8), (20e-6, 100_000, 5e8), (200e-6, 1_000_000, 5e8), (2e-3, 1_000_000, 5e7)];
     for (mask, source) in layouts().filter(|&(mask, _)| mask.count_ones() <= 2) {
         for (tdiv, depth, rate) in records.into_iter().chain([(20e-3, 1_000_000, 5e6)]) {
-            let case = format!("{mask:#06b} CH{} at {tdiv} s/div", source + 1);
-            for line in [":ACQ:MDEP AUTO;:ACQ:TYPE AVER", ":ACQ:TYPE AVER;:ACQ:MDEP AUTO"] {
-                let answer = after_line(mask, source, (tdiv, 10_000), line, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?", true);
-                assert_eq!(type_depth_rate(&answer), ("AVER".to_owned(), depth, rate), "{case} {line}");
-                let kept = after_line(mask, source, (tdiv, 10_000), line, ":TIM:SCAL?", true);
-                assert_eq!(kept.parse::<f32>().unwrap(), tdiv, "{case} {line}: the time base");
+            for mode in ["AVER", "HRES"] {
+                let case = format!("{mask:#06b} CH{} at {tdiv} s/div", source + 1);
+                for line in [format!(":ACQ:MDEP AUTO;:ACQ:TYPE {mode}"), format!(":ACQ:TYPE {mode};:ACQ:MDEP AUTO")] {
+                    let q = ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?";
+                    let answer = after_line(mask, source, (tdiv, 10_000), &line, q, true);
+                    assert_eq!(type_depth_rate(&answer), (mode.to_owned(), depth, rate), "{case} {line}");
+                    let kept = after_line(mask, source, (tdiv, 10_000), &line, ":TIM:SCAL?", true);
+                    assert_eq!(kept.parse::<f32>().unwrap(), tdiv, "{case} {line}: the time base");
+                }
             }
         }
     }

@@ -354,16 +354,16 @@ pub fn auto_depth(timebase_fs: i64, layout: LaneMode, cells: RateCells) -> u32 {
     auto_record(timebase_fs, layout, Processing::Normal, cells).0
 }
 
-/// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal and
-/// Average, so that stock's rate is taken where it is admitted and otherwise the highest admitted rate (500 MSa/s; the
-/// 1 GSa/s cell is Normal's, never a fallback), and the time base stays; from the layout's maximum in Peak and High
-/// res, which keep the stock rate. Where the screen at that rate holds fewer than `AUTO_POINTS_MIN` points, that depth
-/// at the rate an explicit depth gets. A record that is not a whole thousand points (2500 at 500 ns/div and 500 MSa/s:
-/// a fraction of a sample per pixel) is taken up to the next thousand, the whole samples per pixel of its window
-/// (3000): the window is then the whole record and its transfer a multiple of eight. OOS's choice, as the floor is: the
-/// CPU's Auto there is not known.
+/// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal, Average
+/// and High res, so that stock's rate is taken where it is admitted and otherwise the highest admitted rate (500 MSa/s;
+/// the 1 GSa/s cell is Normal's, never a fallback), and the time base stays; from the layout's maximum in Peak, which
+/// keeps the stock rate. Where the screen at that rate holds fewer than `AUTO_POINTS_MIN` points, that depth at the
+/// rate an explicit depth gets. A record that is not a whole thousand points (2500 at 500 ns/div and 500 MSa/s: a
+/// fraction of a sample per pixel) is taken up to the next thousand, the whole samples per pixel of its window (3000):
+/// the window is then the whole record and its transfer a multiple of eight. OOS's choice, as the floor is: the stock
+/// system's Auto there is not known.
 fn auto_record(s: i64, layout: LaneMode, processing: Processing, cells: RateCells) -> (u32, u64) {
-    if !matches!(processing, Processing::Normal | Processing::Average(_)) {
+    if processing == Processing::Peak {
         return auto_depth_rate(s, layout.max_rate());
     }
     let (depth, rate) = auto_depth_rate(s, cells.rate_max(layout, processing));
@@ -809,8 +809,8 @@ mod tests {
     }
 
     // Break it catches: Average's provisional bound raised or lowered without the evidence it names (50M on one input,
-    // 25M on a pair), a bound refusal named as another limit; Auto's record in Average at the layout's stock rate
-    // (refused above 500 MSa/s) instead of the highest rate admitted, or at the 1 GSa/s cell.
+    // 25M on a pair), a bound refusal named as another limit; Auto's record in Average or High res at the layout's
+    // stock rate (refused above 500 MSa/s) instead of the highest rate admitted, or at the 1 GSa/s cell.
     #[test]
     fn averages_bound_and_auto_record_are_the_provisional_bound_and_the_rates_admitted() {
         let average = Processing::Average(16);
@@ -829,6 +829,14 @@ mod tests {
         }
         let auto = view_at(&h(2 * US, AUTO_DEPTH, 0), LaneMode::Pair, average, RateCells::STANDARD).unwrap();
         assert_eq!((auto.depth, auto.rate), (10_000, RATE_MAX));
+        // High res's Auto record by the same rule; Peak's keeps the stock rate, refused here
+        for layout in [LaneMode::Single, LaneMode::Pair] {
+            for profile in [HighRes::Six, HighRes::Eight] {
+                let auto = view_at(&h(2 * US, AUTO_DEPTH, 0), layout, Processing::HighRes(profile), RateCells::HIGH);
+                assert_eq!(auto.map(|v| (v.depth, v.rate)), Ok((10_000, RATE_MAX)), "{layout:?} {profile:?}");
+            }
+            assert!(view_at(&h(2 * US, AUTO_DEPTH, 0), layout, Processing::Peak, RateCells::STANDARD).is_err());
+        }
     }
 
     #[test]
