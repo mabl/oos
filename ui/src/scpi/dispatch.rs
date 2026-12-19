@@ -1077,14 +1077,14 @@ impl Scpi {
         #[cfg(not(oos_board = "mho"))]
         let _ = src;
         // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the
-        // own path (the demo, a replay) and outside High res
+        // own path (the demo, a replay). On the own path the profile is taken and stored in any mode and applies while
+        // High res is in force (`board::mho::own_processing`): the stock application takes it only in High res, so
+        // that a profile sent before the mode was refused and one sent after it taken, a result that depends on the
+        // order of the two commands
         #[cfg(oos_board = "mho")]
         if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "HRESolution") && kw(nodes[2], "PROFile") {
             if !(src.is_hw() && crate::board::mho::own_seeded()) {
                 return self.conflict("High res profiles are taken on the MHO900 own path only");
-            }
-            if m.acq != crate::model::AcqMode::HiRes {
-                return self.conflict("Select High res on the MHO900 own path first");
             }
             if query {
                 return Some(t(if m.mho_hires_eight { "8" } else { "6" }));

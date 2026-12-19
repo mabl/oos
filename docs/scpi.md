@@ -197,9 +197,11 @@ a command does not take is refused with `-224`. The memory depth
 <!-- settings:acquisition:end -->
 
 On the MHO900 own acquisition path only, `:ACQuire:HRESolution:PROFile[?]` selects or queries filter profile
-6 or 8 while in High res mode. The choice is session-only and defaults to 6. These numbers select filter designs,
-not ADC bit counts. Off the own path (the demo, a replay) or outside High res, the command and its query answer
-`-221,"Settings conflict"`; a profile other than 6 or 8 is `-224`. The DHO800/DHO900 has no such command (`-113`).
+6 or 8. It is taken in any acquisition mode and applies while High res is in force, so a profile sent before
+`:ACQuire:TYPE HRESolution` and one sent after it end alike (the stock application takes it only in High res). The
+choice is session-only and defaults to 6. These numbers select filter designs, not ADC bit counts. Off the own path
+(the demo, a replay) the command and its query answer `-221,"Settings conflict"`; a profile other than 6 or 8 is
+`-224`. The DHO800/DHO900 has no such command (`-113`).
 
 ## Waveform transfer
 

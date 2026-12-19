@@ -680,3 +680,47 @@ fn average_and_high_res_with_auto_take_autos_record_at_the_rates_admitted_and_ke
         }
     }
 }
+
+// Break it catches: the High res profile refused outside High res (the stock application's settings conflict, so that
+// a profile sent before `:ACQ:TYPE HRES` was refused and one sent after it taken), a profile stored outside High res
+// lost or not applied when High res comes, a profile that changes the request in another mode, an error queued, a
+// layout (three or four inputs keep Normal and store the profile) or a source left out.
+#[test]
+fn the_high_res_profile_is_taken_in_any_mode_and_applies_in_high_res() {
+    for (mask, source) in layouts() {
+        let takes = own_shape_of(mask, source).supports_processing(ff::Processing::HighRes(ff::HighRes::Six));
+        for (profile, eight) in [("8", true), ("6", false)] {
+            let case = format!("{mask:#06b} CH{} profile {profile}", source + 1);
+            let lines = [
+                format!(":ACQ:HRES:PROF {profile};:ACQ:TYPE HRES"),
+                format!(":ACQ:TYPE HRES;:ACQ:HRES:PROF {profile}"),
+            ];
+            let answers = lines.map(|line| {
+                let mut s = running(&Default::default(), mask, source, 200e-6, 10_000);
+                s.ui.m.mho_hires_eight = !eight;
+                s.scpi_line(&line);
+                s.ui.step(0.02);
+                assert_eq!(q(&mut s, ":SYST:ERR?"), "0,\"No error\"", "{case} {line}");
+                let applied = crate::board::mho::own_processing(&s.ui.m);
+                let profile = if eight { ff::HighRes::Eight } else { ff::HighRes::Six };
+                let want = if takes { ff::Processing::HighRes(profile) } else { ff::Processing::Normal };
+                assert_eq!(applied, want, "{case} {line}");
+                q(&mut s, ":ACQ:TYPE?;:ACQ:HRES:PROF?")
+            });
+            let mode = if takes { "HRES" } else { "NORM" };
+            assert_eq!(answers, [format!("{mode};{profile}"), format!("{mode};{profile}")], "{case}: both orders");
+            // in Normal the profile is stored and changes nothing published
+            let mut s = running(&Default::default(), mask, source, 200e-6, 10_000);
+            s.ui.m.mho_hires_eight = !eight;
+            let before = Mho.want(&s.ui.m);
+            s.scpi_line(&format!(":ACQ:HRES:PROF {profile}"));
+            s.ui.step(0.02);
+            assert_eq!(
+                q(&mut s, ":ACQ:TYPE?;:ACQ:HRES:PROF?;:SYST:ERR?"),
+                format!("NORM;{profile};0,\"No error\""),
+                "{case}"
+            );
+            assert_eq!(Mho.want(&s.ui.m), before, "{case}: nothing published changes in Normal");
+        }
+    }
+}
