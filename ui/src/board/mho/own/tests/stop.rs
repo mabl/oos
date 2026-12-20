@@ -156,6 +156,34 @@ fn time_priority_keeps_the_stop_receipt_when_depth_is_replaced() {
 }
 
 #[test]
+fn mode_recovery_during_stop_waits_for_the_original_acknowledgement() {
+    use crate::board::mho::test_own_memory;
+    use crate::model::AcqMode;
+    for panel in [false, true] {
+        let out = HwShared::default();
+        let mut s = super::remote_holds::running(&out, FIXTURE_MASK, FIXTURE_CHANNEL, 200e-6, 10_000_000);
+        s.edit(":ACQ:TYPE AVER;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF");
+        let mut fence = stop(&mut s, panel);
+        let request = lock(&out).final_req;
+        for limit in [Some([10_000; 3]), None] {
+            test_own_memory(limit);
+            s.ui.step(0.02);
+            let m = &s.ui.m;
+            let expected = if limit.is_some() { (AcqMode::Average, 0, true) } else { (AcqMode::Normal, 10, false) };
+            assert_eq!((m.acq, m.segments, m.avg_hw), expected);
+            assert_eq!(lock(&out).final_req, request);
+            assert_eq!(fence.state(&mut s), OperationState::Pending);
+        }
+        let mut b = Board::default();
+        assert_eq!(owner(Kind::Edge).pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        s.ui.step(0.02);
+        assert_eq!(lock(&out).final_ack, request);
+        assert_eq!(fence.state(&mut s), OperationState::Complete);
+        assert!(!armed(&b, 0));
+    }
+}
+
+#[test]
 fn a_held_edit_waits_for_the_original_stop_acknowledgement() {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let out: HwShared = Default::default();

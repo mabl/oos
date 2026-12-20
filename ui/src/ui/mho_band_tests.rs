@@ -515,6 +515,70 @@ fn steps_beyond_the_level_limit_keep_statistics_until_the_effective_level_moves(
 }
 
 #[test]
+fn autoset_search_and_cancel_preserve_a_held_mode_and_its_controls() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF;:ACQ:TYPE AVER");
+    ui.step(0.02);
+    assert_eq!(ui.m.acq, AcqMode::Normal);
+    ui.select_option(Item::ChBw(0), "20 MHz");
+    let before = ui.requests.clone();
+    assert_eq!(ui.m.mho_record.unwrap().mode, AcqMode::Average);
+    ui.auto_start();
+    assert_eq!(ui.preview_rate_depth(), (5e6, 1_000_000));
+    ui.step(0.02);
+    assert!(ui.auto_running());
+    assert_eq!(ui.m.acq, AcqMode::Peak);
+    assert!(shared.lock().unwrap().want.as_ref().unwrap().peak);
+    ui.auto_cancel("cancelled");
+    ui.step(0.02);
+    assert_eq!(ui.requests, before);
+    assert_eq!((ui.m.acq, ui.m.segments, ui.m.avg_hw), (AcqMode::Normal, 10, false));
+    scpi.exec_line(&mut ui, &cv, ":RUN;:ACQ:MDEP 10K");
+    ui.step(0.02);
+    assert_eq!((ui.m.acq, ui.m.segments, ui.m.avg_hw), (AcqMode::Average, 0, true));
+}
+
+#[test]
+fn mode_steps_start_at_the_request_and_equal_picks_replace_it() {
+    for panel in [false, true] {
+        let (mut ui, shared, mut scpi, cv) = screen(0);
+        scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:TYPE PEAK;:SINGLE");
+        ui.step(0.02);
+        let old = ui.scpi_operations();
+        let revision = shared.lock().unwrap().mho_raw.revision;
+        ui.results.rows.push(Default::default());
+        for (name, mode) in [("AVER", AcqMode::Average), ("HRES", AcqMode::HiRes)] {
+            if panel {
+                ui.adjust(Item::AcqMode, 1);
+            } else {
+                scpi.exec_line(&mut ui, &cv, &format!(":ACQ:TYPE {name}"));
+            }
+            ui.step(0.02);
+            assert_eq!((ui.requested().acq, ui.m.acq), (mode, AcqMode::Normal));
+        }
+        scpi.exec_line(&mut ui, &cv, ":ACQ:AVER 64;:ACQ:HRES:PROF 8;:ACQ:AVER:HARD ON");
+        if panel {
+            ui.select_option(Item::AcqMode, "Normal");
+        } else {
+            scpi.exec_line(&mut ui, &cv, ":ACQ:TYPE NORM");
+        }
+        ui.step(0.02);
+        assert_eq!(ui.requested().acq, AcqMode::Normal);
+        assert_eq!(old.state(&ui), OperationState::Pending);
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+        assert_eq!(ui.results.rows.len(), 1);
+        scpi.exec_line(&mut ui, &cv, ":ACQ:MDEP 10K");
+        ui.step(0.02);
+        assert_eq!(ui.m.acq, AcqMode::Normal);
+        assert_eq!(old.state(&ui), OperationState::Cancelled);
+        assert!(ui.results.rows.is_empty());
+        ui.select_option(Item::AcqMode, "Average");
+        ui.step(0.02);
+        assert_eq!((ui.m.acq, ui.m.avg_count), (AcqMode::Average, 64));
+    }
+}
+
+#[test]
 fn a_ceiling_change_rearms_single_once_when_average_returns() {
     use crate::board::mho::test_own_memory;
     let (mut ui, shared, mut scpi, cv) = screen(0);
@@ -540,6 +604,33 @@ fn a_ceiling_change_rearms_single_once_when_average_returns() {
         assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
         assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), (stamp + 1, clear + 1));
         assert_eq!(ui.results.rows.len(), 1);
+    }
+}
+
+#[test]
+fn equal_segment_and_fpga_picks_replace_the_held_preferences() {
+    for panel in [false, true] {
+        let (mut ui, shared, mut scpi, cv) = screen(0);
+        scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:TYPE AVER;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF;:SINGLE");
+        ui.step(0.02);
+        let before = (ui.m.hw_avg_clear, ui.m.hw_stamp, ui.ops.single);
+        let revision = shared.lock().unwrap().mho_raw.revision;
+        ui.results.rows.push(Default::default());
+        assert_eq!((ui.requested().segments, ui.requested().avg_hw), (10, false));
+        if panel {
+            ui.select_option(Item::AcqSeg, "Off");
+            ui.select_option(Item::AcqAvgHw, "On");
+        } else {
+            scpi.exec_line(&mut ui, &cv, ":ACQ:SEGM OFF;:ACQ:AVER:HARD ON");
+        }
+        ui.step(0.02);
+        assert_eq!((ui.requested().segments, ui.requested().avg_hw), (0, true));
+        assert_eq!((ui.m.hw_avg_clear, ui.m.hw_stamp, ui.ops.single), before);
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+        assert_eq!(ui.results.rows.len(), 1);
+        scpi.exec_line(&mut ui, &cv, ":ACQ:TYPE NORM");
+        ui.step(0.02);
+        assert_eq!((ui.m.segments, ui.m.avg_hw), (0, true));
     }
 }
 

@@ -184,7 +184,14 @@ fn a_claimed_counted_single_survives_only_an_unchanged_effective_request() {
 #[test]
 fn a_held_edit_keeps_the_counted_claim_and_the_original_fence() {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
-    for line in [":CHAN4:DISP OFF", ":ACQ:SEGM 2", ":TRIG:EDGE:SOUR CHAN2"] {
+    for line in [
+        ":CHAN4:DISP OFF",
+        ":ACQ:SEGM 2",
+        ":ACQ:AVER:HARD OFF",
+        ":ACQ:AVER 2",
+        ":ACQ:HRES:PROF 8",
+        ":TRIG:EDGE:SOUR CHAN2",
+    ] {
         let out: HwShared = Default::default();
         let s = screen(&out, Kind::Counted, true);
         let mut o = owner(Kind::Counted);

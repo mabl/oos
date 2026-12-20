@@ -105,6 +105,198 @@ fn time_priority_checks_peak_auto_before_testing_the_rate() {
 }
 
 #[test]
+fn mode_recovery_follows_the_ceiling_on_every_layout_and_source() {
+    use crate::board::mho::{test_own_memory, test_stray_ready};
+    use crate::model::AcqMode;
+    for (mask, source) in layouts() {
+        let mut o = super::native_record::owner(mask);
+        let shape = o.scope().shape;
+        let grouped = shape.lanes() == 4;
+        for (name, mode, processing) in [
+            ("AVER", AcqMode::Average, ff::Processing::Average(64)),
+            ("HRES", AcqMode::HiRes, ff::Processing::HighRes(ff::HighRes::Eight)),
+            ("PEAK", AcqMode::Peak, ff::Processing::Peak),
+        ] {
+            test_own_memory(None);
+            test_stray_ready(false);
+            let out = HwShared::default();
+            let mut s = running(&out, mask, source, 200e-6, 10_000_000);
+            let set = format!(":ACQ:TYPE {name}");
+            s.edit(&format!(":ACQ:SEGM 10;:ACQ:AVER 64;:ACQ:HRES:PROF 8;:ACQ:AVER:HARD OFF;{set}"));
+            assert_eq!(q(&mut s, ":ACQ:TYPE?;:SYST:ERR?"), "NORM;0,\"No error\"");
+            for limit in [100_000_000, 10_000, 1_000, 100_000_000, 10_000] {
+                test_own_memory(Some([limit; 3]));
+                o.unit_limits.max_mem = [limit; 3];
+                let admitted = !grouped && limit <= 10_000;
+                let applied = if admitted { mode } else { AcqMode::Normal };
+                let depth = limit.min(10_000_000);
+                let case = format!("{mask:#06b} CH{} {name} limit {limit}", source + 1);
+                s.ui.step(0.02);
+                let before = lock(&out).mho_raw.revision;
+                s.ui.step(0.02);
+                assert_eq!(lock(&out).mho_raw.revision, before, "{case}");
+                let r = s.ui.requested();
+                assert_eq!((r.acq, mdepths()[r.mdepth].1, r.segments, r.avg_hw), (mode, 10_000_000, 10, false));
+                let m = &s.ui.m;
+                assert_eq!((m.acq, mdepths()[m.mdepth].1), (applied, depth), "{case}");
+                let segmented = matches!(applied, AcqMode::Normal | AcqMode::Peak);
+                assert_eq!(m.segments, if segmented { 10 } else { 0 }, "{case}");
+                assert_eq!(m.avg_hw, applied == AcqMode::Average, "{case}");
+                assert_eq!(q(&mut s, ":ACQ:TYPE?"), if admitted { name } else { "NORM" }, "{case}");
+                let w = lock(&out).want.clone().unwrap();
+                assert_eq!(w.trig.ch, source + 1);
+                assert!(!w.high_rate && w.chans.iter().all(|c| !c.fifty));
+                let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), false).unwrap();
+                assert_eq!(v.processing, if admitted { processing } else { ff::Processing::Normal }, "{case}");
+                assert_eq!(s.ui.shown_rate_depth(), (v.rate as f64, depth));
+                o.check_request(&effective(shape, &w, 0, false).unwrap()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hand_over_retries_average_only_on_a_covered_layout() {
+    use crate::board::mho::test_own_hold;
+    for source in 0..4 {
+        let out = HwShared::default();
+        let mut s = running(&out, 15, source, 200e-6, 10_000);
+        s.edit(":TIM:SCAL 2e-4;:ACQ:MDEP 10K;:ACQ:TYPE AVER;:ACQ:AVER 64;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF");
+        for mask in [1 << source, 15, (1 << source) | (1 << (source ^ 1))] {
+            let o = super::native_record::owner(mask);
+            let shape = o.scope().shape;
+            let start = Mutex::new(Some(Start {
+                channel: shape.trigger(),
+                mask,
+                scale_nv: ff::SCALE_NV,
+                offset_nv: 0,
+                level_nv: 0,
+                horizontal: ff::FIRST_HORIZONTAL,
+            }));
+            test_own_hold(mask, shape.trigger().index());
+            assert!(seed(&start, &mut s.ui.m));
+            s.ui.requests.seed(&mut s.ui.m);
+            s.ui.step(0.02);
+            let w = lock(&out).want.clone().unwrap();
+            let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+            let average = mask != 15;
+            assert_eq!(v.processing, if average { ff::Processing::Average(64) } else { ff::Processing::Normal });
+            assert_eq!((s.ui.m.segments, s.ui.m.avg_hw), if average { (0, true) } else { (10, false) });
+            assert!(!w.high_rate && w.chans.iter().all(|c| !c.fifty));
+            o.check_request(&effective(shape, &w, 0, false).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn mode_recovery_never_promotes_a_substitute_on_a_later_pass() {
+    use crate::board::mho::test_stray_ready;
+    for source in 0..4 {
+        let mask = 1 << source;
+        let mut o = super::native_record::owner(mask);
+        valid_stray(&mut o);
+        let shape = o.scope().shape;
+        for name in ["AVER", "HRES", "PEAK"] {
+            for reverse in [false, true] {
+                test_stray_ready(false);
+                let out = HwShared::default();
+                let mut s = running(&out, mask, source, 2e-6, 10_000);
+                let mode = format!(":ACQ:TYPE {name}");
+                let time = ":TIM:SCAL 1e-6";
+                let (a, b) = if reverse { (time, mode.as_str()) } else { (mode.as_str(), time) };
+                s.edit(a);
+                s.edit(b);
+                for ready in [false, true, false, true] {
+                    test_stray_ready(ready);
+                    s.ui.step(0.02);
+                    s.edit(&mode);
+                    let w = lock(&out).want.clone().unwrap();
+                    assert!(!w.high_rate);
+                    assert_eq!(w.processing, ff::Processing::Normal);
+                    let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+                    let expected = if ready { (1_000, 50_000_000) } else { (10_000, ff::RATE_MAX) };
+                    assert_eq!((v.depth, v.rate), expected, "{name} {reverse} {ready}");
+                    o.check_request(&effective(shape, &w, 0, false).unwrap()).unwrap();
+                }
+                s.edit(":TIM:SCAL 2e-6");
+                assert_eq!(q(&mut s, ":ACQ:TYPE?"), name);
+                assert_eq!(s.ui.shown_rate_depth(), (500e6, 10_000));
+                s.edit(":TIM:SCAL 1e-6;:ACQ:TYPE NORM");
+                assert!(lock(&out).want.as_ref().unwrap().high_rate);
+                assert_eq!(s.ui.shown_rate_depth(), (1e9, 10_000));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pair_at_ten_million_points_recovers_average_until_normal_is_selected() {
+    for (mask, source) in layouts().filter(|(mask, _)| mask.count_ones() == 2) {
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000_000);
+        let o = super::native_record::owner(mask);
+        let shape = o.scope().shape;
+        s.edit(":ACQ:AVER 16;:ACQ:AVER:HARD OFF;:ACQ:SEGM 10");
+        for (command, mode, rate) in [
+            (":ACQ:TYPE AVER", "NORM", 500_000_000),
+            (":TIM:SCAL 5e-3", "AVER", 125_000_000),
+            (":TIM:SCAL 2e-4", "NORM", 500_000_000),
+            (":ACQ:TYPE NORM", "NORM", 500_000_000),
+            (":TIM:SCAL 5e-3", "NORM", 125_000_000),
+        ] {
+            let query = ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?";
+            let reply = q(&mut s, &format!("{command};{query}"));
+            assert_eq!(type_depth_rate(&reply), (mode.into(), 10_000_000, rate as f64), "{command}");
+            for _ in 0..2 {
+                s.ui.step(0.02);
+                assert_eq!(q(&mut s, query), reply);
+                let w = lock(&out).want.clone().unwrap();
+                let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+                assert_eq!((v.depth, v.rate), (10_000_000, rate));
+                let average = mode == "AVER";
+                assert_eq!(v.processing, if average { ff::Processing::Average(16) } else { ff::Processing::Normal });
+                assert_eq!((s.ui.m.segments, s.ui.m.avg_hw), if average { (0, true) } else { (10, false) });
+                assert!(!w.high_rate);
+                o.check_request(&effective(shape, &w, 0, false).unwrap()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn average_releases_its_bound_and_controls_together() {
+    for (mask, source) in layouts().filter(|(mask, _)| mask.count_ones() <= 2) {
+        let mut s = running(&Default::default(), mask, source, 20e-3, 10_000);
+        let lanes = u64::from(mask.count_ones());
+        for line in [
+            ":ACQ:MDEP 100M;:ACQ:SEGM 10;:ACQ:TYPE AVER;:ACQ:AVER:HARD OFF",
+            ":ACQ:AVER:HARD OFF;:ACQ:TYPE AVER;:ACQ:SEGM 10;:ACQ:MDEP 100M",
+        ] {
+            s.edit(line);
+            let query = ":ACQ:TYPE?;:ACQ:SEGM?;:ACQ:AVER:HARD?;:SYST:ERR?";
+            assert_eq!(q(&mut s, query), "AVER;0;1;0,\"No error\"");
+            assert_eq!(mdepths()[s.ui.m.mdepth].1, 50_000_000 / lanes);
+            for count in crate::board::mho::OWN_AVERAGES {
+                s.scpi_line(&format!(":ACQ:AVER {count}"));
+                assert_eq!(crate::board::mho::own_processing(&s.ui.m), ff::Processing::Average(count));
+            }
+            s.scpi_line(":ACQ:AVER 3");
+            assert!(q(&mut s, ":SYST:ERR?").starts_with("-224,"));
+            assert_eq!(s.ui.requested().avg_count, 65_536);
+            s.edit(":TIM:SCAL 2e-4");
+            assert_eq!(q(&mut s, query), "NORM;10;0;0,\"No error\"");
+            assert_eq!(mdepths()[s.ui.m.mdepth].1, 100_000_000 / lanes);
+            s.edit(":TIM:SCAL 2e-2");
+            assert_eq!(q(&mut s, query), "AVER;0;1;0,\"No error\"");
+            s.edit(":ACQ:TYPE NORM");
+            assert_eq!(q(&mut s, query), "NORM;10;0;0,\"No error\"");
+            assert_eq!(mdepths()[s.ui.m.mdepth].1, 100_000_000 / lanes);
+            s.edit(":ACQ:MDEP 10K;:ACQ:SEGM OFF;:ACQ:AVER:HARD ON");
+        }
+    }
+}
+
+#[test]
 fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() {
     for (mask, source) in layouts() {
         for split in [false, true] {
@@ -825,7 +1017,18 @@ fn holds_at_the_command_move_nothing_the_step_did_not() {
             assert_eq!(outcome(start, line, true), outcome(start, line, false), "{start:?} {line}");
         }
     }
-    for line in [":TIM:OFFS 5e-8", ":TIM:OFFS 1e-6", ":TIM:OFFS 1", ":CHAN4:DISP OFF", ":CHAN4:BWL 250M", ":STOP"] {
+    for line in [
+        ":TIM:OFFS 5e-8",
+        ":TIM:OFFS 1e-6",
+        ":TIM:OFFS 1",
+        ":CHAN4:DISP OFF",
+        ":CHAN4:BWL 250M",
+        ":ACQ:AVER:HARD OFF",
+        ":ACQ:SEGM 10",
+        ":ACQ:HRES:PROF 8",
+        ":ACQ:AVER 64",
+        ":STOP",
+    ] {
         assert_eq!(outcome(Counted, line, true), outcome(Counted, line, false), "Counted {line}");
     }
 }
