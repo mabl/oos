@@ -124,6 +124,26 @@ fn row(it: Item) -> Option<(&'static Setting, usize)> {
 }
 
 impl Ui {
+    pub(super) fn item_field(it: Item) -> Option<super::requests::Field> {
+        use super::requests::Field;
+        if let Some((s, n)) = row(it) {
+            return Field::key(&s.key_at(n));
+        }
+        Some(match it {
+            Item::ChCoupling(c) => Field::Coupling(c),
+            Item::ChProbe(c) => Field::Probe(c),
+            Item::ChOffset(c) => Field::Offset(c),
+            Item::AcqDepth => Field::Depth,
+            Item::AcqSeg => Field::Segments,
+            Item::TrigType => Field::Trigger,
+            Item::TrigWhen => Field::Condition,
+            Item::TrigLevel => Field::Level,
+            Item::TrigLevel2 => Field::Lower,
+            Item::HDelay => Field::Delay,
+            _ => return None,
+        })
+    }
+
     pub(super) fn setting_kind(it: Item) -> Option<Kind> {
         row(it).map(|(s, _)| if s.is_number() { Kind::Value } else { Kind::Choice })
     }
@@ -152,8 +172,10 @@ impl Ui {
         #[cfg(oos_board = "mho")]
         if it == Item::AcqAvg && self.src.is_hw() && crate::board::mho::own_seeded() {
             let counts = crate::board::mho::OWN_AVERAGES;
-            let i = counts.partition_point(|&n| n <= self.m.avg_count).saturating_sub(1);
+            let old = self.requested().avg_count;
+            let i = counts.partition_point(|&n| n <= old).saturating_sub(1);
             self.m.avg_count = counts[i.saturating_add_signed(d as isize).min(counts.len() - 1)];
+            self.wrote([super::requests::Field::Count]);
             self.settings_changed();
             return true;
         }
@@ -167,7 +189,14 @@ impl Ui {
         }
         let before = (s.get)(&self.m, n);
         let bode_mode = self.m.bode_mode;
-        s.step(&mut self.m, n, d);
+        if let Some(field) = Self::item_field(it).filter(|_| !self.record_mode()) {
+            // Keep the row's other effects (for example a sweep change) on the live session.
+            self.requests.apply(field, &mut self.m);
+            s.step(&mut self.m, n, d);
+            self.wrote([field]);
+        } else {
+            s.step(&mut self.m, n, d);
+        }
         match it {
             // the statistics card follows the dock the strip uses
             Item::StripDock => {

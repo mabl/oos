@@ -65,6 +65,10 @@ impl Ui {
         let value = value.trim();
         let hit = |u: &Ui| u.value(it).eq_ignore_ascii_case(value);
         if Self::kind(it) == Kind::Value {
+            if hit(self) {
+                self.pick_displayed(it);
+                return Ok(());
+            }
             // a value with - and +: down, then up, until it shows `value` or stops changing
             for d in [-1, 1] {
                 for _ in 0..400 {

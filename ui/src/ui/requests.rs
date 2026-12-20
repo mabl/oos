@@ -57,7 +57,7 @@ macro_rules! fields {
                 }
             }
 
-            fn apply(&self, field: Field, m: &mut Model) {
+            pub(super) fn apply(&self, field: Field, m: &mut Model) {
                 match field {
                     $(Field::$id => if let Some(v) = self.$name { m.$name $(.$sub)? = v; },)*
                     $(Field::$ch(c) => if let Some(v) = self.$input[c] { m.ch[c].$input = v; },)*
@@ -134,6 +134,25 @@ impl Requests {
 }
 
 impl Ui {
+    /// An absolute picker computes its step from the displayed option. A zero step
+    /// is still an explicit edit, including a script that asks for the current value.
+    pub(super) fn pick_displayed(&mut self, it: super::Item) {
+        use super::Item;
+        match it {
+            Item::AcqSeg if !self.record_mode() => {
+                // The shown count can be capped while the SCPI model keeps its
+                // original count. An equal pick writes only the offered request.
+                let mut picked = self.m.clone();
+                picked.segments = self.seg_count();
+                self.requests.edit(&picked, [Field::Segments]);
+            }
+            Item::TrigSrc => self.wrote([Field::Source, Field::Reference, Field::Line]),
+            Item::ChScale(c) => self.wrote([Field::Scale(c), Field::Fine(c)]),
+            Item::HScale => self.wrote([Field::Time, Field::FineTime]),
+            _ => self.wrote(Self::item_field(it)),
+        }
+    }
+
     /// Evaluate a relative operation against the requests. Copy back only its outputs:
     /// a time knob must never put a held channel mask into the effective model.
     pub(crate) fn edit_fields(&mut self, fields: &[Field], change: impl FnOnce(&mut Model)) {
@@ -208,6 +227,49 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_steps_walk_the_request_and_expand_at_the_requested_position() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.fine_t = false;
+        ui.m.tscale = 3;
+        ui.m.h_expand = HExpand::Left;
+        ui.m.delay = 0.001;
+        ui.wrote([Field::Time, Field::Delay]);
+        let mut expected = ui.m.clone();
+        for i in 4..8 {
+            let old = expected.time_per_div();
+            expected.tscale = i;
+            expected.tfine = 1.0;
+            expected.keep_expand_point(old);
+            ui.m.tscale = 2;
+            ui.m.delay = 0.0;
+            ui.adjust(crate::ui::Item::HScale, 1);
+            assert_eq!(ui.requests.tscale, Some(i));
+            assert_eq!(ui.requests.delay, Some(expected.delay));
+        }
+    }
+
+    #[test]
+    fn choosing_the_displayed_trigger_source_cancels_the_held_source() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.trig_src = 1;
+        ui.wrote([Field::Source]);
+        ui.m.trig_src = 0;
+        ui.select_option(super::super::Item::TrigSrc, &ui.trigger_source_label());
+        assert_eq!(ui.requests.trig_src, Some(0));
+    }
+
+    #[test]
+    fn an_absolute_pick_of_the_displayed_input_replaces_the_held_switch() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let item = crate::ui::Item::ChOn(0);
+        ui.m.ch[0].on = false;
+        ui.wrote([Field::Enabled(0)]);
+        ui.m.ch[0].on = true;
+        ui.select_option(item, &ui.value(item));
+        assert_eq!(ui.requests.on[0], Some(true));
+    }
 
     #[test]
     fn remote_edits_keep_the_unclamped_volts_and_the_legacy_answer() {

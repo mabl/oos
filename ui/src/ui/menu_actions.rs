@@ -6,6 +6,7 @@
 //! settings they bring along. A new item gets its action here and its text in `menu_text.rs`.
 
 use super::*;
+
 use crate::settings::Resets;
 
 impl Ui {
@@ -147,16 +148,49 @@ impl Ui {
     /// starts on the channel that shows its signal, with values that trigger on it (`switch_trig_type`), and its own
     /// kept values go over them.
     pub(super) fn set_trig_type(&mut self, t: TrigType) {
-        self.m.keep_trig_type();
+        use super::requests::Field;
+        let mut leaving = self.requested();
+        leaving.keep_trig_type();
+        self.m.trig_kept = leaving.trig_kept;
         self.switch_trig_type(t);
+        self.wrote([Field::Trigger]);
+        let mut entering = self.requested();
         if self.m.take_kept_trig_type() {
+            entering.take_kept_trig_type();
+            if !self.record_mode() {
+                self.requests.edit(
+                    &entering,
+                    [Field::Edge, Field::Polarity, Field::Condition, Field::Width, Field::Width2, Field::Lower],
+                );
+            }
             // a reference kept as the second source that is no longer loaded: the channel instead
             if self.m.trig_ref2.is_some_and(|i| i >= NREF || self.refs[i].is_none()) {
                 self.m.trig_ref2 = None;
             }
             self.dirty_map = true;
         }
-        self.wrote([super::requests::Field::Trigger]);
+    }
+
+    /// Only the outputs of the selected demo preset replace requests. In particular,
+    /// Pattern leaves the level alone and Video places its own input.
+    fn demo_trigger_outputs(&mut self, t: TrigType) {
+        use super::requests::Field::*;
+        let fields: &[super::requests::Field] = match t {
+            TrigType::Edge => &[Source, Level],
+            TrigType::Pulse => &[Enabled(3), Source, Polarity, Condition, Width, Level],
+            TrigType::Slope => &[Source, Edge, Condition, Width, Level, Lower],
+            TrigType::Video => &[Enabled(1), Source, Level, Scale(1), Offset(1)],
+            TrigType::Pattern => &[Enabled(3), Source],
+            TrigType::Duration => &[Source, Condition, Width],
+            TrigType::Timeout => &[Source, Edge, Width, Level],
+            TrigType::Runt => &[Source, Polarity, Condition, Level, Lower],
+            TrigType::Window => &[Enabled(1), Source, Level, Lower],
+            TrigType::Delay => &[Enabled(3), Source, Edge, Condition, Width, Level, Lower],
+            TrigType::SetupHold => &[Enabled(2), Enabled(3), Source, Level, Lower],
+            TrigType::NthEdge => &[Enabled(2), Source, Edge, Level],
+            TrigType::Bus => &[],
+        };
+        self.wrote(fields.iter().copied().chain([Trigger]));
     }
 
     fn switch_trig_type(&mut self, t: TrigType) {
@@ -167,6 +201,7 @@ impl Ui {
         if let Some((chans, dec)) = undo {
             for c in (0..NCH).filter(|&c| chans[c]) {
                 self.m.ch[c].on = false;
+                self.wrote([super::requests::Field::Enabled(c)]);
             }
             if dec {
                 self.m.dec_on = false;
@@ -286,7 +321,14 @@ impl Ui {
                 (m.trig_src, m.slope, m.nth_idle, m.nth_n, m.trig_level) = (2, Slope::Fall, 50e-6, 1, 1.65);
             }
         }
-        if m.trig_type != TrigType::Runt && m.trig_when == WhenKind::Off {
+        self.finish_trigger_switch(demo);
+    }
+
+    fn finish_trigger_switch(&mut self, demo: bool) {
+        let m = &mut self.m;
+        let t = m.trig_type;
+        let reset_condition = t != TrigType::Runt && m.trig_when == WhenKind::Off;
+        if reset_condition {
             m.trig_when = WhenKind::Lt;
         }
         if !demo {
@@ -302,6 +344,12 @@ impl Ui {
         }
         // the lower level the type finds (Delay's level B, say) not above the shared upper one
         m.order_trigger_levels();
+        if demo {
+            self.demo_trigger_outputs(t);
+        }
+        if reset_condition {
+            self.wrote([super::requests::Field::Condition]);
+        }
         self.dirty_map = true;
     }
 
@@ -310,9 +358,10 @@ impl Ui {
         match it {
             Item::AcqSeg => {
                 let o = self.seg_options();
-                let cur = if self.m.segments == 0 { 0 } else { self.seg_count() };
-                let i = o.iter().position(|&n| n >= cur).unwrap_or(0);
+                let cur = self.requested().segments;
+                let i = o.iter().position(|&n| n >= cur).unwrap_or(o.len() - 1);
                 self.m.segments = o[cycle(i, o.len(), d)];
+                self.wrote([super::requests::Field::Segments]);
             }
             Item::AcqSegIvl => {
                 let i = SEG_IVLS.iter().position(|&x| x >= self.m.seg_ivl).unwrap_or(0);
@@ -353,7 +402,7 @@ impl Ui {
         if matches!(it, Item::TrigSrc | Item::TrigSrc2) {
             let secondary = it == Item::TrigSrc2;
             let sources = self.trigger_sources();
-            let selected = if secondary { self.m.trigger_wave2() } else { self.m.trigger_wave() };
+            let selected = if secondary { self.m.trigger_wave2() } else { self.requested().trigger_wave() };
             if !sources.is_empty() {
                 let pos = sources.iter().position(|&id| id == selected).unwrap_or(0);
                 let id = sources[(pos as i32 + d).rem_euclid(sources.len() as i32) as usize];
@@ -388,19 +437,20 @@ impl Ui {
 
     /// `adjust` of the channels, the time base, the logger and the trigger. True when `it` is one of them.
     fn adjust_scope(&mut self, it: Item, d: i32) -> bool {
+        use super::requests::Field;
         let m = &mut self.m;
         match it {
-            Item::ChCoupling(c) => {
+            Item::ChCoupling(c) => self.edit_fields(&[Field::Coupling(c)], |m| {
                 let all = board().couplings();
                 let i = all.iter().position(|&x| x == m.ch[c].coupling).unwrap_or(0);
                 m.ch[c].coupling = all[cycle(i, all.len(), d)];
-            }
-            Item::ChProbe(c) => {
+            }),
+            Item::ChProbe(c) => self.edit_fields(&[Field::Probe(c)], |m| {
                 let all = [1.0, 10.0, 100.0];
                 let i = all.iter().position(|&x| x == m.ch[c].probe).unwrap_or(0);
                 m.ch[c].probe = all[cycle(i, 3, d)];
-            }
-            Item::ChScale(c) => {
+            }),
+            Item::ChScale(c) => self.edit_scale(c, |m| {
                 let old = m.ch[c].volts_per_div();
                 if m.fine_v {
                     // row by row through the calibration table: each scale has its own record
@@ -419,7 +469,7 @@ impl Ui {
                 if m.v_expand_gnd {
                     m.ch[c].offset *= m.ch[c].volts_per_div() / old;
                 }
-            }
+            }),
             Item::ChBias(c) => m.ch[c].bias += 0.01 * m.ch[c].volts_per_div() * d as f32,
             Item::ChSkew(c) => m.ch[c].skew = (m.ch[c].skew + 600e-12 * d as f32).clamp(-SKEW_MAX, SKEW_MAX),
             Item::HFine => m.fine_t = !m.fine_t,
@@ -431,8 +481,10 @@ impl Ui {
                 }
             }
             Item::LogIvl => m.log_ivl = step_index(m.log_ivl, logger::LOG_STEPS.len(), d),
-            Item::ChOffset(c) => m.ch[c].offset += d as f32 * m.ch[c].volts_per_div() / 25.0,
-            Item::HScale => {
+            Item::ChOffset(c) => self.edit_fields(&[Field::Offset(c)], |m| {
+                m.ch[c].offset += d as f32 * m.ch[c].volts_per_div() / 25.0;
+            }),
+            Item::HScale => self.edit_time(|m| {
                 let old = m.time_per_div();
                 if m.fine_t {
                     (m.tscale, m.tfine) = fine_time(old, d);
@@ -440,30 +492,30 @@ impl Ui {
                     m.tscale = step_index(m.tscale, tscales().len(), d);
                     m.tfine = 1.0;
                 }
-                m.keep_expand_point(old);
-            }
-            Item::HDelay => m.delay += d as f32 * m.time_per_div() / 25.0,
-            Item::TrigLevel => {
+            }),
+            Item::HDelay => self.edit_fields(&[Field::Delay], |m| m.delay += d as f32 * m.time_per_div() / 25.0),
+            Item::TrigLevel => self.edit_fields(&[Field::Level], |m| {
                 m.trig_level += d as f32 * m.ch[m.trig_src].volts_per_div() / 25.0;
                 // the upper level of a two-level type stops at the lower one, as Bode's start stops at its stop
                 if m.trig_type.two_level() {
                     m.trig_level = m.trig_level.max(m.trig_level2);
                 }
-            }
+            }),
             Item::TrigType => {
-                let i = TRIG_TYPES.iter().position(|&x| x == m.trig_type).unwrap_or(0);
+                let old = self.requested().trig_type;
+                let i = TRIG_TYPES.iter().position(|&x| x == old).unwrap_or(0);
                 let t = TRIG_TYPES[cycle(i, TRIG_TYPES.len(), d)];
                 self.set_trig_type(t);
             }
-            Item::TrigLevel2 => {
+            Item::TrigLevel2 => self.edit_fields(&[Field::Lower], |m| {
                 let c =
                     if matches!(m.trig_type, TrigType::Delay | TrigType::SetupHold) { m.trig_src2 } else { m.trig_src };
                 m.trig_level2 += d as f32 * m.ch[c].volts_per_div() / 25.0;
                 if m.trig_type.two_level() {
                     m.trig_level2 = m.trig_level2.min(m.trig_level);
                 }
-            }
-            Item::TrigWhen => {
+            }),
+            Item::TrigWhen => self.edit_fields(&[Field::Condition], |m| {
                 let all: &[WhenKind] = if m.trig_type == TrigType::Runt {
                     &[WhenKind::Off, WhenKind::Gt, WhenKind::Lt, WhenKind::In, WhenKind::Out]
                 } else {
@@ -471,7 +523,7 @@ impl Ui {
                 };
                 let i = all.iter().position(|&x| x == m.trig_when).unwrap_or(0);
                 m.trig_when = all[cycle(i, all.len(), d)];
-            }
+            }),
             Item::Pat(c) => {
                 let all = if m.trig_type == TrigType::Duration {
                     &[Bit::H, Bit::L, Bit::X][..]
@@ -495,7 +547,9 @@ impl Ui {
     fn adjust_tools(&mut self, it: Item, d: i32) -> bool {
         let m = &mut self.m;
         match it {
-            Item::AcqDepth => m.mdepth = cycle(m.mdepth, mdepths().len(), d),
+            Item::AcqDepth => self.edit_fields(&[super::requests::Field::Depth], |m| {
+                m.mdepth = cycle(m.mdepth, mdepths().len(), d);
+            }),
             Item::MeasSrc => self.sources.a = self.step_wave(self.sources.a, d),
             Item::MeasSrcB => self.sources.b = self.step_wave(self.sources.b, d),
             // Track cursor B on its own source (follows cursor A's until set)
@@ -1150,6 +1204,7 @@ impl Ui {
                 let v = self.off_sources(self.menu);
                 for &c in &v {
                     self.m.ch[c].on = true;
+                    self.wrote([super::requests::Field::Enabled(c)]);
                 }
                 self.focus = 0;
                 self.settings_changed();
@@ -1181,4 +1236,47 @@ fn fine_time(now: f32, d: i32) -> (usize, f32) {
     }
     let f = want / ts[i];
     (i, if (f - 1.0).abs() < 1e-5 { 1.0 } else { f })
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::ui::requests::Field;
+
+    #[test]
+    fn pulse_preset_records_the_demo_outputs_and_keeps_requested_condition() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        ui.m.ch[3].on = false;
+        ui.wrote([Field::Enabled(3)]);
+        scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:SOUR CHAN1;:TRIG:EDGE:LEV 3;:TRIG:MODE PULS");
+        assert_eq!((ui.m.trig_src, ui.m.trig_level), (3, 1.65));
+        let m = ui.requested();
+        assert_eq!((m.trig_src, m.trig_level, m.trig_t1, m.ch[3].on), (3, 1.65, 30e-6, true));
+        ui.m.trig_when = WhenKind::Gt;
+        ui.wrote([Field::Condition]);
+        ui.m.trig_when = WhenKind::Lt;
+        ui.set_trig_type(TrigType::Edge);
+        ui.set_trig_type(TrigType::Pulse);
+        assert_eq!((ui.m.trig_when, ui.requested().trig_when), (WhenKind::Gt, WhenKind::Gt));
+    }
+
+    #[test]
+    fn capped_segments_step_from_the_endpoint_and_pick_the_offered_count() {
+        for pick in [false, true] {
+            let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+            scpi.exec_line(&mut ui, &cv, ":ACQ:SEGM 123456");
+            assert_eq!(ui.seg_count(), 1000);
+            assert_eq!(ui.requested().segments, 100000);
+            let expected = if pick {
+                let before = ui.m.clone();
+                ui.select_option(Item::AcqSeg, "1000");
+                assert_eq!(ui.m, before);
+                1000
+            } else {
+                ui.adjust(Item::AcqSeg, -1);
+                500
+            };
+            assert_eq!((ui.seg_count(), ui.requested().segments), (expected, expected));
+        }
+    }
 }

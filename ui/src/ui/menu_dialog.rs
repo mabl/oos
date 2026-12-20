@@ -301,15 +301,20 @@ impl Ui {
         }
         if let Item::ChBw(c) = it {
             // the request, also of the limit shown: at 1 GSa/s the MHO900 shows 20 MHz on every input (`bw_held`)
-            if let Some(k) = crate::model::BWS.iter().position(|b| b.0 == want).filter(|&k| k != self.m.ch[c].bw) {
+            if let Some(k) = crate::model::BWS.iter().position(|b| b.0 == want) {
+                let changed = self.m.ch[c].bw != k;
                 self.m.ch[c].bw = k;
-                self.settings_changed();
+                self.wrote([super::requests::Field::Band(c)]);
+                if changed {
+                    self.settings_changed();
+                }
             }
             return;
         }
         let opts = self.options(it);
         let cur = self.value(it);
         if let (Some(k), Some(i)) = (opts.iter().position(|o| o == want), opts.iter().position(|o| *o == cur)) {
+            self.pick_displayed(it);
             if k != i {
                 self.adjust(it, k as i32 - i as i32);
             }
