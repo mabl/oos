@@ -574,7 +574,11 @@ impl Ui {
         let mut display = self.m.clone();
         for channel in &mut display.ch {
             let vpd = channel.volts_per_div();
-            channel.vfine = f64::from(channel.vfine as f32 / self.zoom_view.vfactor);
+            if self.own_scale_editor() {
+                channel.vfine /= f64::from(self.zoom_view.vfactor);
+            } else {
+                channel.vfine = f64::from(channel.vfine as f32 / self.zoom_view.vfactor);
+            }
             channel.offset -= self.zoom_view.vcenter * vpd;
         }
         display

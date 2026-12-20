@@ -632,7 +632,7 @@ impl Ui {
                 cv.fill(Rect::new(r.x + 6, r.y + 10, 3, r.h - 20), col);
                 cv.text(&f.sb, r.x + 16, r.y + yn, &name, col);
                 cv.circle(r.x + r.w - 16, r.y + 14, 5, col);
-                let scale = format!("{}/div", si_short(ch.volts_per_div() as f64, ch.unit.name()));
+                let scale = format!("{}/div", self.channel_scale_label(c));
                 cv.text(Self::card_font(f, &scale, r.w - 24), r.x + 16, r.y + yb, &scale, TEXT);
                 cv.text(sub_font, r.x + 16, r.y + ys, &self.card_sub(c), DIM);
             } else {

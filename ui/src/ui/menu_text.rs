@@ -481,13 +481,21 @@ impl Ui {
             .unwrap_or_else(|| self.value_system(it))
     }
 
+    pub(super) fn channel_scale_label(&self, c: usize) -> String {
+        let v = f64::from(self.m.ch[c].volts_per_div());
+        if self.own_scale_editor() {
+            return crate::model::si_trimmed(v, self.m.unit(c), 6);
+        }
+        si_short(v, self.m.unit(c))
+    }
+
     /// Values of the channel, horizontal, trigger and acquire rows.
     fn value_inputs(&self, it: Item) -> Option<String> {
         let m = &self.m;
         Some(match it {
             Item::ChCoupling(c) => m.ch[c].coupling.name().into(),
             Item::ChProbe(c) => format!("{}x", m.ch[c].probe),
-            Item::ChScale(c) => si_short(m.ch[c].volts_per_div() as f64, m.unit(c)),
+            Item::ChScale(c) => self.channel_scale_label(c),
             Item::ChOffset(c) => si(m.ch[c].offset as f64, m.unit(c)),
             Item::ChBias(c) => si(m.ch[c].bias as f64, m.unit(c)),
             Item::ChSkew(c) => si(m.ch[c].skew as f64, "s"),

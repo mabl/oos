@@ -226,6 +226,42 @@ mod tests {
 
     #[test]
     #[cfg(oos_board = "mho")]
+    fn fine_entry_draws_at_the_tip_scale_and_steps_to_either_adjacent_row() {
+        for c in 0..NCH {
+            for direction in [-1, 1] {
+                let (mut ui, shared, mut scpi, cv) = crate::ui::mho_band_tests::screen(c);
+                let ch = format!(":CHAN{}", c + 1);
+                scpi.exec_line(&mut ui, &cv, &format!("{ch}:PROB 1;{ch}:OFFS 0;{ch}:VERN ON"));
+                let row = Item::ChScale(c);
+                ui.open_menu(MenuId::Channel(c));
+                ui.open_numpad(row);
+                press(&mut ui, &["5", "0", ".", "6", "5", "mV"]);
+                ui.step(0.02);
+                assert_eq!(ui.value(row), "50.65 mV");
+                assert_eq!(ui.channel_scale_label(c), "50.65 mV");
+                let map = crate::drawpipe::screen_map(&ui.m, 800, 400, c, 1., 0.);
+                assert_eq!(map.y_per_volt, -50. / 0.05065_f32);
+                let gain = || shared.lock().unwrap().want.as_ref().unwrap().chans[0].scale;
+                assert_eq!(gain(), 0.051);
+                assert!(ui.m.bw_held);
+                ui.adjust(Item::ChProbe(c), 1);
+                ui.step(0.02);
+                assert_eq!(ui.value(row), "506.5 mV");
+                assert_eq!(gain(), 0.051);
+                let query = format!("{ch}:SCAL?");
+                let answer = scpi.exec_line(&mut ui, &cv, &query);
+                let tip = std::str::from_utf8(&answer).unwrap().trim().parse::<f32>().unwrap();
+                assert_eq!(tip, 0.05065_f32 * 10.);
+                ui.adjust(row, direction);
+                ui.step(0.02);
+                assert_eq!(gain(), if direction > 0 { 0.051 } else { 0.05 });
+                assert_eq!(ui.m.ch[c].connector_scale(), gain() as f32);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(oos_board = "mho")]
     fn the_pad_uses_the_final_gain_in_either_order_and_demo_keeps_its_rows() {
         let mut demo = crate::ui::testkit::demo_ui();
         demo.m.fine_v = true;
