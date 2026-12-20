@@ -4191,6 +4191,40 @@ mod tests {
     }
 
     #[test]
+    fn five_million_bank_stride_keeps_capture_and_playback_on_the_same_slot() {
+        for (mask, bank, points, bytes) in [
+            (1, 60, 1_000_000, 2_000_016),
+            (9, 30, 1_000_000, 4_000_016),
+            (13, 15, 500_000, 4_000_016),
+            (15, 15, 500_000, 4_000_016),
+        ] {
+            let shape = AcquisitionShape::from_mask(mask, AnalogChannel::Ch1).unwrap();
+            let lanes = shape.lanes();
+            let cap = frame_cap(allocation(5_000_000, lanes));
+            let count = run_frames(2_000_000, 1_000_000_000_000, 5_000_000, lanes, cap);
+            let mut scope = Scope { shape, ..Scope::default() };
+            for slot in [0, bank] {
+                let mut io = Board { stream: Some(vec![0; bytes]), ..Board::default() };
+                let range = CaptureRange::new(cap, slot, NonZeroU32::new(count).unwrap()).unwrap();
+                scope.capture(&mut io, range);
+                let readable = scope.gate(&mut io, range).unwrap().unwrap();
+                assert_eq!(readable, 1);
+                let other = CaptureRange::new(cap, bank - slot, NonZeroU32::MIN).unwrap();
+                assert!(scope.gate(&mut io, other).is_err());
+                let prefix = range.prefix(readable).unwrap();
+                let frames = scope.read(&mut io, prefix, points).unwrap();
+                assert_eq!(io.reads, [bytes]);
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].codes.len(), (bytes - 16) / 2);
+                for reg in acq::scu::WINDOW {
+                    assert_eq!(writes_to(&io, reg), [slot, slot]);
+                }
+            }
+            assert!(CaptureRange::new(cap, 2 * bank, NonZeroU32::MIN).is_err());
+        }
+    }
+
+    #[test]
     fn a_retained_page_replays_one_slot_with_exact_bytes_and_restores_the_view() {
         let mut io = Board::default();
         let mut scope = Scope { shape: test_shape(true, AnalogChannel::Ch4), ..Scope::default() };

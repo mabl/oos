@@ -776,6 +776,9 @@ pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: 
 }
 
 #[cfg(test)]
+mod five_million;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn auto_timers_match_the_wide_curve_across_the_grid() {

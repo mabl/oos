@@ -92,6 +92,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn five_million_native_page_coordinates_are_per_lane() {
+        use super::super::tests::{writes_to, Board};
+        for mask in 1u32..=15 {
+            let source = AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
+            let shape = AcquisitionShape::from_mask(mask, source).unwrap();
+            let length = match mask.count_ones() {
+                1 => 1_000_000,
+                2 => 500_000,
+                _ => 250_000,
+            };
+            for start in [0, 2_000_000, 5_000_000 - length] {
+                let end = start + length;
+                let window = aligned_window(5_000_000, shape.lanes(), &(start + 1..end - 1)).unwrap();
+                assert_eq!(window, start..end);
+                assert_eq!(frame_bytes(length, shape.lanes()), 2_000_016);
+                assert!(check_retained_page_for(5_000_000, shape, &(start..end + 1)).is_err());
+                // Check the window registers independently of retained view admission.
+                let mut io = Board::default();
+                Scope { shape, ..Scope::default() }.with(&mut io, |s| s.main_window(window.start, length, length, 1));
+                assert_eq!(writes_to(&io, spu::MAIN_WINDOW_START), [start]);
+                assert_eq!(writes_to(&io, spu::MAIN_WINDOW_LENGTH), [length + 721]);
+                assert_eq!(writes_to(&io, spu::SINC_LENGTH_MAIN), [length + 56]);
+                assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [length]);
+                assert_eq!(writes_to(&io, spu::COMPRESSION_MAIN), [0x4000_0001]);
+            }
+        }
+    }
+
+    #[test]
     fn aligned_page_stays_in_the_record_and_fits_the_lane_budget() {
         assert_eq!(aligned_window(10_000_000, 2, &(9_500_001..10_000_000)), Ok(9_500_000..10_000_000));
         assert!(aligned_window(10_000_000, 2, &(9_499_999..10_000_000)).is_err());
