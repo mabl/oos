@@ -137,7 +137,7 @@ fields! {
     Coupling coupling: Coupling = "coupling",
     Band bw: usize = "bw",
     Scale vscale: usize = "vdiv",
-    Fine vfine: f32 = "vfine",
+    Fine vfine: f64 = "vfine",
     Offset offset: f32 = "offset",
     Probe probe: f32 = "probe",
 }
@@ -372,9 +372,9 @@ impl Ui {
             return self.m.ch[c].volts_per_div();
         }
         let ch = &self.m.ch[c];
-        VSCALES[self.requests.vscale[c].unwrap_or(ch.vscale)]
-            * self.requests.vfine[c].unwrap_or(ch.vfine)
-            * self.requests.probe[c].unwrap_or(ch.probe)
+        let step = VSCALES[self.requests.vscale[c].unwrap_or(ch.vscale)];
+        let scale = (f64::from(step) * self.requests.vfine[c].unwrap_or(ch.vfine)) as f32;
+        scale * self.requests.probe[c].unwrap_or(ch.probe)
     }
 
     /// An absolute picker computes its step from the displayed option. A zero step
@@ -437,7 +437,8 @@ impl Ui {
         self.edit_scale(c, |m| {
             let ch = &mut m.ch[c];
             let old = ch.volts_per_div();
-            (ch.vscale, ch.vfine) = Self::vscale_for(volts / ch.probe, m.fine_v);
+            let (step, factor) = Self::vscale_for(volts / ch.probe, m.fine_v);
+            (ch.vscale, ch.vfine) = (step, f64::from(factor));
             if m.v_expand_gnd && old > 0.0 {
                 ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
             }

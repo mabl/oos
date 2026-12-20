@@ -350,7 +350,7 @@ mod tests {
                     }
                     WaveId::Ch(c) => {
                         u.m.ch[c].probe = 1.0;
-                        u.m.ch[c].vfine = 2.0 / VSCALES[u.m.ch[c].vscale];
+                        u.m.ch[c].vfine = f64::from(2.0 / VSCALES[u.m.ch[c].vscale]);
                         let mut rec = Ui::blank_record();
                         rec.dt = 1e-9;
                         rec.ch[c] = values;
@@ -370,7 +370,7 @@ mod tests {
                 // are identical, so this also exercises cache invalidation.
                 match secondary {
                     WaveId::Ref(i) => u.refs[i].as_mut().unwrap().vpd = 0.02,
-                    WaveId::Ch(c) => u.m.ch[c].vfine = 0.02 / VSCALES[u.m.ch[c].vscale],
+                    WaveId::Ch(c) => u.m.ch[c].vfine = f64::from(0.02 / VSCALES[u.m.ch[c].vscale]),
                 }
                 u.now += 0.2;
                 u.replay_acquire(0.2);
@@ -382,7 +382,7 @@ mod tests {
 
                 match secondary {
                     WaveId::Ref(i) => u.refs[i].as_mut().unwrap().vpd = 2.0,
-                    WaveId::Ch(c) => u.m.ch[c].vfine = 2.0 / VSCALES[u.m.ch[c].vscale],
+                    WaveId::Ch(c) => u.m.ch[c].vfine = f64::from(2.0 / VSCALES[u.m.ch[c].vscale]),
                 }
                 u.key(key::SINGLE);
                 u.now += 0.2;

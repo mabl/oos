@@ -477,12 +477,12 @@ impl Ui {
                 if m.fine_v {
                     // row by row through the calibration table: each scale has its own record
                     let rows = board().vscale_steps_nv();
-                    let now = VSCALES[m.ch[c].vscale] as f64 * m.ch[c].vfine as f64 * 1e9 * 0.999999;
+                    let now = VSCALES[m.ch[c].vscale] as f64 * m.ch[c].vfine * 1e9 * 0.999999;
                     let at = rows.iter().position(|&k| k as f64 >= now).unwrap_or(rows.len() - 1) as i32;
                     let want = (rows[(at + d).clamp(0, rows.len() as i32 - 1) as usize] as f64 * 1e-9) as f32;
                     let i = VSCALES.iter().rposition(|&s| s <= want * 1.000001).unwrap_or(0);
                     let f = want / VSCALES[i];
-                    (m.ch[c].vscale, m.ch[c].vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f });
+                    (m.ch[c].vscale, m.ch[c].vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f64::from(f) });
                 } else {
                     m.ch[c].vscale = step_index(m.ch[c].vscale, VSCALES.len(), d);
                     m.ch[c].vfine = 1.0;

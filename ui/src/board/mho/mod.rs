@@ -126,7 +126,7 @@ impl Board for Mho {
                 let probe = (k.probe as f64).max(1e-9);
                 Chan {
                     ch: c + 1,
-                    scale: (crate::model::VSCALES[k.vscale] * k.vfine) as f64,
+                    scale: f64::from(k.connector_scale()),
                     probe,
                     vertical: oos_hal::mho::vertical::Vertical {
                         offset: k.offset as f64 / probe,
@@ -862,7 +862,7 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
     let want = (nv as f64 * 1e-9) as f32;
     let i = VSCALES.iter().rposition(|&s| s <= want * 1.000001).unwrap_or(0);
     let f = want / VSCALES[i];
-    (k.vscale, k.vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f });
+    (k.vscale, k.vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f64::from(f) });
 }
 
 /// What OOS's own start covers in the screen's terms (`oos_hal::mho::first_frame`): CH4 alone at 1 MOhm, its scale a
@@ -1169,7 +1169,7 @@ fn resolve_vertical(
 ) -> Option<(i64, i64, f64)> {
     use crate::model::VSCALES;
     use oos_hal::mho::first_frame as ff;
-    let v = VSCALES[k.vscale] as f64 * k.vfine as f64;
+    let v = VSCALES[k.vscale] as f64 * k.vfine;
     let scale = ff::grid_key(v).unwrap_or_else(|| {
         let ladder = oos_hal::mho::board::scale_ladder();
         let nv = ladder.iter().copied().find(|&s| s as f64 >= v * 1e9).unwrap_or(ff::SCALE_MAX_NV);
@@ -1249,7 +1249,7 @@ pub(crate) fn demo_offsets(m: &mut Model, offsets: [Option<f32>; 4], changed: [b
         if !changed[i] {
             continue;
         }
-        let scale = screen_nv(f64::from(crate::model::VSCALES[k.vscale] * k.vfine));
+        let scale = screen_nv(f64::from(k.connector_scale()));
         let limit = oos_hal::mho::first_frame::nominal_offset_limit_nv(scale);
         k.offset = limited_offset(offsets[i].unwrap_or(k.offset), f64::from(k.probe).max(1e-9), limit);
     }
@@ -1403,10 +1403,10 @@ mod tests {
         assert_eq!(m.ch[3].bw, crate::model::BW_AUTO);
         (m.ch[3].vscale, m.ch[3].vfine) = (at(500e-6), 1.0);
         assert_eq!(own_target(&mut m, None), ["the scale below 1 mV/div"]);
-        assert_eq!(crate::model::VSCALES[m.ch[3].vscale] * m.ch[3].vfine, 1e-3);
+        assert_eq!(m.ch[3].connector_scale(), 1e-3);
         (m.ch[3].vscale, m.ch[3].vfine) = (at(0.05), 1.013);
         assert_eq!(own_target(&mut m, None), ["the scale off the 1 MOhm grid"]);
-        let v = crate::model::VSCALES[m.ch[3].vscale] as f64 * m.ch[3].vfine as f64;
+        let v = crate::model::VSCALES[m.ch[3].vscale] as f64 * m.ch[3].vfine;
         assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(51_000_000), "the first key above 50.65 mV/div");
         m.ch[1].on = true;
         m.mdepth = crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap();
@@ -1768,7 +1768,7 @@ mod tests {
         let mut k = Model::default().ch[3].clone();
         for nv in oos_hal::mho::board::scale_ladder() {
             set_scale(&mut k, nv);
-            let v = crate::model::VSCALES[k.vscale] as f64 * k.vfine as f64;
+            let v = crate::model::VSCALES[k.vscale] as f64 * k.vfine;
             assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(nv));
         }
     }

@@ -175,7 +175,7 @@ fn set_numbered(m: &mut Model, k: &str, v: &str, r: &dyn Registries) -> Result<b
         }
         let ch = &mut m.ch[c];
         match field {
-            "vfine" => ch.vfine = p_f32(v)?.clamp(1.0, 2.5),
+            "vfine" => ch.vfine = f64::from(p_f32(v)?.clamp(1.0, 2.5)),
             "bias" => ch.bias = p_f32(v)?,
             "skew" => ch.skew = p_f32(v)?.clamp(-SKEW_MAX, SKEW_MAX),
             // the keyboard takes ten characters; a hand-edited file gets no more

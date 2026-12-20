@@ -75,7 +75,9 @@ pub struct Channel {
     pub on: bool,
     pub vscale: usize, // index into VSCALES
     /// fine scale: factor on the step of `vscale`, 1.0 = exactly on the step
-    pub vfine: f32,
+    /// Keep the quotient wide enough that multiplying back by the step
+    /// recovers an entered binary32 scale even one ULP from a gain change.
+    pub vfine: f64,
     /// what the channel measures: only the unit it shows
     pub unit: AmpUnit,
     /// zero correction in V: subtracted from what the channel reads
@@ -91,8 +93,17 @@ pub struct Channel {
 }
 
 impl Channel {
+    pub fn connector_scale(&self) -> f32 {
+        (f64::from(VSCALES[self.vscale]) * self.vfine) as f32
+    }
+
+    pub fn set_connector_scale(&mut self, display: f32) {
+        self.vscale = VSCALES.partition_point(|&v| v <= display).saturating_sub(1);
+        self.vfine = f64::from(display) / f64::from(VSCALES[self.vscale]);
+    }
+
     pub fn volts_per_div(&self) -> f32 {
-        VSCALES[self.vscale] * self.vfine * self.probe
+        self.connector_scale() * self.probe
     }
 
     /// DHO offset range at the probe tip for the effective connector scale in V/div.

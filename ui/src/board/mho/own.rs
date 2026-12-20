@@ -2794,7 +2794,7 @@ mod tests {
         assert_eq!((m.ch[3].offset, m.trig_level), (-0.15, 0.15));
         assert_eq!(crate::model::tscales()[m.tscale], 2e-6, "the start's time base");
         assert_eq!((crate::model::mdepths()[m.mdepth].1, m.delay), (1000, -4e-6), "the start's depth and position");
-        assert_eq!(crate::model::VSCALES[m.ch[3].vscale] * m.ch[3].vfine, 0.05);
+        assert_eq!(m.ch[3].connector_scale(), 0.05);
         assert_eq!(
             (super::super::screen_nv(m.ch[3].offset as f64), super::super::screen_nv(m.trig_level as f64)),
             (-150_000_000, 150_000_000)

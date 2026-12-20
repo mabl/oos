@@ -4,9 +4,11 @@
 //! Evaluate acquisition settings from one snapshot (ADR 9002). No session, saved trigger history,
 //! previous result or observation of the running board is an input.
 
+use crate::model::Model;
+#[cfg(oos_board = "dho")]
+use crate::model::VSCALES;
 #[cfg(test)]
 use crate::model::{AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind};
-use crate::model::{Model, VSCALES};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,7 +59,7 @@ impl Settings {
                 on: k.on,
                 coupling: k.coupling,
                 band: k.bw,
-                scale: VSCALES[k.vscale] * k.vfine,
+                scale: k.connector_scale(),
                 probe: k.probe,
                 offset: k.offset,
             }),
@@ -214,7 +216,7 @@ pub(crate) fn offsets(m: &mut Model, requested: [Option<f32>; 4], changed: [bool
         if !changed[i] {
             continue;
         }
-        let scale = VSCALES[ch.vscale] * ch.vfine;
+        let scale = ch.connector_scale();
         match context.evaluate_input(i, scale, ch.probe, requested[i].unwrap_or(ch.offset)) {
             Ok(Some(input)) => ch.offset = input.offset as f32,
             Ok(None) => {}

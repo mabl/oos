@@ -133,7 +133,7 @@ fn channel_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
         crate::settings::write(&crate::settings::channel::ON, m, c, kv);
         kv(&p("vdiv"), VSCALES[ch.vscale].to_string());
         if ch.vfine != 1.0 {
-            kv(&p("vfine"), ch.vfine.to_string());
+            kv(&p("vfine"), (ch.vfine as f32).to_string());
         }
         if ch.unit != AmpUnit::V {
             crate::settings::write(&crate::settings::channel::UNIT, m, c, kv);
