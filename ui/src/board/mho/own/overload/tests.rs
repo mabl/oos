@@ -5,6 +5,8 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+mod supervision;
+
 const US: Duration = Duration::from_micros(1);
 
 type Script = Box<dyn FnMut(usize, usize) -> (Result<bool, String>, Duration) + Send>;
