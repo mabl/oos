@@ -12,14 +12,21 @@ use crate::model::*;
 // a missing reference selection differs from an explicit `trig_ref = none`.
 macro_rules! fields {
     ($($id:ident $name:ident $(.$sub:ident)?: $ty:ty = $key:literal,)* ; $($ch:ident $input:ident: $it:ty = $ik:literal,)*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
         pub(crate) enum Field {
+            // The own path validates seconds before narrowing to the model's f32.
+            #[cfg(oos_board = "mho")]
+            OwnWait(crate::board::mho::Holdoff),
+            #[cfg(oos_board = "mho")]
+            SetupWait(Option<crate::board::mho::Holdoff>),
             $($id,)*
             $($ch(usize),)*
         }
 
         #[derive(Clone, Debug, Default, PartialEq)]
         pub(crate) struct Requests {
+            #[cfg(oos_board = "mho")]
+            pub(super) own_wait: Option<crate::board::mho::Holdoff>,
             $($name: Option<$ty>,)*
             $($input: [Option<$it>; NCH],)*
         }
@@ -52,6 +59,16 @@ macro_rules! fields {
         impl Requests {
             fn put(&mut self, field: Field, m: &Model) {
                 match field {
+                    #[cfg(oos_board = "mho")]
+                    Field::OwnWait(request) => {
+                        self.own_wait = Some(request);
+                        self.holdoff = None;
+                    }
+                    #[cfg(oos_board = "mho")]
+                    Field::SetupWait(wait) => {
+                        self.holdoff = Some(m.holdoff);
+                        self.own_wait = wait.or(self.own_wait);
+                    }
                     $(Field::$id => self.$name = Some(m.$name $(.$sub)?),)*
                     $(Field::$ch(c) => self.$input[c] = Some(m.ch[c].$input),)*
                 }
@@ -59,6 +76,10 @@ macro_rules! fields {
 
             pub(super) fn apply(&self, field: Field, m: &mut Model) {
                 match field {
+                    #[cfg(oos_board = "mho")]
+                    Field::OwnWait(request) => m.holdoff = request.effective(),
+                    #[cfg(oos_board = "mho")]
+                    Field::SetupWait(_) => self.apply(Field::Wait, m),
                     $(Field::$id => if let Some(v) = self.$name { m.$name $(.$sub)? = v; },)*
                     $(Field::$ch(c) => if let Some(v) = self.$input[c] { m.ch[c].$input = v; },)*
                 }
@@ -82,6 +103,7 @@ fields! {
     Level trig_level: f32 = "trig_level",
     Lower trig_level2: f32 = "trig_level2",
     Sweep trig_mode: TrigMode = "trig_mode",
+    Wait holdoff: f32 = "holdoff",
     Mode acq: AcqMode = "acq",
     Count avg_count: u32 = "avg_count",
     Average avg_hw: bool = "avg_hw",
@@ -106,7 +128,7 @@ fields! {
 impl Requests {
     /// `own::seed` has converted the start into screen units. Merge only the fields
     /// it supplies. Take the active set before restoring any requested switches.
-    /// The precise holdoff remains in the session and is applied by `apply_own_holdoff`.
+    /// `apply_own_holdoff` supplies the precise holdoff after the legacy board hold.
     #[cfg(all(oos_board = "mho", target_os = "linux"))]
     pub(crate) fn seed(&mut self, m: &mut Model) {
         use Field::*;
@@ -130,9 +152,20 @@ impl Requests {
         for field in [Source, Trigger, Level, Edge, Filter, Reject, Time, Depth, Delay] {
             merge(field);
         }
+        let wait = self.own_wait.unwrap_or(crate::board::mho::Holdoff::MIN);
+        self.edit(m, [OwnWait(wait)]);
     }
 
     pub(super) fn setup_line(&mut self, m: &mut Model, key: &str, value: &str) -> Result<(), String> {
+        // Before hand-over the generic reader still owns the screen and its diagnostics.
+        // Keep the last valid own-path spelling independently of binary32 rounding.
+        #[cfg(oos_board = "mho")]
+        if key == "holdoff" {
+            let wait = crate::board::mho::Holdoff::parse(value).ok();
+            crate::store::set(m, key, value)?;
+            self.edit(m, [Field::SetupWait(wait)]);
+            return Ok(());
+        }
         crate::store::set(m, key, value)?;
         self.edit(m, Field::key(key));
         Ok(())
@@ -143,6 +176,10 @@ impl Requests {
     pub(crate) fn edit(&mut self, m: &Model, fields: impl IntoIterator<Item = Field>) {
         for field in fields {
             self.put(field, m);
+            #[cfg(oos_board = "mho")]
+            if field == Field::Wait {
+                self.own_wait = crate::board::mho::Holdoff::from_screen(m.holdoff);
+            }
             #[cfg(oos_board = "mho")]
             if let Field::Coupling(c) = field {
                 if self.coupling[c] == Some(Coupling::Dc50) {
@@ -157,6 +194,10 @@ impl Requests {
         for field in Field::all() {
             self.apply(field, &mut old);
         }
+        #[cfg(oos_board = "mho")]
+        if let Some(wait) = self.own_wait.filter(|_| self.holdoff.is_none()) {
+            old.holdoff = wait.ladder_value();
+        }
         old
     }
 }
@@ -166,6 +207,13 @@ impl Ui {
     /// is still an explicit edit, including a script that asks for the current value.
     pub(super) fn pick_displayed(&mut self, it: super::Item) {
         use super::Item;
+        #[cfg(oos_board = "mho")]
+        if it == Item::TrigHoldoff && self.own_holdoff_active() {
+            if let Some(wait) = crate::board::mho::Holdoff::from_screen(self.m.holdoff) {
+                self.set_own_holdoff(wait);
+            }
+            return;
+        }
         match it {
             Item::AcqSeg if !self.record_mode() => {
                 // The shown count can be capped while the SCPI model keeps its

@@ -28,8 +28,6 @@ impl Ui {
             load_slot_ask: false,
             load_destination: None,
             m,
-            #[cfg(oos_board = "mho")]
-            holdoff: Default::default(),
             src,
             ph: Phosphor::new(1, 1),
             phz: Phosphor::new(1, 1),

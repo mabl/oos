@@ -6,10 +6,7 @@
 use super::Ui;
 use crate::board::mho::Holdoff;
 
-#[derive(Default)]
-pub(super) struct Session {
-    request: Option<Holdoff>,
-}
+use super::requests::Field;
 
 impl Ui {
     pub(crate) fn own_holdoff_active(&self) -> bool {
@@ -19,7 +16,8 @@ impl Ui {
     /// An explicit write of the displayed limit releases a larger request. Only an effective change
     /// restarts measurements or an armed Single.
     pub(crate) fn set_own_holdoff(&mut self, request: Holdoff) {
-        let previous = self.holdoff.request.replace(request);
+        let previous = self.requests.own_wait;
+        self.wrote([Field::OwnWait(request)]);
         if self.m.holdoff != request.effective() {
             self.m.holdoff = request.effective();
             self.settings_changed();
@@ -30,7 +28,7 @@ impl Ui {
     }
 
     pub(super) fn step_own_holdoff(&mut self, ladder: fn(f32, i32) -> f32, d: i32) {
-        let current = self.holdoff.request.or_else(|| Holdoff::from_screen(self.m.holdoff)).unwrap_or(Holdoff::MIN);
+        let current = self.requests.own_wait.or_else(|| Holdoff::from_screen(self.m.holdoff)).unwrap_or(Holdoff::MIN);
         if let Some(next) = Holdoff::from_screen(ladder(current.ladder_value(), d)) {
             self.set_own_holdoff(next);
         }
@@ -38,7 +36,7 @@ impl Ui {
 
     pub(super) fn default_own_holdoff(&mut self) {
         if self.own_holdoff_active() {
-            self.holdoff.request = Some(Holdoff::MIN);
+            self.wrote([Field::OwnWait(Holdoff::MIN)]);
             self.m.holdoff = Holdoff::MIN.effective();
         }
     }
@@ -46,25 +44,25 @@ impl Ui {
     /// Startup and slot recall both load over defaults. A bad line leaves the last valid line in force.
     pub(super) fn own_setup(&mut self, text: &str) -> (crate::model::Model, Vec<String>) {
         use crate::board::mho::HoldoffError;
-        let mut request = Holdoff::MIN;
+        let mut request = None;
         let (mut m, bad) = crate::store::parse_setup_with(text, |m, key, value| {
             if key != "holdoff" {
                 return self.requests.setup_line(m, key, value);
             }
-            request = Holdoff::parse(value).map_err(|error| match error {
+            request = Some(Holdoff::parse(value).map_err(|error| match error {
                 HoldoffError::Malformed => "expected a number in seconds",
                 HoldoffError::Range => "expected zero or 8 ns to 10 s",
-            })?;
+            })?);
             Ok(())
         });
-        self.holdoff.request = Some(request);
-        m.holdoff = request.effective();
+        self.requests.edit(&m, request.map(Field::OwnWait));
+        m.holdoff = request.unwrap_or(Holdoff::MIN).effective();
         (m, bad)
     }
 
     /// The start seeds zero once. An edit already made on this screen takes precedence.
     pub(super) fn apply_own_holdoff(&mut self) {
-        if let Some(request) = self.holdoff.request {
+        if let Some(request) = self.requests.own_wait {
             if self.m.holdoff != request.effective() && self.own_holdoff_active() {
                 self.m.holdoff = request.effective();
             }
@@ -77,25 +75,51 @@ mod tests {
     use super::*;
     use crate::ui::{mho_band_tests::screen, Item};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ownerless_restore_keeps_the_last_precise_valid_wait_through_seed() {
+        for (text, seconds) in [
+            ("holdoff=0.1\nholdoff=1e-9", 0.1),
+            ("holdoff=0.2\nholdoff=7.99999999e-9", 0.2),
+            ("holdoff=8.00000001e-9\nholdoff=10.00000001", 8.00000001e-9),
+            ("holdoff=0.1\nholdoff=9.99999999", 9.99999999),
+        ] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            assert!(!ui.own_holdoff_active());
+            let (mut m, bad) = ui.live_setup(text);
+            assert_eq!((m.clone(), bad), crate::store::parse_setup_lenient(text));
+            m.holdoff = 0.0;
+            ui.requests.seed(&mut m);
+            assert_eq!(ui.requests.own_wait, Holdoff::new(seconds), "{text}");
+            let (mut owner, ..) = screen(0);
+            owner.requests = ui.requests;
+            owner.m.holdoff = m.holdoff;
+            owner.apply_own_holdoff();
+            assert_eq!(owner.m.holdoff, Holdoff::new(seconds).unwrap().effective(), "{text}");
+        }
+    }
+
     // Break it catches: a successful setup-key edit overwritten by the old session request at the next hold.
     #[test]
     fn the_setup_key_replaces_a_held_holdoff_immediately() {
         let (mut ui, _, mut scpi, cv) = screen(0);
         scpi.exec_line(&mut ui, &cv, ":TRIG:HOLD 5");
+        assert_eq!(ui.requested().holdoff, 5.0);
+        assert_eq!(ui.m.holdoff, 0.99);
         let reply = scpi.exec_line(&mut ui, &cv, ":SYST:SET holdoff = 0.1;:TRIG:HOLD?;:SYST:ERR?");
         assert_eq!(String::from_utf8(reply).unwrap().trim(), "1.000000E-01;0,\"No error\"");
         ui.step(0.02);
-        assert_eq!(ui.holdoff.request, Holdoff::new(0.1));
+        assert_eq!(ui.requests.own_wait, Holdoff::new(0.1));
         assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYST:GET? holdoff"), b"0.1");
         scpi.exec_line(&mut ui, &cv, ":SYSTem:SET holdoff=5");
         assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYSTem:GET? holdoff"), b"0.99");
-        assert_eq!(ui.holdoff.request, Holdoff::new(5.0));
+        assert_eq!(ui.requests.own_wait, Holdoff::new(5.0));
         let line = ":SYST:SET hold=0;:SYST:GET? hold;:SYST:GET? holdoff;:SYST:ERR?";
         assert_eq!(scpi.exec_line(&mut ui, &cv, line), b"0;0.99;0,\"No error\"");
         for key in ["HOLDoff", "trig.holdoff"] {
             let line = format!(":SYST:SET {key}=0;:SYST:ERR?");
             assert!(scpi.exec_line(&mut ui, &cv, &line).starts_with(b"-224,"));
-            assert_eq!(ui.holdoff.request, Holdoff::new(5.0));
+            assert_eq!(ui.requests.own_wait, Holdoff::new(5.0));
         }
         scpi.exec_line(&mut ui, &cv, ":SYST:SET holdoff = 0");
         assert_eq!(ui.m.holdoff, 8e-9);
@@ -109,16 +133,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oos-mho-holdoff-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         ui.files.dir = dir.clone();
-        for (text, asked, errors) in [
-            ("holdoff = 0", 8e-9, 0),
-            ("holdoff = 5", 5.0, 0),
-            ("holdoff = 10.0000001", 8e-9, 1),
-            ("holdoff = 0.1\nholdoff = 7.99999999e-9", 0.1, 1),
-            ("holdoff = 5\nholdoff = bad", 5.0, 1),
-            ("# holdoff = 5", 8e-9, 0),
+        for (text, asked, errors, present) in [
+            ("holdoff = 0", 8e-9, 0, true),
+            ("holdoff = 5", 5.0, 0, true),
+            ("holdoff = 10.0000001", 8e-9, 1, false),
+            ("holdoff = 0.1\nholdoff = 7.99999999e-9", 0.1, 1, true),
+            ("holdoff = 5\nholdoff = bad", 5.0, 1, true),
+            ("# holdoff = 5", 8e-9, 0, false),
         ] {
             let request = Holdoff::new(asked).unwrap();
             let (m, bad) = ui.live_setup(text);
+            assert_eq!(ui.requests.own_wait, present.then_some(request), "{text}");
             assert_eq!(bad.len(), errors, "{text}");
             ui.m = m;
             assert_eq!(ui.m.holdoff, request.effective(), "{text}");
@@ -129,7 +154,8 @@ mod tests {
             std::fs::write(ui.setup_path(), text).unwrap();
             ui.recall_setup();
             assert_eq!(ui.m.holdoff, request.effective(), "{text}");
-            assert_eq!(ui.holdoff.request, Some(request), "{text}");
+            assert_eq!(ui.requests.own_wait, present.then_some(request), "{text}");
+            assert_eq!(ui.requests.own_wait.unwrap_or(Holdoff::MIN), request, "{text}");
             ui.step(0.02);
             assert_eq!(ui.m.holdoff, request.effective(), "{text}");
         }
@@ -165,11 +191,11 @@ mod tests {
             ui.adjust(Item::TrigHoldoff, 1);
             assert!(ui.take_toast().unwrap().contains(Holdoff::BUDGET));
             scpi.exec_line(&mut ui, &cv, ":TRIG:HOLD 10;:TRIG:HOLD 0.99");
-            assert_eq!(ui.holdoff.request, Holdoff::new(0.99));
+            assert_eq!(ui.requests.own_wait, Holdoff::new(0.99));
             ui.adjust(Item::TrigHoldoff, -1);
             assert!((ui.m.holdoff - 0.5).abs() < 1e-6);
             scpi.exec_line(&mut ui, &cv, ":TRIG:HOLD 5;*RST");
-            assert_eq!(ui.holdoff.request, Some(Holdoff::MIN));
+            assert_eq!(ui.requests.own_wait, Some(Holdoff::MIN));
             assert_eq!(ui.m.holdoff, 8e-9);
         }
     }
@@ -193,12 +219,12 @@ mod tests {
         let operation = ui.scpi_operations();
         ui.results.rows.push(Default::default());
         scpi.exec_line(&mut ui, &cv, ":SYST:SET holdoff = 2");
-        assert_eq!(ui.holdoff.request, Holdoff::new(2.0));
+        assert_eq!(ui.requests.own_wait, Holdoff::new(2.0));
         scpi.exec_line(&mut ui, &cv, ":TRIG:HOLD 5");
-        assert_eq!(ui.holdoff.request, Holdoff::new(5.0));
+        assert_eq!(ui.requests.own_wait, Holdoff::new(5.0));
         ui.adjust(Item::TrigHoldoff, 1);
-        assert!(ui.holdoff.request.unwrap().ladder_value() > 9.9);
-        let retained = ui.holdoff.request;
+        assert!(ui.requests.own_wait.unwrap().ladder_value() > 9.9);
+        let retained = ui.requests.own_wait;
         for (error, args) in [
             ("-224,", &["", "bad", "NaN", "inf", "1 ms", "0,1"][..]),
             ("-222,", &["-1", "1e-9", "7.99999999e-9", "1e-500", "10.0000001", "1e500"][..]),
@@ -207,7 +233,7 @@ mod tests {
                 for header in [":TRIG:HOLD", ":SYST:SET holdoff ="] {
                     let reply = scpi.exec_line(&mut ui, &cv, &format!("{header} {arg};:SYST:ERR?"));
                     assert!(reply.starts_with(error.as_bytes()), "{header} {arg}: {}", String::from_utf8_lossy(&reply));
-                    assert_eq!(ui.holdoff.request, retained);
+                    assert_eq!(ui.requests.own_wait, retained);
                     assert_eq!(ui.m.holdoff, 0.99);
                 }
             }
