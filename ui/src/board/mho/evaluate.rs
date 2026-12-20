@@ -4,8 +4,8 @@
 //! The own path's admission decision, before publication. Only the caller observes the owner.
 
 use super::{
-    edge_coupling, endpoint, nearest_timebase, screen_delay, screen_nv, screen_position, Chan, Holdoff, OffsetLimits,
-    Trig, Want,
+    edge_coupling, endpoint, record::Record, screen_delay, screen_nv, screen_position, selection::Start, Chan, Holdoff,
+    OffsetLimits, Trig, Want,
 };
 use crate::board::evaluate::{Context, Field, Holds, Settings};
 use crate::model::{tscales, AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind, BW_20M};
@@ -79,66 +79,6 @@ fn gains(m: &mut Settings, holds: &mut Holds) -> [i64; 4] {
 }
 
 impl Snapshot<'_> {
-    /// Explore only Normal coverage here. An explicit selector stays explicit. For Auto, first
-    /// judge the prepared record, then try the selectors nearest its size if the floor does not fit.
-    fn candidate(
-        &self,
-        m: &Settings,
-        mode: ff::Processing,
-        ts: &[f32],
-        direct_normal_edge: bool,
-    ) -> Option<(usize, ff::View)> {
-        let shape = self.start;
-        if !shape.supports_processing(mode) {
-            return None;
-        }
-        let lanes = shape.lane_mode();
-        let ceiling = ff::DepthCeiling::new(lanes, self.memory);
-        let cells = ff::RateCells::when(self.stray, m.trigger == TrigType::Edge, mode);
-        let bound = if mode.average_count().is_some() {
-            ceiling.points().min(ff::average_depth_bound(shape.is_pair()))
-        } else {
-            ceiling.points()
-        };
-        let selectors = || ff::DEPTHS.into_iter().filter(|&d| d <= bound && lanes.supported_depth(d));
-        let deepest = selectors().next_back()?;
-        let at = |i: usize| {
-            let timebase_fs = ff::timebase_key(*ts.get(i)? as f64)?;
-            let normal = |depth| {
-                let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-                let v = shape.view(&h, ff::Processing::Normal, cells).ok()?;
-                // Use the cells the owner sees. Suppressing a cell here would only defer
-                // the promotion until the owner or a second evaluation saw the same settings.
-                let direct = direct_normal_edge && i == m.time && depth == m.depth;
-                (v.depth <= bound && (direct || v.rate <= ff::RATE_MAX)).then_some(v)
-            };
-            let mut target = m.depth;
-            if target == ff::AUTO_DEPTH {
-                target = ff::auto_depth(timebase_fs, lanes, cells);
-                if target <= bound {
-                    if let Some(v) = normal(ff::AUTO_DEPTH) {
-                        return Some(v);
-                    }
-                }
-            }
-            selectors().filter_map(normal).min_by_key(|v| (v.depth.abs_diff(target), v.depth))
-        };
-        let (i, normal) = match at(m.time) {
-            Some(v) => (m.time, v),
-            None => {
-                let i = nearest_timebase(ts, m.time, |i| at(i).is_some())?;
-                (i, at(i)?)
-            }
-        };
-        // Peak can exceed both the memory ceiling and the rate limit. Apply the ceiling first.
-        let mut h = normal.h;
-        if h.depth == ff::AUTO_DEPTH && ff::prepared_auto_depth(h.timebase_fs, lanes, mode, cells) > bound {
-            h.depth = deepest;
-        }
-        let v = shape.view(&h, mode, cells).ok()?;
-        (v.depth <= bound).then_some((i, v))
-    }
-
     fn record(
         &self,
         m: &mut Settings,
@@ -149,10 +89,17 @@ impl Snapshot<'_> {
         if m.time >= ts.len() {
             return Err("unknown time base");
         }
-        let (time, v) = match self.candidate(m, processing(m), ts, direct_normal_edge) {
+        let start = Start {
+            shape: self.start,
+            ceiling: ff::DepthCeiling::new(self.start.lane_mode(), self.memory),
+            ready: self.stray,
+        };
+        let r = Record { time: m.time, depth: m.depth, edge: m.trigger == TrigType::Edge, direct: direct_normal_edge };
+        let (time, v) = match start.candidate(r, processing(m), ts) {
             Some(result) => result,
             None if m.mode != AcqMode::Normal => {
-                let normal = self.candidate(m, ff::Processing::Normal, ts, false).ok_or("no covered record")?;
+                let normal = start.candidate(Record { direct: false, ..r }, ff::Processing::Normal, ts);
+                let normal = normal.ok_or("no covered record")?;
                 m.mode = AcqMode::Normal;
                 holds.push((Field::Mode, "mode not covered on this layout and record"));
                 normal

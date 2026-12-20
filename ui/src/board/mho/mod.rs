@@ -16,6 +16,8 @@ pub(crate) mod evaluate;
 mod frames;
 #[cfg(target_os = "linux")]
 mod own;
+#[cfg(test)]
+mod record;
 pub(crate) mod retained;
 pub(crate) mod selection;
 pub(crate) use selection::Selection;
