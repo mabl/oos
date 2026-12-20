@@ -561,6 +561,28 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
 }
 
 #[test]
+fn live_trigger_endpoints_are_inside_the_owner_interval() {
+    for (mask, source, _) in window::layouts() {
+        let out = Default::default();
+        let mut s = super::remote_holds::running(&out, mask, source, 200e-6, 10_000);
+        s.ui.m.fine_v = true;
+        let o = native_record::owner(mask);
+        for (scale, offset, edge) in [(2.9, -100., 86.95_f32.next_up()), (9.7, 0., 43.65_f32.next_down())] {
+            for sign in [-1., 1.] {
+                let n = source + 1;
+                let level = if offset == 0. { sign * 100. } else { 0. };
+                let volts = sign * offset;
+                s.edit(&format!(":CHAN{n}:PROB 1;:CHAN{n}:SCAL {scale};:CHAN{n}:OFFS {volts};:TRIG:EDGE:LEV {level}"));
+                let want = mho::Mho.want(&s.ui.m);
+                let request = effective(o.scope().shape, &want, 0, false).unwrap();
+                o.check_request(&request).unwrap();
+                assert_eq!(s.ui.m.trig_level, sign * edge);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_comparator_endpoints_round_inward_on_both_slopes() {
     use crate::model::Slope;
     let o = native_record::owner(1);

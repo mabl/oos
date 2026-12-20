@@ -1141,14 +1141,14 @@ fn hold_inputs(
         };
         if c == m.trig_src {
             let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
-            let level = screen_nv(m.trig_level as f64 / probe);
+            let level = limited_level(m.trig_level, probe, (lo, hi));
             let why = if trig_coup == crate::model::TrigCoup::Ac {
                 "the AC trigger level beyond 4.5 divisions of zero"
             } else {
                 "the trigger level beyond 4.5 divisions of the screen's centre"
             };
-            if pin(!(lo..=hi).contains(&level), why) {
-                m.trig_level = (level.clamp(lo, hi) as f64 / 1e9 * probe) as f32;
+            if pin(level != m.trig_level, why) {
+                m.trig_level = level;
             }
         }
     }
@@ -1199,6 +1199,17 @@ fn hold_vertical(
     pin(effective != k.offset && effective != asked, "the offset beyond the scale's range");
     k.offset = effective;
     Some((screen_nv(k.offset as f64 / probe), scale, probe))
+}
+
+// Compare in the owner's whole microvolts. At 2.9 V/div and -100 V offset
+// the nearest binary32 to the lower endpoint reads back below 86.95 V.
+fn limited_level(asked: f32, probe: f64, (lo, hi): (i64, i64)) -> f32 {
+    let nv = screen_nv(f64::from(asked) / probe);
+    if (lo..=hi).contains(&nv) {
+        asked
+    } else {
+        endpoint(nv.clamp(lo, hi), probe, nv > hi)
+    }
 }
 
 fn limited_offset(asked: f32, probe: f64, limit: i64) -> f32 {

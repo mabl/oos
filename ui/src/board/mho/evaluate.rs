@@ -4,8 +4,8 @@
 //! The own path's admission decision, before publication. Only the caller observes the owner.
 
 use super::{
-    edge_coupling, endpoint, record::Record, screen_delay, screen_nv, screen_position, selection::Start, Chan, Holdoff,
-    OffsetLimits, Trig, Want,
+    edge_coupling, limited_level, record::Record, screen_delay, screen_nv, screen_position, selection::Start, Chan,
+    Holdoff, OffsetLimits, Trig, Want,
 };
 use crate::board::evaluate::{Context, Field, Holds, Settings};
 use crate::model::{tscales, AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind, BW_20M};
@@ -173,9 +173,9 @@ fn trigger(m: &mut Settings, source: usize, gain: i64, holds: &mut Holds) -> Res
     let k = m.inputs[source];
     let probe = f64::from(k.probe);
     let (lo, hi) = coupling.level_limits(screen_nv(f64::from(k.offset) / probe), gain);
-    let level = screen_nv(f64::from(m.level) / probe);
-    if !(lo..=hi).contains(&level) {
-        m.level = endpoint(level.clamp(lo, hi), probe, level > hi);
+    let level = limited_level(m.level, probe, (lo, hi));
+    if m.level != level {
+        m.level = level;
         holds.push((Field::Level, "comparator range at the effective gain"));
     }
     if !(lo..=hi).contains(&screen_nv(f64::from(m.level) / probe)) {
