@@ -60,6 +60,8 @@ macro_rules! fields {
             pub(super) own_wait: Option<crate::board::mho::Holdoff>,
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             pending_fine: [Option<f64>; NCH],
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            pending_seconds: Option<f64>,
             $($name: Option<$ty>,)*
             $($input: [Option<$it>; NCH],)*
         }
@@ -225,6 +227,12 @@ impl Requests {
             let wait = crate::board::mho::Holdoff::parse(value).ok();
             crate::store::set(m, key, value)?;
             self.edit(m, [Field::SetupWait(wait)]);
+            // Until the owner starts, the generic reader can accept a
+            // value just outside the range and round it to an endpoint.
+            #[cfg(target_os = "linux")]
+            if wait.is_some() || self.own_wait.is_none() {
+                self.pending_seconds = crate::words::num64(value);
+            }
             return Ok(());
         }
         set_live(m, key, value, None)?;
@@ -244,6 +252,10 @@ impl Requests {
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             if let Field::Fine(c) = field {
                 self.pending_fine[c] = None;
+            }
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            if matches!(field, Field::Wait | Field::OwnWait(_)) {
+                self.pending_seconds = None;
             }
             #[cfg(oos_board = "mho")]
             if field == Field::Wait {
@@ -291,7 +303,9 @@ impl Requests {
     /// Preserve the input precision across that extra trip through disk.
     #[cfg(all(oos_board = "mho", target_os = "linux"))]
     pub(super) fn restart(&self, m: &Model, own: bool) -> String {
-        use crate::board::mho::Holdoff;
+        if self.pending_seconds.is_none() && self.pending_fine.iter().all(Option::is_none) {
+            return self.setup(m, own);
+        }
         let mut saved = if own { self.requested(m) } else { m.clone() };
         for (c, factor) in self.pending_fine.iter().enumerate() {
             self.apply(Field::Offset(c), &mut saved);
@@ -299,13 +313,7 @@ impl Requests {
                 saved.ch[c].vfine = *factor;
             }
         }
-        let seconds = match (self.own_wait, self.holdoff) {
-            (Some(wait), Some(0.)) if !own && wait == Holdoff::MIN => None,
-            (Some(wait), _) => Some(wait.seconds()),
-            // A rejected value can round to an accepted endpoint.
-            (None, Some(v)) if Holdoff::from_screen(v).is_some() => Some(0.),
-            _ => None,
-        };
+        let seconds = self.pending_seconds.or_else(|| self.own_wait.filter(|_| own).map(|w| w.seconds()));
         crate::store::setup_seconds(&saved, seconds)
     }
 }

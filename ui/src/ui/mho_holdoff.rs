@@ -104,6 +104,10 @@ mod tests {
             ui.m = m;
             let (mut m, bad) = ui.live_setup(&ui.restart_setup());
             assert!(bad.is_empty());
+            if text == "holdoff=10.00000001" {
+                assert_eq!(m.holdoff, 10.);
+                assert_eq!(ui.requests.own_wait, None);
+            }
             m.holdoff = 0.0;
             ui.requests.seed(&mut m);
             assert_eq!(ui.requests.own_wait, Holdoff::new(seconds), "{text}");
