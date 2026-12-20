@@ -1803,7 +1803,7 @@ fn startup_text(ui: &Ui) -> String {
     #[cfg(oos_board = "mho")]
     return ui.mho_startup_text();
     #[cfg(not(oos_board = "mho"))]
-    store::setup_text(ui.setup_model())
+    ui.restart_setup()
 }
 
 /// The monitor's buffers as GPU targets from `base` on; false when one could not be taken.

@@ -91,14 +91,19 @@ mod tests {
     fn ownerless_restore_keeps_the_last_precise_valid_wait_through_seed() {
         for (text, seconds) in [
             ("holdoff=0.1\nholdoff=1e-9", 0.1),
+            ("holdoff=0.1\nholdoff=1e-99", 0.1),
+            ("holdoff=10.00000001", 8e-9),
             ("holdoff=0.2\nholdoff=7.99999999e-9", 0.2),
             ("holdoff=8.00000001e-9\nholdoff=10.00000001", 8.00000001e-9),
             ("holdoff=0.1\nholdoff=9.99999999", 9.99999999),
         ] {
             let mut ui = crate::ui::testkit::demo_ui();
             assert!(!ui.own_holdoff_active());
-            let (mut m, bad) = ui.live_setup(text);
+            let (m, bad) = ui.live_setup(text);
             assert_eq!((m.clone(), bad), crate::store::parse_setup_lenient(text));
+            ui.m = m;
+            let (mut m, bad) = ui.live_setup(&ui.restart_setup());
+            assert!(bad.is_empty());
             m.holdoff = 0.0;
             ui.requests.seed(&mut m);
             assert_eq!(ui.requests.own_wait, Holdoff::new(seconds), "{text}");

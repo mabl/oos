@@ -277,6 +277,28 @@ impl Requests {
         }
         crate::store::setup_text(&saved)
     }
+
+    /// A restart can save the restored setup again before hand-over.
+    /// Preserve the input precision across that extra trip through disk.
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    pub(super) fn restart(&self, m: &Model, own: bool) -> String {
+        use crate::board::mho::Holdoff;
+        let mut saved = if own { self.requested(m) } else { m.clone() };
+        for (c, factor) in self.pending_fine.iter().enumerate() {
+            self.apply(Field::Offset(c), &mut saved);
+            if let Some(factor) = factor {
+                saved.ch[c].vfine = *factor;
+            }
+        }
+        let seconds = match (self.own_wait, self.holdoff) {
+            (Some(wait), Some(0.)) if !own && wait == Holdoff::MIN => None,
+            (Some(wait), _) => Some(wait.seconds()),
+            // A rejected value can round to an accepted endpoint.
+            (None, Some(v)) if Holdoff::from_screen(v).is_some() => Some(0.),
+            _ => None,
+        };
+        crate::store::setup_seconds(&saved, seconds)
+    }
 }
 
 impl Ui {
@@ -789,6 +811,62 @@ mod tests {
 
     #[cfg(all(oos_board = "mho", target_os = "linux"))]
     #[test]
+    fn held_fine_scale_survives_restart_before_and_after_hand_over() {
+        let (mut owner, _, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
+        let mut startup = crate::ui::testkit::demo_ui();
+        let (lo, hi) = (0.001f32, 10f32);
+        for scale in [
+            100.,
+            f32::MAX,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            VSCALES[0].next_down(),
+            lo.next_down(),
+            lo,
+            lo.next_up(),
+            hi.next_down(),
+            hi,
+            hi.next_up(),
+        ] {
+            let cmd = format!(":CHAN1:PROB 1;:CHAN1:VERN ON;:CHAN1:SCAL {scale};:SYST:ERR?");
+            assert_eq!(scpi.exec_line(&mut owner, &cv, &cmd), b"0,\"No error\"", "{scale}");
+            assert_eq!(owner.requested().ch[0].connector_scale(), scale);
+            assert_eq!(owner.m.ch[0].connector_scale(), scale.clamp(lo, hi));
+            let text = owner.mho_startup_text();
+            let (live, bad) = owner.live_setup(&text);
+            assert!(bad.is_empty(), "{bad:?}");
+            assert_eq!(live.ch[0].connector_scale(), scale);
+            let (demo, bad) = startup.live_setup(&text);
+            assert!(bad.is_empty(), "{bad:?}");
+            assert!((1.0..=2.5).contains(&demo.ch[0].vfine));
+            startup.m = demo;
+            let (mut again, bad) = startup.live_setup(&startup.mho_startup_text());
+            assert!(bad.is_empty());
+            again.ch[0].set_connector_scale(0.2);
+            startup.requests.seed(&mut again);
+            assert_eq!(again.ch[0].connector_scale(), scale);
+        }
+    }
+
+    #[test]
+    fn legacy_fine_limits_reject_bad_lines_and_keep_the_generic_range() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        for (value, expected) in [("-1", 1.), ("0", 1.), ("0.99", 1.), ("2.51", 2.5), ("10", 2.5)] {
+            let text = format!("ch1.vfine={value}\nch1.vdiv=0.1\nch1.vfine=NaN\nch1.vfine=inf\nch1.vfine=1e99");
+            let (model, bad) = ui.live_setup(&text);
+            assert_eq!((model.ch[0].vfine, bad.len()), (expected, 3));
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            {
+                let (mut owner, ..) = crate::ui::mho_band_tests::screen(0);
+                let (live, bad) = owner.live_setup(&text);
+                assert_eq!(bad.len(), 3);
+                assert_eq!(live.ch[0].connector_scale(), model.ch[0].connector_scale());
+            }
+        }
+    }
+
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    #[test]
     fn setup_before_hand_over_keeps_the_side_of_the_gain_boundary() {
         use crate::board::Board;
         let mut ui = crate::ui::testkit::demo_ui();
@@ -806,6 +884,11 @@ mod tests {
                         let text = format!("{}\nch{}.vfine=bad\n", crate::store::setup_text(&saved), c + 1);
                         let (mut m, bad) = ui.live_setup(&text);
                         assert_eq!((m.clone(), bad), crate::store::parse_setup_lenient(&text));
+                        ui.m = m;
+                        let flushed = ui.restart_setup();
+                        let (again, bad) = ui.live_setup(&flushed);
+                        assert!(bad.is_empty());
+                        m = again;
                         m.ch[c].set_connector_scale(0.2);
                         ui.requests.seed(&mut m);
                         assert_eq!(m.ch[c].connector_scale(), scale);

@@ -172,6 +172,19 @@ impl Ui {
         self.auto.run.as_ref().map_or(&self.m, |a| &a.back)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn restart_setup(&self) -> String {
+        let m = self.setup_model();
+        if self.record_mode() {
+            return crate::store::setup_text(m);
+        }
+        let requests = self.auto.run.as_ref().map_or(&self.requests, |a| &a.back_requests);
+        #[cfg(all(oos_board = "mho", target_os = "linux"))]
+        return requests.restart(m, self.own_scale_editor());
+        #[cfg(not(all(oos_board = "mho", target_os = "linux")))]
+        requests.setup(m, self.own_scale_editor())
+    }
+
     pub(super) fn autoset_live_only(&mut self) {
         if self.record_mode() || !(0..n_ch()).any(|channel| self.m.ch[channel].on) {
             self.toast("Autoset needs a live channel; use Fit record");
@@ -1270,6 +1283,11 @@ mod tests {
     #[test]
     fn a_restart_during_autoset_keeps_the_setup_from_before() {
         let (mut ui, _shared) = hw_ui();
+        ui.m.ch[0].offset = 120.;
+        ui.wrote([requests::Field::Offset(0)]);
+        ui.m.ch[0].offset = 1.;
+        let saved = ui.restart_setup();
+        assert!(saved.contains("ch1.offset = 120\n"));
         let before = crate::store::setup_text(&ui.m);
         ui.auto_start();
         assert!(
@@ -1277,6 +1295,7 @@ mod tests {
             "the levels stage has its own time base and Peak"
         );
         assert_eq!(crate::store::setup_text(ui.setup_model()), before);
+        assert_eq!(ui.restart_setup(), saved);
         ui.auto.run = None;
         assert_eq!(crate::store::setup_text(ui.setup_model()), crate::store::setup_text(&ui.m));
     }

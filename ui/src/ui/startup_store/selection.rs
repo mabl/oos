@@ -15,11 +15,15 @@ const STARTED: &str = "# MHO started ";
 
 /// Put the checksum first even when no hand-over is needed. A short copy that ends after
 /// the analog source but before the logic source must never pass as an older setup.
-pub(crate) fn startup_text(m: &Model, channels: usize, started: Option<AcquisitionShape>) -> String {
-    let text = crate::store::setup_text(m);
+fn with_selection(text: &str, channels: usize, started: Option<AcquisitionShape>) -> String {
     let fallback = started.and_then(|s| start_inputs::fitted(s, channels).ok());
     let body = format!("{}{text}", fallback.map_or_else(|| "none\n".into(), start_inputs::text));
     format!("{STARTED}{} {body}", checksum(&body))
+}
+
+#[cfg(test)]
+pub(crate) fn startup_text(m: &Model, channels: usize, started: Option<AcquisitionShape>) -> String {
+    with_selection(&crate::store::setup_text(m), channels, started)
 }
 
 fn checksum(body: &str) -> String {
@@ -103,7 +107,7 @@ impl crate::ui::Ui {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn mho_startup_text(&self) -> String {
         let started = crate::board::mho::started_layout().or(self.start_up.restored);
-        startup_text(self.setup_model(), crate::model::n_ch(), started)
+        with_selection(&self.restart_setup(), crate::model::n_ch(), started)
     }
 }
 
@@ -317,6 +321,32 @@ mod tests {
         }
         crate::board::mho::test_own_hold(1, 3);
         assert_eq!(of_setup(setup(1, "1").as_bytes(), 4), None);
+    }
+
+    #[test]
+    fn setup_publication_distinguishes_the_live_layout_from_the_next_start() {
+        use crate::ui::{mho_band_tests::screen, startup_store::Startup};
+        let d = std::env::temp_dir().join(format!("oos-next-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("oos-ui.setup");
+        let (mut ui, _, mut scpi, cv) = screen(0);
+        for (on, expected) in [("ON", "2 2\n"), ("OFF", "1 1\n")] {
+            let set = format!(":CHAN1:DISP OFF;:CHAN2:DISP {on};:TRIG:EDGE:SOUR CHAN2;:TRIG:SOUR?");
+            assert_eq!(scpi.exec_line(&mut ui, &cv, &set), b"CHAN1");
+            ui.step(0.02);
+            assert!(ui.m.ch[0].on && !ui.m.ch[1].on);
+            let saved = crate::startup_text(&ui);
+            Startup::spawn(path.clone(), None).flush(saved.clone());
+            assert_eq!(start_inputs::read_at(&path).map(text).as_deref(), Ok(expected));
+            let (m, bad) = ui.live_setup(&std::fs::read_to_string(&path).unwrap());
+            assert!(bad.is_empty());
+            assert_eq!((m.ch[0].on, m.ch[1].on, m.trig_src), (false, on == "ON", 1));
+            std::fs::write(&path, saved.trim_end()).unwrap();
+            assert!(start_inputs::read_at(&path).is_err());
+            publish(&path, || Ok(())).unwrap();
+            assert!(start_inputs::read_at(&path).is_err());
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
