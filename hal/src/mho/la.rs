@@ -4,6 +4,7 @@
 
 use super::calfiles;
 
+mod normal;
 mod packed;
 
 struct Thresholds {

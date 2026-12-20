@@ -1713,6 +1713,19 @@ none of it.
   16-bit words. The separate display read starts at its first word and has L words. Each word carries
   D0 through D15 in bits 0 through 15, including hidden lines. The host decoder requires exact lengths
   and a raw count divisible by eight. It keeps the prefix opaque and preserves received order.
+
+  Host fixtures exercise each fitted analog input individually and all 16 logic bits. The paired raw
+  and display reads for the two settings below used one analog input with a digital stimulus on D0.
+  The timing model assumes a fresh Single acquisition at the base scale with zoom off and a centred
+  10,000-point Normal frame. Four processed raw words share one nominal logic input period. Each display
+  bin spans ten raw steps. The nominal raw position uses the centre of the requested window as zero.
+  The display phase, physical trigger position and association with an analog event remain unverified.
+
+  | Time per division | Analog rate | Logic input rate | Raw step | Display bin |
+  | --- | --- | --- | --- | --- |
+  | 1 ms | 1 MSa/s | 250 kSa/s | 1 µs | 10 µs |
+  | 200 µs | 5 MSa/s | 1.25 MSa/s | 200 ns | 2 µs |
+
 - Mask test: 0x6110 = 0x00100000 for CH1, rule words in 0x6114 with bits 31:28 = 0xf; the frames tested and failed in
   0x6120 and 0x6128 (they follow the CPU's totals and clear on its reset). 0x610c, 0x4020 bit 15 and 0x4068
   not settled.

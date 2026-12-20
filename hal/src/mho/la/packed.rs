@@ -6,17 +6,17 @@ use crate::mho::horizontal::{tx8, AggregateWords, FrameBytes};
 
 const PREFIX: usize = 16;
 
-struct Raw {
+pub(super) struct Raw {
     prefix: [u8; PREFIX],
     words: Vec<u16>,
 }
 
-struct Display {
+pub(super) struct Display {
     words: Vec<u16>,
 }
 
 impl Raw {
-    fn size(points: u32) -> Option<usize> {
+    pub(super) fn size(points: u32) -> Option<usize> {
         if points == 0 || tx8(points) != points {
             return None;
         }
@@ -34,7 +34,7 @@ impl Raw {
 }
 
 impl Display {
-    fn size(points: u32) -> Option<usize> {
+    pub(super) fn size(points: u32) -> Option<usize> {
         if points == 0 {
             return None;
         }
