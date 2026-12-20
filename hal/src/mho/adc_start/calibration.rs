@@ -83,6 +83,23 @@ impl PairMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuadMode(pub(super) Mode0);
 
+impl Shadows {
+    pub(crate) fn check_mode(&self, mode: usize) -> Result<(), String> {
+        for c in 0..super::CORES {
+            let (g, o) = (0x15 + 8 * c, 0x14 + 8 * c);
+            if (self.logical[0][g] ^ self.logical[1][g]) & 0xff80 != 0
+                || (self.logical[0][o] ^ self.logical[1][o]) & 0xf800 != 0
+            {
+                return Err(format!(
+                    "ADC channel mode {}: the two ADCs' kept bits of core {} differ; nothing written",
+                    mode, c
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Fields of a checked `cal_adc.hex` payload (`calfiles::check`). Each field must fit
 /// its range. Errors name the field and index, never a value.
 pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {

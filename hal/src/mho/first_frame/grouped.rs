@@ -116,12 +116,12 @@ pub(super) fn start_group(
     Ok((seq.s, v))
 }
 
-enum GroupMode<'a> {
+pub(super) enum GroupMode<'a> {
     Pair(&'a start::PairMode),
     Quad(&'a start::QuadMode),
 }
 
-fn checked_group_mode(shape: AcquisitionShape, adc: &ChannelAdc) -> Result<GroupMode<'_>, String> {
+pub(super) fn checked_group_mode(shape: AcquisitionShape, adc: &ChannelAdc) -> Result<GroupMode<'_>, String> {
     match adc {
         ChannelAdc::Pair(mode) if shape.pair_inputs() == Some(mode.inputs()) => Ok(GroupMode::Pair(mode)),
         ChannelAdc::Quad(mode) if shape.lane_mode() == LaneMode::Quad => Ok(GroupMode::Quad(mode)),

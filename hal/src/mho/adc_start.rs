@@ -588,17 +588,7 @@ fn apply_channel_mode(
     m: &Mode0,
     stray: Option<&stray::SingleStray<'_>>,
 ) -> Result<Mode3, String> {
-    for c in 0..CORES {
-        let (g, o) = (0x15 + 8 * c, 0x14 + 8 * c);
-        if (shadows.logical[0][g] ^ shadows.logical[1][g]) & 0xff80 != 0
-            || (shadows.logical[0][o] ^ shadows.logical[1][o]) & 0xf800 != 0
-        {
-            return Err(format!(
-                "ADC channel mode {}: the two ADCs' kept bits of core {} differ; nothing written",
-                mode, c
-            ));
-        }
-    }
+    shadows.check_mode(mode)?;
     let mut st = Start {
         io,
         s: shadows.clone(),

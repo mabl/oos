@@ -6,6 +6,9 @@
 use super::*;
 use crate::mho::{lock::Lock, tpu::Slope};
 
+#[cfg(test)]
+pub(super) mod transition;
+
 impl<I: Io> Seq<'_, I> {
     pub(super) fn prepare_capture(
         &mut self,
@@ -46,6 +49,9 @@ enum Phase {
 enum Power {
     BeforeSupplyRequest,
     CleanupRequired,
+    /// A partial layout change must keep the supply cleanup obligation even if retirement is requested.
+    #[cfg(test)]
+    ShutdownRequired,
     HandedOver,
     ShutdownRequested,
     ShutdownFailed,
@@ -354,6 +360,8 @@ impl Session {
     pub fn retire(&mut self, io: &mut impl Io) -> Result<&'static str, &'static str> {
         match self.power {
             Power::CleanupRequired => {}
+            #[cfg(test)]
+            Power::ShutdownRequired => return Err("a partial layout change requires power-off"),
             Power::BeforeSupplyRequest => {
                 self.phase = Phase::Invalid;
                 return Ok("nothing was switched on");
@@ -397,6 +405,8 @@ impl Session {
     ) -> Result<String, String> {
         match self.power {
             Power::CleanupRequired => {}
+            #[cfg(test)]
+            Power::ShutdownRequired => {}
             Power::BeforeSupplyRequest => return Ok("nothing was switched on".into()),
             Power::HandedOver => return Err("the board's cleanup was handed over".into()),
             Power::ShutdownRequested => return Err("the supplies already received a shutdown request".into()),

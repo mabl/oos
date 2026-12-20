@@ -82,6 +82,7 @@ mod pair;
 mod retained;
 pub use retained::{check_retained_page, check_retained_page_for};
 mod horizontal_apply;
+mod input;
 mod session;
 pub use session::{Armed, Configured, Session};
 mod shape;
@@ -1738,25 +1739,8 @@ impl Scope {
             return Err("the calibration inputs are not of the configured channel".into());
         };
         let (vf, vt) = (from.vertical, to.vertical);
-        if to_cal.selection.key_nv != vt.scale_nv || (to_cal.selection.selector == 2) != (vt.band == Band::Limit20) {
-            return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
-        }
-        filter.coupling.check(to, to_cal.offset_limit_nv())?;
-        to_cal.check_gain(vt.coupling)?;
-        let dac = OffsetDac::of(to_cal).code(to.offset_nv);
         let mut s = *afe;
-        let mut ops = if vf.scale_nv != vt.scale_nv || vf.band != vt.band {
-            afe_range(&mut s, to_cal, dac, vf.band != vt.band)?
-        } else if from.offset_nv != to.offset_nv {
-            s[OFFSET_DAC as usize] = dac;
-            vec![AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, dac), AfeOp::Bracket(false)]
-        } else {
-            Vec::new()
-        };
-        if vf.coupling != vt.coupling {
-            ops.extend(coupling_op(&mut s, vt.coupling));
-        }
-        check_before(&self.fpga, &ops)?;
+        let ops = input::prepare(&self.fpga, &mut s, Some(from), to, to_cal, filter)?;
         let w_from = wpu_of(from_cal.record.gain, vf.coupling, from.offset_nv, vf.scale_nv);
         let w_to = wpu_of(to_cal.record.gain, vt.coupling, to.offset_nv, vt.scale_nv);
         let (a, b) = filter.levels(to, w_to.effective).words();
@@ -2029,6 +2013,7 @@ pub fn afe_shadows(words: &[u16; 6]) -> Vec<(u8, u16)> {
 #[cfg(test)]
 mod tests {
     mod high_rate;
+    mod transition;
 
     const CHANNEL: usize = 3; // physical input of the CH4 bench fixture
     const PAIR_MASK: u32 = 0b1001; // CH1 and CH4 fixture
@@ -2634,6 +2619,7 @@ mod tests {
         frames: u32,
         short: usize,
         answer: u32,
+        invalid_clock: bool,
         /// bridge reads after the channel mode's last write answer not valid from this read on
         invalid_after: Option<usize>,
         census_reads: usize,
@@ -2663,7 +2649,7 @@ mod tests {
                     self.census_reads += self.mode3_done as usize;
                     // a distinct word per unit and register
                     let word = (v >> 25 & 1) << 8 | (v >> 16 & 0x7f);
-                    self.answer = if invalid { 0 } else { 1 << 16 | word };
+                    self.answer = if invalid || (self.invalid_clock && word & 0xff == 1) { 0 } else { 1 << 16 | word };
                 }
                 _ => {}
             }
