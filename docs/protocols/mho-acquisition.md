@@ -1782,6 +1782,19 @@ query could operate a relay. Only further relay-off lines are admissible until a
 a fresh session. Completion proves neither delivery nor electrical isolation. Both outputs need independent
 checks for transients and contact opening before use on a unit.
 
+**Sine arithmetic (host tests only, not yet verified on hardware).** The
+[carrier model](../../hal/src/mho/afg_sine.rs) takes a single continuous sine on G1 or G2. Its provisional
+frequency intervals are 0.02 Hz to 50 MHz and 0.002 Hz to 100 MHz. The caller supplies the tier. A positive
+request outside its interval stays stored with the nearest endpoint as the effective frequency. Neither
+interval qualifies a unit. The model calculates no output or relay controls.
+
+Divide the effective frequency in microhertz by a million and then by 250 million in binary64 before
+multiplying by 2^51 - 1 and truncating. Phase uses 16384 codes per turn, truncated from millidegrees.
+Phase leaves the table unchanged. For the 16384 samples of one period, round the angular step (one turn
+in radians divided by the count), each index times that step and each sine to binary32. Multiply the
+rounded sine by 32767 in binary64 and truncate toward zero. Each word holds the even signed sample in
+the low half and its odd neighbor in the high half.
+
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, a multiplier of the full scale: the unit's
   AC calibration coefficient for the amplitude, offset and frequency (`cal_ac_chan*.hex`), times its low- and
   high-frequency flatness factors (`cal_lfflat_chan*.hex`, `cal_hfflat_chan*.hex`; noise takes none), capped at
