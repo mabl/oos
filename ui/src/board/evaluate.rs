@@ -177,4 +177,5 @@ impl Context for Dho {
     }
 }
 
+#[cfg(test)]
 pub(crate) mod tests;
