@@ -49,7 +49,7 @@ impl Ui {
         let mut request = Holdoff::MIN;
         let (mut m, bad) = crate::store::parse_setup_with(text, |m, key, value| {
             if key != "holdoff" {
-                return crate::store::set(m, key, value);
+                return self.requests.setup_line(m, key, value);
             }
             request = Holdoff::parse(value).map_err(|error| match error {
                 HoldoffError::Malformed => "expected a number in seconds",

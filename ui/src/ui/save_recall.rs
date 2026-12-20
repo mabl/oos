@@ -169,11 +169,12 @@ impl Ui {
 
     /// Load the live session's setup at startup or on explicit recall.
     pub(crate) fn live_setup(&mut self, text: &str) -> (Model, Vec<String>) {
+        self.requests = Default::default();
         #[cfg(oos_board = "mho")]
         if self.own_holdoff_active() {
             return self.own_setup(text);
         }
-        crate::store::parse_setup_lenient(text)
+        crate::store::parse_setup_with(text, |m, k, v| self.requests.setup_line(m, k, v))
     }
 
     /// Loads setup<slot>.txt of the storage directory; the acquisition state (run / stop) stays as it is.

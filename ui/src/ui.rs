@@ -64,6 +64,7 @@ mod reflook;
 mod render;
 mod render_derived;
 mod render_marks;
+pub(crate) mod requests;
 mod save_recall;
 mod scpi_operations;
 mod scroll;
@@ -842,6 +843,7 @@ pub struct Ui {
     pub hdmi: windows::Hdmi,
     /// the start-up screen and the last start-up's result for About (startup.rs)
     start_up: startup::StartUp,
+    pub(crate) requests: requests::Requests,
     greeting: greeting::Greeting,
     /// signed updates (update.rs): running oos-update job, watcher notice
     upd: update::UpdateUi,

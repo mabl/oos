@@ -446,6 +446,7 @@ impl Ui {
         let mut fresh = Model::default();
         fresh.keep_session(&self.m);
         self.m = fresh;
+        self.wrote(super::requests::Field::all());
         #[cfg(oos_board = "mho")]
         self.default_own_holdoff();
         self.m.meas = meas;

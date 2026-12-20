@@ -69,6 +69,7 @@ pub fn set(m: &mut Model, k: &str, v: &str) -> Result<(), String> {
 }
 
 /// A setup file on top of the default set-up, with the lines it could not take (`oos_store::parse_setup_lenient`).
+#[cfg(test)]
 pub fn parse_setup_lenient(text: &str) -> (Model, Vec<String>) {
     #[cfg(oos_board = "mho")]
     return parse_setup_with(text, set);
@@ -92,18 +93,19 @@ pub fn setup_text(m: &Model) -> String {
     oos_store::setup_text(&safe)
 }
 
-#[cfg(oos_board = "mho")]
 fn setup_lines(
     text: &str,
     mut take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,
 ) -> (Model, Vec<(String, String)>) {
     oos_store::parse_setup_with(text, &Modules, |m, k, v| {
-        let dc50 = k.starts_with("ch") && k.ends_with(".coupling") && v.eq_ignore_ascii_case("Dc50");
+        let dc50 = cfg!(oos_board = "mho")
+            && k.starts_with("ch")
+            && k.ends_with(".coupling")
+            && v.eq_ignore_ascii_case("Dc50");
         take(m, k, if dc50 { "Dc" } else { v })
     })
 }
 
-#[cfg(oos_board = "mho")]
 pub fn parse_setup_with(
     text: &str,
     take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,

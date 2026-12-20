@@ -70,6 +70,7 @@ impl Ui {
             cal: Default::default(),
             hdmi: windows::Hdmi::default(),
             start_up: Default::default(),
+            requests: Default::default(),
             greeting: Default::default(),
             bode: Default::default(),
             workspace: workspace::Workspace::default(),
