@@ -73,4 +73,5 @@ fn pair(even: i16, odd: i16) -> u32 {
     u32::from(even as u16) | (u32::from(odd as u16) << 16)
 }
 
+mod level;
 mod tests;

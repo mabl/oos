@@ -1795,6 +1795,21 @@ in radians divided by the count), each index times that step and each sine to bi
 rounded sine by 32767 in binary64 and truncate toward zero. Each word holds the even signed sample in
 the low half and its odd neighbor in the high half.
 
+The [level calculation](../../hal/src/mho/afg_sine/level.rs) covers only 200 mVpp into high impedance,
+zero offset and phase, from 1 kHz through 200 kHz. Host tests supply synthetic operands for the same
+channel, with one AC interval, a low-frequency factor at 200 kHz (unity at zero frequency) and a linear
+offset correction. They assume the correct records have already been selected. Invert the line between
+the measured endpoints, then map the nominal interval linearly to 33000 through 95000. Multiply by the
+interpolated frequency factor and truncate before scaling to 65535. The nominal interval excludes its
+lower endpoint. The measured interval includes both endpoints. Check coverage before inversion so a
+rounding error in the inverse cannot decide whether the measurement covers the request. As a numerical
+precaution, the model requires each span to be at least 2^-20 of its upper endpoint. This limits the
+ratio of endpoint to span to about a million when subtracting nearly equal values in binary64.
+
+The model rejects coefficients above 100000 and offsets that would hold the PWM high continuously.
+It assumes the counter visits 0 through 4096 inclusive and the signal is high while the count is at
+or below the offset code. Code 4095 leaves one low tick. These checks establish no voltage accuracy.
+
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, a multiplier of the full scale: the unit's
   AC calibration coefficient for the amplitude, offset and frequency (`cal_ac_chan*.hex`), times its low- and
   high-frequency flatness factors (`cal_lfflat_chan*.hex`, `cal_hfflat_chan*.hex`; noise takes none), capped at
