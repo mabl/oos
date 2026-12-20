@@ -139,32 +139,33 @@ impl Ui {
             self.m.bode_amp = vpp.clamp(AMP_RANGE.0, AMP_RANGE.1);
             return;
         }
-        let m = &mut self.m;
+        use super::requests::Field;
         let v = v as f32;
         match it {
             Item::ChScale(c) => {
                 if v <= 0.0 {
                     return self.toast("The scale must be above 0");
                 }
-                let old = m.ch[c].volts_per_div();
-                let want = v / m.ch[c].probe;
-                (m.ch[c].vscale, m.ch[c].vfine) = Self::vscale_for(want, m.fine_v);
-                // around ground: the zero line keeps its place on the screen
-                if m.v_expand_gnd && old > 0.0 {
-                    m.ch[c].offset *= m.ch[c].volts_per_div() / old;
-                }
+                self.set_vertical_scale(c, v);
             }
-            Item::ChOffset(c) => m.ch[c].offset = v,
+            Item::ChOffset(c) => {
+                self.m.ch[c].offset = v;
+                self.wrote([Field::Offset(c)]);
+            }
             Item::HScale => {
                 if v <= 0.0 {
                     return self.toast("The scale must be above 0");
                 }
-                let old = m.time_per_div();
-                (m.tscale, m.tfine) = (nearest_step(&tscales(), v), 1.0);
-                m.keep_expand_point(old);
+                self.edit_time(|m| (m.tscale, m.tfine) = (nearest_step(&tscales(), v), 1.0));
             }
-            Item::HDelay => m.delay = v,
-            Item::TrigLevel => m.trig_level = v,
+            Item::HDelay => {
+                self.m.delay = v;
+                self.wrote([Field::Delay]);
+            }
+            Item::TrigLevel => {
+                self.m.trig_level = v;
+                self.wrote([Field::Level]);
+            }
             _ => return,
         }
         self.settings_changed();
@@ -226,6 +227,8 @@ mod tests {
         let mut u = opened(Item::ChOffset(0));
         press(&mut u, &["-", "1", ".", "5", "V"]);
         assert_eq!(u.m.ch[0].offset, -1.5);
+        u.m.ch[0].offset = 0.0;
+        assert_eq!(u.requested().ch[0].offset, -1.5);
 
         let mut u = opened(Item::HScale);
         press(&mut u, &["5", "\u{b5}s"]);

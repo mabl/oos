@@ -110,6 +110,9 @@ pub(super) struct Auto {
 pub struct AutoRun {
     id: u64,
     back: Box<Model>,
+    // Cancel and no signal restore the complete pre-search setup, including
+    // the requests that were held when the search began.
+    back_requests: requests::Requests,
     stage: Stage,
     records: u64,
     since: f64,
@@ -177,7 +180,8 @@ impl Ui {
         if self.src.is_hw() {
             self.auto_start();
         } else {
-            autoset(&mut self.m, &self.src);
+            let found = autoset(&mut self.m, &self.src);
+            self.commit_placement(&found, false);
             self.dirty_map = true;
             self.settings_changed();
             self.toast("Auto set-up");
@@ -236,6 +240,7 @@ impl Ui {
         self.auto.run = Some(AutoRun {
             id,
             back,
+            back_requests: self.requests.clone(),
             stamp,
             plan: Vec::new(),
             deep: false,
@@ -394,6 +399,7 @@ impl Ui {
         let c = self.m.trig_src;
         if let Some(sigma) = flat_noise(&self.record_volts(c)) {
             self.m.trig_nrej = 6.0 * sigma > 0.3 * self.m.ch[c].volts_per_div();
+            self.wrote([super::requests::Field::Reject]);
         }
     }
 
@@ -439,6 +445,7 @@ impl Ui {
         let Some(a) = self.auto.run.take() else { return };
         let _ = self.src.hw_levels(None);
         let mut back = *a.back;
+        self.requests = a.back_requests;
         back.keep_session(&self.m);
         self.m = back;
         self.m.run = RunState::Stop;
@@ -465,6 +472,7 @@ impl Ui {
         if found.is_empty() {
             // the stamp only counts up: records of the run must not pass as taken with the set-up restored
             let mut back = *a.back;
+            self.requests = a.back_requests;
             back.keep_session(&self.m);
             self.m = back;
             self.toast("Auto set-up: no signal found");
@@ -493,11 +501,31 @@ impl Ui {
                 self.m.tfine = 1.0;
                 self.toast("Auto set-up: no steady period");
             }
+            self.commit_placement(&found, true);
         }
         // the board holds the result before this step publishes it (`step_guards` held the search's setting)
         self.hold_to_board();
         self.dirty_map = true;
         self.mark_changed();
+    }
+
+    /// Only a completed placement is an edit. The staged search also selects
+    /// an analogue edge and supplies a time base even without a steady period.
+    fn commit_placement(&mut self, found: &[(usize, Stats, f64)], staged: bool) {
+        use super::requests::Field;
+        for &(c, _, _) in found {
+            self.wrote([Field::Enabled(c), Field::Coupling(c), Field::Scale(c), Field::Fine(c), Field::Offset(c)]);
+        }
+        if staged {
+            self.wrote([Field::Trigger, Field::Line, Field::Reference]);
+        }
+        if staged || found.iter().any(|f| f.2.is_finite() && f.2 > 0.0) {
+            self.wrote([Field::Time, Field::FineTime]);
+        }
+        if !found.is_empty() {
+            self.wrote([Field::Source, Field::Level, Field::Edge, Field::Sweep]);
+        }
+        self.wrote([Field::Delay]);
     }
 }
 
@@ -597,6 +625,47 @@ mod tests {
     }
 
     #[test]
+    fn immediate_auto_records_the_placement_over_a_previous_delay() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0.125;:AUT");
+        assert_eq!((ui.m.delay, ui.requested().delay), (0.0, 0.0));
+    }
+
+    #[test]
+    fn no_signal_and_cancel_restore_pre_search_requests_with_the_setup() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0.125");
+        let before = ui.requests.clone();
+        ui.auto_start();
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0.25");
+        let job = ui.auto.run.take().unwrap();
+        ui.auto_end(job);
+        assert_eq!(ui.requests, before);
+        assert_eq!(ui.m.delay, 0.125);
+        ui.auto_start();
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0.25");
+        assert_eq!((ui.m.delay, ui.requested().delay), (0.25, 0.25));
+        ui.auto_cancel("cancelled");
+        assert_eq!((ui.m.delay, ui.requested().delay), (0.125, 0.125));
+        assert_eq!(ui.requests, before);
+    }
+
+    #[test]
+    fn cancelling_a_search_keeps_requests_that_were_held_before_auto() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.delay = 1.0;
+        ui.wrote([crate::ui::requests::Field::Delay]);
+        ui.m.delay = 0.0;
+        let before = ui.requests.clone();
+        ui.auto_start();
+        assert!(ui.auto_running());
+        assert_eq!(ui.requests, before);
+        ui.auto_cancel("cancelled");
+        assert_eq!(ui.requests, before);
+        assert_eq!(ui.m.delay, 0.0);
+    }
+
+    #[test]
     fn reference_autoset_reuses_samples_and_recenters_a_record_away_from_zero() {
         let mut ui = Ui::new(Source::Demo { t: 0.0 });
         ui.m.ch.iter_mut().for_each(|ch| ch.on = false);
@@ -622,6 +691,7 @@ mod tests {
         ui.auto_end(AutoRun {
             id: 0,
             back,
+            back_requests: ui.requests.clone(),
             stage: Stage::Search(0),
             records: 0,
             since: 0.0,

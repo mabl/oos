@@ -249,11 +249,12 @@ impl Ui {
 
     /// A long press of a channel key: AC or DC coupling.
     fn toggle_ac_dc(&mut self, c: usize) {
-        let to = if self.m.ch[c].coupling == Coupling::Ac { Coupling::Dc } else { Coupling::Ac };
+        let to = if self.requested().ch[c].coupling == Coupling::Ac { Coupling::Dc } else { Coupling::Ac };
         if !board().couplings().contains(&to) {
             return self.toast(&format!("CH{}: no {} coupling on this scope", c + 1, to.name()));
         }
         self.m.ch[c].coupling = to;
+        self.wrote([super::requests::Field::Coupling(c)]);
         self.toast(&format!("CH{}: {} coupling", c + 1, to.name()));
         self.settings_changed();
     }
@@ -319,6 +320,9 @@ impl Ui {
                 if m.run == RunState::Run && (m.n_on() > 0 || m.la_on()) {
                     m.floor_live_tdiv();
                 }
+                if m.run == RunState::Run {
+                    self.wrote([super::requests::Field::Sweep]);
+                }
                 self.live_run_accepted();
                 #[cfg(oos_board = "mho")]
                 self.own_stop(true);
@@ -336,6 +340,7 @@ impl Ui {
                 if m.n_on() > 0 || m.la_on() {
                     m.floor_live_tdiv();
                 }
+                self.wrote([super::requests::Field::Sweep]);
                 self.live_run_accepted();
             }
             key::AUTO => {
@@ -406,6 +411,7 @@ impl Ui {
             if m.run == RunState::Run {
                 m.floor_live_tdiv();
             }
+            self.wrote([super::requests::Field::Enabled(c)]);
             self.open_menu(MenuId::Channel(c));
         } else if m.n_on() > 1 && m.active != c {
             // several channels on: the first press only selects the channel, so the knobs act on it; the
@@ -416,6 +422,7 @@ impl Ui {
             }
         } else if self.menu_open && self.menu == MenuId::Channel(c) {
             m.ch[c].on = false;
+            self.wrote([super::requests::Field::Enabled(c)]);
             self.menu_open = false;
             self.select_a_channel_that_is_on(c);
         } else {
@@ -529,6 +536,7 @@ impl Ui {
             0x90 => {
                 if push {
                     self.m.ch[c].offset = 0.0;
+                    self.wrote([super::requests::Field::Offset(c)]);
                     self.settings_changed();
                 } else {
                     self.adjust(Item::ChOffset(c), dir * acc);
@@ -550,6 +558,7 @@ impl Ui {
                         self.m.zdelay = self.m.delay;
                     } else {
                         self.m.delay = 0.0;
+                        self.wrote([super::requests::Field::Delay]);
                     }
                     self.settings_changed();
                 } else if self.m.zoom {
@@ -988,8 +997,9 @@ impl Ui {
         if self.fft_start_drag(drag) {
             return;
         }
+        let old = self.requested();
         let start_offset = match drag {
-            Drag::Offset(c) => self.m.ch[c].offset,
+            Drag::Offset(c) => old.ch[c].offset,
             Drag::RefOffset(i) => self.refs[i].as_ref().map_or(0.0, |reference| reference.offset),
             Drag::ZoomLeft | Drag::ZoomRight => tscales()[self.m.zscale],
             Drag::ZoomVertical => self.zoom_view.vcenter,
@@ -1017,7 +1027,10 @@ impl Ui {
             Drag::RefOffset(i) => self.select_workspace_source(WaveId::Ref(i)),
             _ => {}
         }
-        let start_level = if drag == Drag::Level2 { self.m.trig_level2 } else { self.m.trig_level };
+        let start_level = if drag == Drag::Level2 { old.trig_level2 } else { old.trig_level };
+        if drag == Drag::Delay && !self.m.zoom {
+            self.touch.start_delay = old.delay;
+        }
         let t = &mut self.touch;
         t.start_level = start_level;
         t.drag = drag;
@@ -1073,8 +1086,9 @@ impl Ui {
                 self.settings_changed();
             }
             Drag::Offset(c) => {
-                let vpd = self.m.ch[c].volts_per_div();
+                let vpd = self.requested().ch[c].volts_per_div();
                 self.m.ch[c].offset = t.start_offset - dy as f32 / ppy * vpd;
+                self.wrote([super::requests::Field::Offset(c)]);
                 self.settings_changed();
             }
             Drag::Delay => {
@@ -1083,7 +1097,8 @@ impl Ui {
                     self.m.zdelay = t.start_delay - dx as f32 / ppx * zt;
                     self.clamp_zoom();
                 } else {
-                    self.m.delay = t.start_delay - dx as f32 / ppx * self.m.time_per_div();
+                    self.m.delay = t.start_delay - dx as f32 / ppx * self.requested().time_per_div();
+                    self.wrote([super::requests::Field::Delay]);
                 }
                 self.settings_changed();
             }
@@ -1094,13 +1109,20 @@ impl Ui {
                 let ppy = self
                     .source_area(id)
                     .map_or(ppy, |area| area.h as f32 / VDIV * self.zoom_vertical_transform(area).0);
-                let level = t.start_level - dy as f32 / ppy * self.trigger_vpd(secondary);
+                let old = self.requested();
+                let vpd = match if secondary { old.trigger_wave2() } else { old.trigger_wave() } {
+                    WaveId::Ch(c) => old.ch[c].volts_per_div(),
+                    WaveId::Ref(_) => self.trigger_vpd(secondary),
+                };
+                let level = t.start_level - dy as f32 / ppy * vpd;
                 // a two-level type: the dragged line stops at the other one, as the knob does
-                let two = self.m.trig_type.two_level();
+                let two = old.trig_type.two_level();
                 if lower {
-                    self.m.trig_level2 = if two { level.min(self.m.trig_level) } else { level };
+                    self.m.trig_level2 = if two { level.min(old.trig_level) } else { level };
+                    self.wrote([super::requests::Field::Lower]);
                 } else {
-                    self.m.trig_level = if two { level.max(self.m.trig_level2) } else { level };
+                    self.m.trig_level = if two { level.max(old.trig_level2) } else { level };
+                    self.wrote([super::requests::Field::Level]);
                 }
                 self.settings_changed();
             }
@@ -1495,6 +1517,7 @@ impl Ui {
             if r.contains(x, y) {
                 if !self.m.ch[c].on {
                     self.m.ch[c].on = true;
+                    self.wrote([super::requests::Field::Enabled(c)]);
                     self.settings_changed();
                 } else if self.m.n_on() > 1 && self.m.active != c {
                     // as the channel key: with several channels on, the first tap only selects; the next opens the

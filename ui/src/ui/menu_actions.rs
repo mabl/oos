@@ -935,6 +935,7 @@ impl Ui {
             }
             Item::HZero => {
                 self.m.delay = 0.0;
+                self.wrote([super::requests::Field::Delay]);
                 self.settings_changed();
             }
             Item::AutoDeskew => self.auto_deskew(),

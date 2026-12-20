@@ -12,7 +12,7 @@ pub use oos_dsp::levels::{stats, Stats};
 
 /// Auto set-up: per channel find amplitude and frequency, choose V/div, offset, timebase and trigger.
 /// Live channels only. A shown reference uses `autoset_shown`.
-pub fn autoset(m: &mut Model, src: &Source) {
+pub fn autoset(m: &mut Model, src: &Source) -> Vec<(usize, Stats, f64)> {
     // pass 1: which channels carry a signal, their levels and periods
     let mut found: Vec<(usize, Stats, f64)> = Vec::new();
     for c in (0..NCH).filter(|&c| m.ch[c].on) {
@@ -32,6 +32,7 @@ pub fn autoset(m: &mut Model, src: &Source) {
         found.push((c, s, period));
     }
     place(m, &found);
+    found
 }
 
 /// Auto set-up of stored records. Each entry is one shown reference: its samples and its own sample interval.
