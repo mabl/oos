@@ -5,12 +5,33 @@ use super::*;
 use crate::mho::tpu::Slope;
 use session::transition::CarriedDifferences;
 
+mod matrix;
+
 fn shape(mask: u32, source: usize) -> AcquisitionShape {
     AcquisitionShape::from_mask(mask, AnalogChannel::from_index(source).unwrap()).unwrap()
 }
 
 fn inputs(shape: AcquisitionShape) -> [Option<Cal>; 4] {
-    let payload = vec![0; 0x790];
+    let mut payload = vec![0; 0x790];
+    for mode in 0..11 {
+        let base = 0x70 * mode;
+        for i in 0..16 {
+            payload[base + 2 * i] = (16 * mode + i) as u8;
+            if mode < 4 {
+                payload[base + 0x20 + 2 * i] = (16 * mode + i) as u8;
+                payload[0x4d0 + 0x40 * mode + 4 * i] = mode as u8;
+            }
+        }
+        if mode < 4 {
+            for i in 0..8 {
+                payload[base + 0x40 + 2 * i] = (8 * mode + i) as u8;
+            }
+            payload[base + 0x200] = (20 + mode) as u8;
+            payload[base + 0x204] = (30 + mode) as u8;
+        }
+    }
+    payload[0x50] = 17;
+    payload[0x52] = 18;
     let mode = match shape {
         AcquisitionShape::Single(ch) => ChannelAdc::Single(start::mode_fields(&payload, ch).unwrap()),
         AcquisitionShape::Pair(_) => {
