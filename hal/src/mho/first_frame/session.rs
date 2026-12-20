@@ -6,7 +6,7 @@
 use super::*;
 use crate::mho::{lock::Lock, tpu::Slope};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "sim"))]
 pub(super) mod transition;
 
 /// Differences from a fresh start in fields that the target leaves alone. Their effect on active
@@ -101,7 +101,7 @@ enum Power {
     BeforeSupplyRequest,
     CleanupRequired,
     /// A partial layout change must keep the supply cleanup obligation even if retirement is requested.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim"))]
     ShutdownRequired,
     HandedOver,
     ShutdownRequested,
@@ -411,7 +411,7 @@ impl Session {
     pub fn retire(&mut self, io: &mut impl Io) -> Result<&'static str, &'static str> {
         match self.power {
             Power::CleanupRequired => {}
-            #[cfg(test)]
+            #[cfg(any(test, feature = "sim"))]
             Power::ShutdownRequired => return Err("a partial layout change requires power-off"),
             Power::BeforeSupplyRequest => {
                 self.phase = Phase::Invalid;
@@ -456,7 +456,7 @@ impl Session {
     ) -> Result<String, String> {
         match self.power {
             Power::CleanupRequired => {}
-            #[cfg(test)]
+            #[cfg(any(test, feature = "sim"))]
             Power::ShutdownRequired => {}
             Power::BeforeSupplyRequest => return Ok("nothing was switched on".into()),
             Power::HandedOver => return Err("the board's cleanup was handed over".into()),

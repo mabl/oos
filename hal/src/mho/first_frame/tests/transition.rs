@@ -6,6 +6,8 @@ use crate::mho::tpu::Slope;
 
 mod matrix;
 
+impl SimulatedIo for Board {}
+
 fn shape(mask: u32, source: usize) -> AcquisitionShape {
     AcquisitionShape::from_mask(mask, AnalogChannel::from_index(source).unwrap()).unwrap()
 }

@@ -85,6 +85,8 @@ mod horizontal_apply;
 mod input;
 mod session;
 #[cfg(any(test, feature = "sim"))]
+pub use session::transition::SimulatedIo;
+#[cfg(any(test, feature = "sim"))]
 pub use session::CarriedDifferences;
 pub use session::{Armed, Configured, Session};
 mod shape;

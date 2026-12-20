@@ -1,25 +1,55 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Host tests only. Prepare a Normal layout on the stopped session, without arming it.
+//! Host simulations only. Prepare a Normal layout on the stopped session, without arming it.
 
 use super::*;
 use grouped::{checked_group_mode, GroupMode};
 
-impl Configured<'_> {
-    /// Settings and front ends are indexed by physical input. Only the waveform words use wire lanes.
-    /// The caller supplies the applied settings and the target layout's checked 1 MOhm calibration.
+/// Implemented only by host test buses.
+pub trait SimulatedIo: Io {}
+
+impl Session {
+    /// Reject a surviving readable indication. A low gate cannot prove the origin of a frame.
+    pub fn arm_simulated_layout(&mut self, io: &mut impl SimulatedIo) -> Result<(), &'static str> {
+        let view = self.view.ok_or("no current view")?;
+        let range = CaptureRange::new(view.cap, 0, std::num::NonZeroU32::MIN)?;
+        self.arm_inner(io, range, true).map_err(|_| "layout arm refused before dispatch")
+    }
+}
+
+impl<'a> Configured<'a> {
+    #[cfg(test)]
     pub(in crate::mho::first_frame) fn transition(
         self,
-        io: &mut impl Io,
-        (channels, limits): (usize, &crate::model::Limits),
-        (adc, afe): (&mut Shadows, &mut [AfeShadow; 4]),
+        io: &mut impl SimulatedIo,
+        unit: (usize, &crate::model::Limits),
+        shadows: (&mut Shadows, &mut [AfeShadow; 4]),
         applied: [Option<Settings>; 4],
         shape: AcquisitionShape,
         inputs: [Option<(&Cal, Settings)>; 4],
         view: View,
         trigger: Trigger,
     ) -> Result<(), String> {
+        self.prepare_simulated_layout(unit, shadows, applied, shape, inputs, view, trigger)?(io)
+    }
+
+    /// Settings and front ends are indexed by physical input. Only the waveform words use wire lanes.
+    /// The caller supplies the applied settings and the target layout's checked 1 MOhm calibration.
+    /// The returned operation holds the stopped session and both shadow sets until applied or dropped.
+    pub fn prepare_simulated_layout<'b, I: SimulatedIo>(
+        self,
+        (channels, limits): (usize, &crate::model::Limits),
+        (adc, afe): (&'b mut Shadows, &'b mut [AfeShadow; 4]),
+        applied: [Option<Settings>; 4],
+        shape: AcquisitionShape,
+        inputs: [Option<(&'b Cal, Settings)>; 4],
+        view: View,
+        trigger: Trigger,
+    ) -> Result<impl FnOnce(&mut I) -> Result<(), String> + 'b, String>
+    where
+        'a: 'b,
+    {
         let session = self.0;
         let old = session.scope;
         let Trigger::Edge { slope, filter } = trigger else { return Err("expected an edge trigger".into()) };
@@ -66,36 +96,38 @@ impl Configured<'_> {
             waves[lane] = Some((w, v.band));
         }
 
-        // From the first write an error leaves the hardware state unknown. Only cleanup may follow.
-        session.phase = Phase::Invalid;
-        session.power = Power::ShutdownRequired;
-        let mut q = Seq { io, r: Report::default(), s: Scope { shape, edge_filter: filter, ..old } };
-        for (_, ch) in shape.active() {
-            q.bracketed_for(ch, &ops[ch.index()])?;
-        }
-        for (_, ch) in shape.active().filter(|&(_, ch)| ch != shape.trigger()) {
-            let (a, b) = levels[ch.index()];
-            q.levels_for(ch, a, b);
-        }
-        let (a, b) = levels[shape.trigger().index()];
-        q.levels(a, b);
-        q.edge(slope);
-        q.edge_iir();
-        if replay {
-            match &master.adc {
-                ChannelAdc::Single(m) => start::apply_single_mode(q.io, adc, &mut q.s.fpga, m)?,
-                ChannelAdc::Pair(m) => start::apply_pair(q.io, adc, &mut q.s.fpga, m)?,
-                ChannelAdc::Quad(m) => start::apply_quad_mode(q.io, adc, &mut q.s.fpga, m)?,
-            };
-        }
-        q.configuration_lanes(&view, waves, (old.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT);
-        q.scu(settings.sweep, view.h.timebase_fs);
-        *afe = next;
-        session.scope = q.s;
-        session.view = Some(view);
-        session.edge_slope = slope;
-        session.phase = Phase::Configured;
-        session.power = Power::CleanupRequired;
-        Ok(())
+        Ok(move |io: &mut I| {
+            // From the first write an error leaves the hardware state unknown. Only cleanup may follow.
+            session.phase = Phase::Invalid;
+            session.power = Power::ShutdownRequired;
+            let mut q = Seq { io, r: Report::default(), s: Scope { shape, edge_filter: filter, ..old } };
+            for (_, ch) in shape.active() {
+                q.bracketed_for(ch, &ops[ch.index()])?;
+            }
+            for (_, ch) in shape.active().filter(|&(_, ch)| ch != shape.trigger()) {
+                let (a, b) = levels[ch.index()];
+                q.levels_for(ch, a, b);
+            }
+            let (a, b) = levels[shape.trigger().index()];
+            q.levels(a, b);
+            q.edge(slope);
+            q.edge_iir();
+            if replay {
+                match &master.adc {
+                    ChannelAdc::Single(m) => start::apply_single_mode(q.io, adc, &mut q.s.fpga, m)?,
+                    ChannelAdc::Pair(m) => start::apply_pair(q.io, adc, &mut q.s.fpga, m)?,
+                    ChannelAdc::Quad(m) => start::apply_quad_mode(q.io, adc, &mut q.s.fpga, m)?,
+                };
+            }
+            q.configuration_lanes(&view, waves, (old.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT);
+            q.scu(settings.sweep, view.h.timebase_fs);
+            *afe = next;
+            session.scope = q.s;
+            session.view = Some(view);
+            session.edge_slope = slope;
+            session.phase = Phase::Configured;
+            session.power = Power::CleanupRequired;
+            Ok(())
+        })
     }
 }
