@@ -7,12 +7,12 @@ use crate::mho::horizontal::{tx8, AggregateWords, FrameBytes};
 const PREFIX: usize = 16;
 
 pub(super) struct Raw {
-    prefix: [u8; PREFIX],
-    words: Vec<u16>,
+    pub(super) prefix: [u8; PREFIX],
+    pub(super) words: Vec<u16>,
 }
 
 pub(super) struct Display {
-    words: Vec<u16>,
+    pub(super) words: Vec<u16>,
 }
 
 impl Raw {
@@ -24,7 +24,7 @@ impl Raw {
         AggregateWords(u64::from(points)).framed_bytes().read_len(1)
     }
 
-    fn decode(points: u32, bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode(points: u32, bytes: &[u8]) -> Option<Self> {
         if bytes.len() != Self::size(points)? {
             return None;
         }
@@ -41,7 +41,7 @@ impl Display {
         FrameBytes(2 * u64::from(points)).read_len(1)
     }
 
-    fn decode(points: u32, bytes: &[u8]) -> Option<Self> {
+    pub(super) fn decode(points: u32, bytes: &[u8]) -> Option<Self> {
         if bytes.len() != Self::size(points)? {
             return None;
         }

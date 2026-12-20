@@ -1726,6 +1726,19 @@ none of it.
   | 1 ms | 1 MSa/s | 250 kSa/s | 1 µs | 10 µs |
   | 200 µs | 5 MSa/s | 1.25 MSa/s | 200 ns | 2 µs |
 
+  A host test models one owner from the pre-arm stop through restoration. It rejects a high gate before
+  arm and requires a high gate with the expected current and base indices after arm. These observations
+  can reject inconsistent state. They cannot establish sample freshness or completion of memory writes.
+  The owner reads indexed analog data, switches processing to logic, requests the last record and reads
+  raw then display data without another arm. It copies each result before reusing the buffer.
+
+  The model requires explicit permission to reuse the buffer and to restore the analog route after
+  the final stop. Neither an exact byte count nor a stop request establishes that DMA has finished.
+  A failed or ambiguous operation, cancellation, generation change or loss of the probe ends the attempt
+  without further operations or a result. A user STOP has the same effect even within the current
+  generation, including after the last restoration request. On a read failure the fake owner retains
+  its host buffer through a rejected retry. The host test supplies no hardware recovery procedure.
+
 - Mask test: 0x6110 = 0x00100000 for CH1, rule words in 0x6114 with bits 31:28 = 0xf; the frames tested and failed in
   0x6120 and 0x6128 (they follow the CPU's totals and clear on its reset). 0x610c, 0x4020 bit 15 and 0x4068
   not settled.

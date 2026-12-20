@@ -10,7 +10,9 @@ use crate::mho::{
 };
 use crate::model::Limits;
 
-#[derive(Debug, PartialEq, Eq)]
+mod transaction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RawGrid {
     words: u32,
     step_fs: i64,
@@ -18,12 +20,13 @@ struct RawGrid {
     first_fs: i64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DisplayGrid {
     bins: u32,
     width_fs: i64,
 }
 
+#[derive(Clone, Copy)]
 struct Normal {
     input: AnalogChannel,
     adc_hz: u64,
