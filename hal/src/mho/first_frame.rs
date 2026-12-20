@@ -831,8 +831,8 @@ pub mod spu {
     pub const PRE: u32 = 0x4050;
     pub const POST: u32 = 0x4054;
     pub const ALLOCATION: u32 = 0x10e0;
-    /// The processing windows: main's and the zoom view's lengths (the memory length + 1 + `MAIN_WINDOW_EXTRA` or
-    /// `ZOOM_WINDOW_EXTRA`, K = 0) and starts.
+    /// Processing lengths and starts. Each view adds its compression divisor and a fixed extra to the
+    /// native memory length. OOS has no LA contribution.
     pub const MAIN_WINDOW_LENGTH: u32 = 0x1100;
     pub const ZOOM_WINDOW_LENGTH: u32 = 0x1104;
     pub const MAIN_WINDOW_START: u32 = 0x1108;
@@ -1231,13 +1231,12 @@ impl<I: Io> Seq<'_, I> {
         self.w(spu::PRE, v.pre);
         self.w(spu::POST, v.post);
         self.w(spu::ALLOCATION, v.q);
-        // the horizontal words, first part: the windows of main and of the zoom view (a copy of main), K = 0
-        let main_len = v.memory_length + 1 + spu::MAIN_WINDOW_EXTRA;
-        let zoom_len = v.memory_length + 1 + spu::ZOOM_WINDOW_EXTRA;
-        self.w(spu::MAIN_WINDOW_LENGTH, main_len);
+        // Disabled zoom copies main's memory window and compression.
+        let length = v.memory_length + v.compression;
+        self.w(spu::MAIN_WINDOW_LENGTH, length + spu::MAIN_WINDOW_EXTRA);
         self.w(spu::MAIN_WINDOW_START, v.memory_start);
         self.average_window(v, spu::MAIN_AVERAGE_ALIGNMENT);
-        self.w(spu::ZOOM_WINDOW_LENGTH, zoom_len);
+        self.w(spu::ZOOM_WINDOW_LENGTH, length + spu::ZOOM_WINDOW_EXTRA);
         self.w(spu::ZOOM_WINDOW_START, v.memory_start);
         self.average_window(v, spu::ZOOM_AVERAGE_ALIGNMENT);
         self.configure_fir(v.processing);
@@ -4158,6 +4157,50 @@ mod tests {
     }
 
     #[test]
+    fn processing_lengths_include_the_divisor_while_sinc_and_playback_keep_their_counts() {
+        use Processing::{Average, Normal};
+        for mask in 1u32..=15 {
+            let first = AnalogChannel::from_index(mask.trailing_zeros() as usize).unwrap();
+            let shape = AcquisitionShape::from_mask(mask, first).unwrap();
+            // Depth, ms/div, mode, native length, divisor, transmitted points per lane, bytes per frame.
+            let cases = match shape.lane_mode() {
+                LaneMode::Single => &[(100_000_000, 20, Normal, 100_000_000, 100, 1_000_000, 2_000_016)][..],
+                LaneMode::Pair => &[
+                    (1_000_000, 2, Normal, 1_000_000, 1, 1_000_000, 4_000_016),
+                    (10_000_000, 5, Average(2), 6_250_000, 10, 625_000, 2_500_016),
+                    (25_000_000, 5, Average(2), 25_000_000, 25, 1_000_000, 4_000_016),
+                    (50_000_000, 10, Normal, 50_000_000, 50, 1_000_000, 4_000_016),
+                ],
+                LaneMode::Quad => &[(25_000_000, 5, Normal, 25_000_000, 50, 500_000, 4_000_016)],
+            };
+            for &(depth, ms, mode, native, c, points, bytes) in cases {
+                let h = Horizontal { depth, timebase_fs: ms * 1_000_000_000_000, delay_fs: 0 };
+                let v = shape.view(&h, mode, RateCells::STANDARD).unwrap();
+                assert_eq!((v.memory_length, v.compression, v.points), (native, c, points));
+                let mut scope = Scope { shape, ..Scope::default() };
+                let mut io = Board { stream: Some(vec![0; bytes]), ..Board::default() };
+                let waves = std::array::from_fn(|i| shape.physical_input(i).map(|_| (wpu(1.0), Band::Full)));
+                scope.with(&mut io, |s| s.configuration_lanes(&v, waves, 0));
+                let range = CaptureRange::new(v.cap, 0, NonZeroU32::MIN).unwrap();
+                scope.read(&mut io, range, v.points).unwrap();
+                assert_eq!(io.reads, [bytes]);
+                assert_eq!(writes_to(&io, 0x1100), [native + c + 720]);
+                assert_eq!(writes_to(&io, 0x1104), [native + c + 592]);
+                let compression = if c == 1 { 0x4000_0001 } else { 0xc000_0000 | c };
+                for offset in [0, 4] {
+                    assert_eq!(writes_to(&io, 0x1108 + offset), [(depth - native) / 2]);
+                    if mode == Average(2) {
+                        assert_eq!(writes_to(&io, 0x1110 + offset), [if native == depth { 0 } else { 0x0393_8430 }]);
+                    }
+                    assert_eq!(writes_to(&io, 0x1118 + offset), [native + 56]);
+                    assert_eq!(writes_to(&io, 0x1170 + offset), [compression]);
+                    assert_eq!(writes_to(&io, 0x11f0 + offset), [points]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_retained_page_replays_one_slot_with_exact_bytes_and_restores_the_view() {
         let mut io = Board::default();
         let mut scope = Scope { shape: test_shape(true, AnalogChannel::Ch4), ..Scope::default() };
@@ -4176,8 +4219,11 @@ mod tests {
         let frame = scope.read_retained(&mut io, &v, slot, tail + 1..tail + 3).unwrap();
         assert_eq!(frame.codes, [1, 59_999, 2, 59_998]);
         assert_eq!(io.reads, [48]);
-        assert_eq!(writes_to(&io, spu::MAIN_WINDOW_START), [tail, v.memory_start]);
-        assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [8, v.points]);
+        assert_eq!(writes_to(&io, spu::MAIN_WINDOW_LENGTH), [729, 6_250_730]);
+        assert!(writes_to(&io, spu::ZOOM_WINDOW_LENGTH).is_empty());
+        assert_eq!(writes_to(&io, spu::MAIN_WINDOW_START), [tail, 1_875_000]);
+        assert_eq!(writes_to(&io, spu::SINC_LENGTH_MAIN), [64, 6_250_056]);
+        assert_eq!(writes_to(&io, spu::TRANSMIT_MAIN), [8, 625_000]);
         assert_eq!(writes_to(&io, spu::COMPRESSION_MAIN), [0x4000_0001, 0xc000_000a]);
         assert_eq!(writes_to(&io, acq::scu::WINDOW[0]), [slot]);
         assert!(writes_to(&io, spu::FINE_DELAY_MAIN).is_empty());

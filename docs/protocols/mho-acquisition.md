@@ -522,8 +522,11 @@ trigger), composed for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisit
   28-bit factor goes in `0x1170`/`0x1174`; bit 31 is set for `c > 1`. The transfer has `L/c` points per lane on a
   nominal `dt * c` grid, with no further rounding or interpolation; the trigger is at `(-T0 - start x dt) / (dt x c)`
   of it, which is `(5 S - T) / (dt x c)` where the window is the screen.
-  `0x11f0`/`0x11f4` take that count rounded up to eight; the windows `0x1100`/`0x1104` take the **memory** length + 721 and + 593
-  (K = 0), their starts `0x1108`/`0x110c` its start, the Sinc input lengths its length + 56;
+  `0x11f0`/`0x11f4` take that count rounded up to eight. The processing lengths include the view's compression
+  divisor. OOS uses `L + c + 720` for main (`0x1100`) and `L + c + 592` for
+  disabled zoom (`0x1104`), which copies main's L and c. OOS has no retained LA settings and takes the LA
+  contribution as zero. The starts `0x1108`/`0x110c` take the memory start and the Sinc input lengths take
+  `L + 56`. The compressed lengths remain unverified on hardware;
 - the post-trigger points `ceil((D x dt + T0) / dt)` (a span of 0 taken as 1), the pre-trigger points the rest of D
   (at least 0), the post-fine delay `D x dt + T0 - post x dt`, which enters CH4's fine code `(7 dt + post-fine) / dt`
   (7 at a position of whole samples, 6 between two); the depth `0x10e4`, the allocation and frame cap from D, the

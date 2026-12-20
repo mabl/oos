@@ -36,7 +36,7 @@ fn aligned_window(depth: u32, lanes: u32, page: &Range<u32>) -> Result<Range<u32
 
 impl<I: Io> Seq<'_, I> {
     fn main_window(&mut self, start: u32, length: u32, points: u32, divisor: u32) {
-        self.w(spu::MAIN_WINDOW_LENGTH, length + 1 + spu::MAIN_WINDOW_EXTRA);
+        self.w(spu::MAIN_WINDOW_LENGTH, length + divisor + spu::MAIN_WINDOW_EXTRA);
         self.w(spu::MAIN_WINDOW_START, start);
         self.w(spu::SINC_LENGTH_MAIN, length + spu::SINC_INPUT_EXTRA);
         self.w(spu::COMPRESSION_MAIN, compression_word(divisor));
