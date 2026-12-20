@@ -38,6 +38,7 @@ impl Scpi {
             }
             return self.set_arg(ui, arg, parse_ch(arg), |ui, c| {
                 ui.m.ch[c].on = true;
+                ui.wrote([crate::ui::requests::Field::Enabled(c)]);
                 ui.set_meas_source(WaveId::Ch(c));
             });
         }

@@ -39,15 +39,50 @@ fn q(s: &mut Screen, line: &str) -> String {
 }
 
 #[test]
+fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() {
+    for (mask, source) in layouts() {
+        for split in [false, true] {
+            let out = HwShared::default();
+            let mut s = running(&out, mask, source, 200e-6, 10_000);
+            let n = source + 1;
+            let off = format!(":CHAN{n}:DISP OFF");
+            let level = ":TRIG:EDGE:LEV 999";
+            if split {
+                q(&mut s, &off);
+                s.ui.step(0.02);
+                q(&mut s, level);
+            } else {
+                q(&mut s, &format!("{level};{off}"));
+            }
+            let requested = s.ui.requested();
+            assert!(!requested.ch[source].on);
+            assert_eq!(requested.trig_level, 999.0);
+            assert!(s.ui.m.ch[source].on);
+            assert_ne!(s.ui.m.trig_level, 999.0);
+            q(&mut s, &format!(":CHAN{n}:DISP ON"));
+            assert!(s.ui.requested().ch[source].on);
+            assert_eq!(s.ui.requested().trig_level, 999.0);
+            if let Some(other) = (0..4).find(|c| mask & (1 << c) == 0) {
+                q(&mut s, &format!(":TRIG:EDGE:SOUR CHAN{}", other + 1));
+                assert_eq!(s.ui.requested().trig_src, other);
+                assert_eq!(s.ui.m.trig_src, source);
+            }
+        }
+    }
+}
+
+#[test]
 fn dc50_is_refused_before_the_first_step_and_on_inactive_inputs() {
     let out = HwShared::default();
     let check = |s: &mut Screen| {
         for n in 1..=4 {
             let alias = format!(":CHAN{n}:COUP AC;:SYST:SET ch0{n}.coupling=Dc50;:CHAN{n}:COUP?;:SYST:ERR?");
             assert!(q(s, &alias).starts_with("AC;-224,"));
+            assert_eq!(s.ui.requested().ch[n - 1].coupling, crate::model::Coupling::Ac);
             for command in [format!(":CHAN{n}:COUP DC50"), format!(":SYST:SET ch{n}.coupling=Dc50")] {
                 let line = format!(":CHAN{n}:COUP AC;{command};:CHAN{n}:COUP?;:SYST:ERR?");
                 assert_eq!(q(s, &line), "DC;0,\"No error\"");
+                assert_eq!(s.ui.requested().ch[n - 1].coupling, crate::model::Coupling::Dc);
                 assert!(crate::ui::testkit::toast_text(&s.ui).unwrap().contains("50 Ohm"));
             }
         }

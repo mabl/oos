@@ -434,6 +434,7 @@ impl Scpi {
                         }
                         Some(number) => {
                             *value = number;
+                            ui.wrote([if upper { Field::Level } else { Field::Lower }]);
                             ui.mark_changed();
                         }
                         None => self.push_err("-224,\"Invalid runt threshold\"".into()),
@@ -795,6 +796,7 @@ impl Scpi {
             if kw(n0, "RUN") {
                 m.run = RunState::Run;
                 m.run_sweep();
+                ui.wrote([Field::Sweep]);
                 return Some(None);
             }
             if kw(n0, "STOP") {
@@ -804,6 +806,7 @@ impl Scpi {
             if kw(n0, "SINGle") {
                 m.set_sweep(TrigMode::Single);
                 m.run = RunState::Run;
+                ui.wrote([Field::Sweep]);
                 return Some(None);
             }
         }
@@ -929,19 +932,13 @@ impl Scpi {
             ui.m.clamp_offsets();
             return Some(None);
         }
-        self.trigger_acquire_cmd(m, &ui.src, nodes, query, arg)
+        self.trigger_acquire_cmd(ui, nodes, query, arg)
     }
 
     /// `model_cmd` of the trigger, then of the acquisition (`acquire_cmd`): None when `nodes` is neither, else its
     /// answer.
-    fn trigger_acquire_cmd(
-        &mut self,
-        m: &mut Model,
-        src: &crate::wave::Source,
-        nodes: &[&str],
-        query: bool,
-        arg: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    fn trigger_acquire_cmd(&mut self, ui: &mut Ui, nodes: &[&str], query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+        let m = &mut ui.m;
         let n0 = nodes.first().copied().unwrap_or("");
         if kw(n0, "TRIGger") && nodes.len() == 3 && ["RS232", "SPI", "IIC"].iter().any(|b| kw(nodes[1], b)) {
             // `ser::trig` answers None for a value it does not take as for a key it does not know; every key it
@@ -954,7 +951,7 @@ impl Scpi {
         if kw(n0, "TRIGger") {
             let last = *nodes.last()?;
             if nodes.len() == 3 && kw(nodes[1], "PULSe") {
-                return self.pulse_cmd(m, last, query, arg);
+                return self.pulse_cmd(ui, last, query, arg);
             }
             if nodes.len() == 2 && kw(last, "STATus") {
                 let s = match (m.run, m.status) {
@@ -974,6 +971,7 @@ impl Scpi {
                 if !row.take(m, 0, arg) {
                     return self.refused(arg);
                 }
+                ui.wrote(Field::key(row.key));
                 return Some(None);
             }
             if nodes.len() == 3 && kw(nodes[1], "EDGE") {
@@ -997,6 +995,7 @@ impl Scpi {
                             None => return self.refused(arg),
                         },
                     }
+                    ui.wrote([Field::Source, Field::Line]);
                 } else if kw(last, "LEVel") {
                     if query {
                         return Some(t(&e(m.trig_level as f64)));
@@ -1005,6 +1004,7 @@ impl Scpi {
                         return self.refused(arg);
                     };
                     m.trig_level = v;
+                    ui.wrote([Field::Level]);
                 } else {
                     return None;
                 }
@@ -1012,16 +1012,18 @@ impl Scpi {
             }
             return None;
         }
-        self.acquire_cmd(m, src, nodes, query, arg)
+        self.acquire_cmd(ui, nodes, query, arg)
     }
 
-    fn pulse_cmd(&mut self, m: &mut Model, leaf: &str, query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+    fn pulse_cmd(&mut self, ui: &mut Ui, leaf: &str, query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+        let m = &mut ui.m;
         if kw(leaf, "LEVel") {
             if query {
                 return Some(t(&e(m.trig_level as f64)));
             }
             let Some(v) = num(arg) else { return self.refused(arg) };
             m.trig_level = v;
+            ui.wrote([Field::Level]);
         } else if kw(leaf, "POLarity") {
             if query {
                 return Some(t(if m.trig_pol == Pol::Pos { "POS" } else { "NEG" }));
@@ -1033,6 +1035,7 @@ impl Scpi {
             } else {
                 return self.refused(arg);
             };
+            ui.wrote([Field::Polarity]);
         } else if kw(leaf, "WHEN") {
             const CONDITIONS: [(WhenKind, &str, &str); 3] =
                 [(WhenKind::Gt, "GREater", "GRE"), (WhenKind::Lt, "LESS", "LESS"), (WhenKind::In, "GLESs", "GLES")];
@@ -1040,11 +1043,12 @@ impl Scpi {
                 return Some(t(CONDITIONS.iter().find(|c| c.0 == m.trig_when).map_or("OFF", |c| c.2)));
             }
             let Some(row) = CONDITIONS.iter().find(|c| kw(arg, c.1)) else { return self.refused(arg) };
-            if (m.trig_when == WhenKind::Lt) != (row.0 == WhenKind::Lt) {
+            if (ui.requested().trig_when == WhenKind::Lt) != (row.0 == WhenKind::Lt) {
                 // OOS's single-width menu always edits t1; keep both physical limits on a condition change.
-                std::mem::swap(&mut m.trig_t1, &mut m.trig_t2);
+                ui.edit_fields(&[Field::Width, Field::Width2], |m| std::mem::swap(&mut m.trig_t1, &mut m.trig_t2));
             }
-            m.trig_when = row.0;
+            ui.m.trig_when = row.0;
+            ui.wrote([Field::Condition]);
         } else {
             let less = m.trig_when == WhenKind::Lt;
             let bound = if kw(leaf, "WIDTh") {
@@ -1072,23 +1076,18 @@ impl Scpi {
             }
             let Some(v) = num(arg).filter(|v| (1e-9..=10.0).contains(v)) else { return self.refused(arg) };
             *bound = v;
+            let second = (kw(leaf, "WLOWer") && less) || (kw(leaf, "WUPPer") && !less);
+            ui.wrote([if second { Field::Width2 } else { Field::Width }]);
         }
         Some(None)
     }
 
     /// `model_cmd` of the acquisition: None when `nodes` is none of its commands, else its answer.
-    fn acquire_cmd(
-        &mut self,
-        m: &mut Model,
-        src: &crate::wave::Source,
-        nodes: &[&str],
-        query: bool,
-        arg: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    fn acquire_cmd(&mut self, ui: &mut Ui, nodes: &[&str], query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
-        // only the MHO's High res profile reads the source here
-        #[cfg(not(oos_board = "mho"))]
-        let _ = src;
+        let m = &mut ui.m;
+        #[cfg(oos_board = "mho")]
+        let src = &ui.src;
         // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the
         // own path (the demo, a replay). On the own path the profile is taken and stored in any mode and applies while
         // High res is in force (`board::mho::own_processing`): the stock application takes it only in High res, so
@@ -1107,6 +1106,7 @@ impl Scpi {
                 "8" => m.mho_hires_eight = true,
                 _ => return self.refused(arg),
             }
+            ui.wrote([Field::Profile]);
             return Some(None);
         }
         #[cfg(oos_board = "mho")]
@@ -1116,6 +1116,7 @@ impl Scpi {
                     Ok(n) if crate::board::mho::OWN_AVERAGES.contains(&n) => m.avg_count = n,
                     _ => return self.refused(arg),
                 }
+                ui.wrote([Field::Count]);
                 return Some(None);
             }
             if nodes.len() == 3 && kw(nodes[1], "AVERages") && kw(nodes[2], "HARDware") {
@@ -1123,6 +1124,7 @@ impl Scpi {
                     return self.refused("FPGA Average cannot be disabled on the MHO900 own path");
                 }
                 m.avg_hw = true;
+                ui.wrote([Field::Average]);
                 return Some(None);
             }
         }
@@ -1135,6 +1137,7 @@ impl Scpi {
             };
             let steps = crate::ui::SEGMENTS;
             m.segments = *steps.iter().min_by_key(|s| s.abs_diff(n)).unwrap_or(&0);
+            ui.wrote([Field::Segments]);
             return Some(None);
         }
         if kw(n0, "ACQuire") && nodes.len() == 2 && !query && kw(nodes[1], "MDEPth") {
@@ -1154,6 +1157,7 @@ impl Scpi {
                 Some(i) => m.mdepth = i,
                 None => return self.refused(arg),
             }
+            ui.wrote([Field::Depth]);
             return Some(None);
         }
         // the acquisition settings of the table (settings/acquisition.rs), where :CORes was, before :SEGMents,
@@ -1166,6 +1170,7 @@ impl Scpi {
                 if !row.take(m, 0, arg) {
                     return self.refused(arg);
                 }
+                ui.wrote(Field::key(row.key));
                 return Some(None);
             }
         }
@@ -1181,7 +1186,8 @@ impl Scpi {
                             return self.refused(arg);
                         };
                         n.min(crate::ui::SEG_HW_MAX)
-                    }
+                    };
+                    ui.wrote([Field::Segments]);
                 }
                 (Some(x), true) if kw(x, "INTerval") => return Some(t(&e(m.seg_ivl as f64))),
                 (Some(x), false) if kw(x, "INTerval") => match num(arg) {

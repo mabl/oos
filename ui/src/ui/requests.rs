@@ -87,7 +87,7 @@ fields! {
     Average avg_hw: bool = "avg_hw",
     Profile mho_hires_eight: bool = "mho_hires_eight",
     Segments segments: usize = "segments",
-    Logic la.on: bool = "la_on",
+    Logic la.on: bool = "la on",
     Time tscale: usize = "tdiv",
     FineTime tfine: f32 = "tfine",
     Depth mdepth: usize = "mdepth",
@@ -178,7 +178,21 @@ impl Ui {
 
     pub(crate) fn wrote(&mut self, fields: impl IntoIterator<Item = Field>) {
         if !self.record_mode() {
-            self.requests.edit(&self.m, fields);
+            let mut order = false;
+            self.requests.edit(
+                &self.m,
+                fields.into_iter().inspect(|field| {
+                    order |= matches!(field, Field::Trigger | Field::Level | Field::Lower);
+                }),
+            );
+            if order {
+                let mut next = self.requested();
+                if next.trig_type.two_level() && next.trig_level2 > next.trig_level {
+                    next.order_trigger_levels();
+                    self.requests.edit(&next, [Field::Lower]);
+                    self.m.trig_level2 = next.trig_level2;
+                }
+            }
         }
     }
 

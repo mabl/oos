@@ -26,6 +26,33 @@ impl Ui {
         (0..n_ch()).map(WaveId::Ch).chain((0..NREF).filter(|&i| self.refs[i].is_some()).map(WaveId::Ref)).collect()
     }
 
+    /// Source history follows requested volts. Keep the acquisition session and
+    /// every field the source choice did not write on the effective screen.
+    fn choose_primary(&mut self, id: WaveId) {
+        use super::requests::Field;
+        if self.record_mode() {
+            self.m.set_trigger_wave(id, false);
+            return;
+        }
+        let mut next = self.requested();
+        let (upper, lower) = next.restored_levels(id);
+        next.set_trigger_wave(id, false);
+        self.m.trig_kept = next.trig_kept;
+        self.m.trig_src = next.trig_src;
+        self.m.trig_ref = next.trig_ref;
+        self.m.trig_la = next.trig_la;
+        if upper {
+            self.m.trig_level = next.trig_level;
+        }
+        if lower {
+            self.m.trig_level2 = next.trig_level2;
+        }
+        let selectors = [Field::Source, Field::Reference, Field::Line];
+        let fields = selectors.into_iter().chain(upper.then_some(Field::Level)).chain(lower.then_some(Field::Lower));
+        self.wrote(fields);
+        self.m.order_trigger_levels();
+    }
+
     pub(crate) fn set_trigger_source(&mut self, id: WaveId, secondary: bool) -> bool {
         if matches!(id, WaveId::Ref(i) if i >= NREF || self.refs[i].is_none()) {
             return false;
@@ -52,7 +79,11 @@ impl Ui {
                 _ => {}
             }
         }
-        self.m.set_trigger_wave(id, secondary);
+        if secondary {
+            self.m.set_trigger_wave(id, true);
+        } else {
+            self.choose_primary(id);
+        }
         if !secondary && (primary_changed || previous_context != self.record_mode()) {
             // Choosing the acquisition source preserves the user's Run/Stop
             // intent. It never turns a stopped source choice into an acquisition.
@@ -96,6 +127,7 @@ impl Ui {
             self.relayout();
         }
         self.m.trig_la = Some(line);
+        self.wrote([super::requests::Field::Line]);
         true
     }
 
@@ -279,6 +311,23 @@ impl Ui {
 #[cfg(test)]
 mod acquisition_source_tests {
     use super::*;
+
+    #[test]
+    fn source_roundtrip_restores_requested_volts_before_the_next_step() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        for held in [false, true] {
+            scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:SOUR CHAN1;:TRIG:EDGE:LEV 3");
+            if held {
+                ui.m.trig_level = 1.0;
+                ui.m.trig_src = 1;
+            }
+            scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:SOUR CHAN2;:TRIG:EDGE:LEV 5;:TRIG:EDGE:SOUR CHAN1");
+            assert_eq!(ui.m.trig_level, 3.0);
+            assert_eq!(ui.requested().trig_level, 3.0);
+            ui.adjust(Item::TrigLevel, 1);
+            assert_eq!(ui.m.trig_level, 3.0 + ui.m.ch[0].volts_per_div() / 25.0);
+        }
+    }
     use std::sync::Arc;
     fn fixture(running: bool) -> Ui {
         let mut ui = Ui::new(Source::Demo { t: 0.0 });

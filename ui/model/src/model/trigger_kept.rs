@@ -51,6 +51,16 @@ fn type_index(t: TrigType) -> usize {
 }
 
 impl Model {
+    /// Which levels a primary source change will restore. A first visit inherits the
+    /// current level and does not supply a missing setup field.
+    pub fn restored_levels(&self, source: WaveId) -> (bool, bool) {
+        let WaveId::Ch(c) = source else { return (false, false) };
+        if self.trigger_wave() == source || c >= NCH {
+            return (false, false);
+        }
+        (self.trig_kept.levels[c].is_some(), self.trig_type.two_level() && self.trig_kept.lower[c].is_some())
+    }
+
     fn type_values(&self) -> TypeValues {
         TypeValues {
             slope: self.slope,

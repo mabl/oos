@@ -156,6 +156,7 @@ impl Ui {
             }
             self.dirty_map = true;
         }
+        self.wrote([super::requests::Field::Trigger]);
     }
 
     fn switch_trig_type(&mut self, t: TrigType) {
