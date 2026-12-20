@@ -1720,6 +1720,32 @@ waveform memory from 0x200000, its relays `:AFG:RELAY:CH2:...` on the same micro
 0.307 V. Both together, generator 1 a 1 kHz square into CH1 and generator 2 a 2.5 kHz sine of 0.6 Vpp into CH2: 1.037
 Vpp 999.9995 Hz and 0.615 Vpp 2.4998 kHz; generator 2 off left generator 1 unchanged (1.036 Vpp).
 
+**Relay-off requests (host tests only).** OOS leaves the generator controller alone. An output connected before
+boot may stay connected. Neither a processor restart nor an FPGA reload establishes the relay state.
+
+The tests in `hal/src/mho/afg_off/` model part of application 00.01.06. Each recognised command adds an ID
+to a ten-entry queue if space remains. Each LF runs at most one ID, the oldest, with the last unit's arguments
+from the line just completed. Even an empty line can dispatch stale work with unpredictable arguments. A partial
+line survives silence. The fake accepts full relay state headers and decimal pairs. It models the ordinary
+rejection of a missing second argument when a partial command merges with the first line. It omits interrupt
+effects on that argument and represents other handlers only by their effects on progress.
+
+`hal/src/mho/afg_off.rs` allows 12 s of silence for outstanding work, then sends 16 bursts to the fake, alternating
+`:AFG:RELay:CH1:STATe 0,0` and `:AFG:RELay:CH2:STATe 0,0` with one LF each and at least 200 ms between starts.
+It ignores input. The timing assumes handlers block for at most 380 ms (up to 29 blocks during the initial
+drain). The controller clock and this bound are **unverified on hardware**. With intact lines after the first,
+the controller executes the requests from lines 2 and 3 by the time it processes lines 11 and 12 respectively.
+The last burst can start 3.0 s after the first. Ten blocking handlers can delay processing lines 11 and 12
+until 3.8 s even when every burst fits in the receive ring. The sender can return with both drives unknown.
+
+The low-drive result requires exclusive access, a running application and continued processing through the
+sequence. It excludes queued or partial restart, power-on and update requests, and handlers that can hang on
+the first line or on unmatched input. Stale work can cause transient closes. Corruption in the last three lines
+can leave a drive high. After processing, up to nine relay IDs can remain queued without arguments. Even a
+query could operate a relay. Only further relay-off lines are admissible until an independent check establishes
+a fresh session. Completion proves neither delivery nor electrical isolation. Both outputs need independent
+checks for transients and contact opening before use on a unit.
+
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, a multiplier of the full scale: the unit's
   AC calibration coefficient for the amplitude, offset and frequency (`cal_ac_chan*.hex`), times its low- and
   high-frequency flatness factors (`cal_lfflat_chan*.hex`, `cal_hfflat_chan*.hex`; noise takes none), capped at

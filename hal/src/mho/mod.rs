@@ -12,6 +12,8 @@
 pub mod acq;
 pub mod adc_start;
 pub mod afe_init;
+#[cfg(test)]
+mod afg_off;
 /// The register window and the read-out stream: the same XDMA devices and access as on the DHO800/DHO900
 /// (`acq::BAR_DEVICE`, `acq::C2H_DEVICE`), mapped to `acq::WINDOW_USED`.
 pub mod bus {
