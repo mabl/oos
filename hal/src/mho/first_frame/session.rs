@@ -9,6 +9,57 @@ use crate::mho::{lock::Lock, tpu::Slope};
 #[cfg(test)]
 pub(super) mod transition;
 
+/// Differences from a fresh start in fields that the target leaves alone. Their effect on active
+/// samples is unknown. Matching these fields establishes neither settling nor first-frame freshness.
+#[cfg(any(test, feature = "sim"))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CarriedDifferences {
+    pub delay_low: bool,
+    pub delay_second: bool,
+    pub omitted_gain: bool,
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl CarriedDifferences {
+    pub fn between(old: Scope, target: AcquisitionShape) -> Self {
+        let gain = old.fpga.s105c.to_le_bytes();
+        Self {
+            delay_low: target.lanes() == 1 && old.s1080 & 0xffff != 0,
+            delay_second: target.lanes() < 4 && old.s1084 != 0,
+            omitted_gain: target.lanes() == 4 && (0..4).any(|i| target.mask() & (1 << i) == 0 && gain[i] != 0x55),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "sim"))]
+impl Session {
+    /// Check both record geometries without consuming the session or granting write access.
+    pub fn check_layout(
+        &self,
+        channels: usize,
+        limits: &crate::model::Limits,
+        shape: AcquisitionShape,
+        view: View,
+    ) -> Result<(), String> {
+        // Bit 4 survives a return to a lower rate. A pending edge restore can still have Pulse on the board.
+        if self.trigger_load.is_some() || self.stray_dirty || self.scope.fpga.adjust & 0x110 != 0 {
+            return Err("pending trigger or high-rate correction state".into());
+        }
+        for (layout, v) in [(self.scope.shape, self.view.ok_or("no current view")?), (shape, view)] {
+            crate::mho::start_inputs::fitted(layout, channels)?;
+            let rate = limits.srate(layout.lanes() as usize);
+            if v.rate > RATE_MAX
+                || !rate.is_finite()
+                || v.rate as f64 > rate
+                || layout.view_within(&v.h, Processing::Normal, RateCells::STANDARD, layout.depth_ceiling(limits))? != v
+            {
+                return Err("expected a Normal view within the layout's rate and depth limits".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<I: Io> Seq<'_, I> {
     pub(super) fn prepare_capture(
         &mut self,

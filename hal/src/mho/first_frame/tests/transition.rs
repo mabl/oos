@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::mho::tpu::Slope;
-use session::transition::CarriedDifferences;
 
 mod matrix;
 

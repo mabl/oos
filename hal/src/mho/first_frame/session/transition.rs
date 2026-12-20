@@ -4,28 +4,7 @@
 //! Host tests only. Prepare a Normal layout on the stopped session, without arming it.
 
 use super::*;
-use crate::mho::start_inputs::fitted;
 use grouped::{checked_group_mode, GroupMode};
-
-/// Differences from a fresh start in fields that the target leaves alone. Their effect on active
-/// samples is unknown. Matching these fields establishes neither settling nor first-frame freshness.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::mho::first_frame) struct CarriedDifferences {
-    pub delay_low: bool,
-    pub delay_second: bool,
-    pub omitted_gain: bool,
-}
-
-impl CarriedDifferences {
-    pub(in crate::mho::first_frame) fn between(old: Scope, target: AcquisitionShape) -> Self {
-        let gain = old.fpga.s105c.to_le_bytes();
-        Self {
-            delay_low: target.lanes() == 1 && old.s1080 & 0xffff != 0,
-            delay_second: target.lanes() < 4 && old.s1084 != 0,
-            omitted_gain: target.lanes() == 4 && (0..4).any(|i| target.mask() & (1 << i) == 0 && gain[i] != 0x55),
-        }
-    }
-}
 
 impl Configured<'_> {
     /// Settings and front ends are indexed by physical input. Only the waveform words use wire lanes.
@@ -44,21 +23,7 @@ impl Configured<'_> {
         let session = self.0;
         let old = session.scope;
         let Trigger::Edge { slope, filter } = trigger else { return Err("expected an edge trigger".into()) };
-        // Bit 4 survives a return to a lower rate. A pending edge restore can still have Pulse on the board.
-        if session.trigger_load.is_some() || session.stray_dirty || old.fpga.adjust & 0x110 != 0 {
-            return Err("pending trigger or high-rate correction state".into());
-        }
-        for (layout, v) in [(old.shape, session.view.ok_or("no current view")?), (shape, view)] {
-            fitted(layout, channels)?;
-            let rate = limits.srate(layout.lanes() as usize);
-            if v.rate > RATE_MAX
-                || !rate.is_finite()
-                || v.rate as f64 > rate
-                || layout.view_within(&v.h, Processing::Normal, RateCells::STANDARD, layout.depth_ceiling(limits))? != v
-            {
-                return Err("expected a Normal view within the layout's rate and depth limits".into());
-            }
-        }
+        session.check_layout(channels, limits, shape, view)?;
         for i in 0..4 {
             if applied[i].is_some() != (old.mask() & (1 << i) != 0)
                 || inputs[i].is_some() != (shape.mask() & (1 << i) != 0)
