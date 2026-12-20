@@ -140,6 +140,8 @@ impl Ui {
             Item::TrigLevel => Field::Level,
             Item::TrigLevel2 => Field::Lower,
             Item::HDelay => Field::Delay,
+            Item::ZScale => Field::Zoom,
+            Item::ZDelay => Field::ZoomDelay,
             _ => return None,
         })
     }

@@ -95,11 +95,8 @@ impl Scpi {
                 return None;
             };
             let scales = tscales();
-            let mut i = nearest(&scales, v);
-            if i > ui.m.tscale {
-                i = ui.m.tscale;
-            }
-            ui.m.zscale = i;
+            ui.m.zscale = nearest(&scales, v);
+            ui.wrote([Field::Zoom]);
             ui.zoom_clamp();
             ui.mark_changed();
             return None;
@@ -113,6 +110,7 @@ impl Scpi {
                 return None;
             };
             ui.m.zdelay = v;
+            ui.wrote([Field::ZoomDelay]);
             ui.zoom_clamp();
             ui.mark_changed();
             return None;

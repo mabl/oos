@@ -589,18 +589,21 @@ impl Ui {
 
     pub(super) fn main_horizontal_step(&mut self, direction: i32, fraction: f32) {
         let divisions = (fraction as f64 - 0.5) * HDIV as f64;
-        let anchor = self.m.delay as f64 + divisions * self.m.time_per_div() as f64;
+        let old = self.requested();
+        let anchor = old.delay as f64 + divisions * old.time_per_div() as f64;
         self.adjust(Item::HScale, direction);
         self.m.delay = (anchor - divisions * self.m.time_per_div() as f64) as f32;
+        self.wrote([super::requests::Field::Delay]);
         self.clamp_zoom();
     }
 
     pub(super) fn zoom_horizontal_step(&mut self, direction: i32, _area: Rect, fraction: f32) {
         let divisions = (fraction as f64 - 0.5) * HDIV as f64;
-        let anchor = self.m.zdelay as f64 + divisions * tscales()[self.m.zscale] as f64;
-        self.m.zscale = (self.m.zscale as i64 + direction as i64).clamp(0, (tscales().len() - 1) as i64) as usize;
-        self.m.zscale = self.m.zscale.min(self.m.tscale);
+        let old = self.requested();
+        let anchor = old.zdelay as f64 + divisions * tscales()[old.zscale] as f64;
+        self.m.zscale = step_index(old.zscale, tscales().len(), direction);
         self.m.zdelay = (anchor - divisions * tscales()[self.m.zscale] as f64) as f32;
+        self.wrote([super::requests::Field::Zoom, super::requests::Field::ZoomDelay]);
         self.clamp_zoom();
         self.settings_changed();
     }
@@ -676,13 +679,18 @@ impl Ui {
                 }
             }
         } else if detail {
-            self.m.zdelay -= steps as f32 * tscales()[self.m.zscale] * 0.5;
+            let old = self.requested();
+            self.m.zdelay = old.zdelay - steps as f32 * tscales()[old.zscale] * 0.5;
+            self.wrote([super::requests::Field::ZoomDelay]);
             self.clamp_zoom();
         } else {
-            let shift = steps as f32 * self.m.time_per_div() * 0.5;
-            self.m.delay -= shift;
+            let old = self.requested();
+            let shift = steps as f32 * old.time_per_div() * 0.5;
+            self.m.delay = old.delay - shift;
+            self.wrote([super::requests::Field::Delay]);
             if self.m.zoom {
-                self.m.zdelay -= shift;
+                self.m.zdelay = old.zdelay - shift;
+                self.wrote([super::requests::Field::ZoomDelay]);
                 self.clamp_zoom();
             }
         }
@@ -785,6 +793,7 @@ impl Ui {
             self.zoom_view.saved = Some((self.m.tscale, self.m.tfine, self.m.delay));
             self.m.zscale = self.m.tscale.saturating_sub(3);
             self.m.zdelay = self.m.delay;
+            self.wrote([super::requests::Field::Zoom, super::requests::Field::ZoomDelay]);
             self.zoom_view.vfactor = 1.0;
             self.zoom_view.vcenter = 0.0;
         } else {
@@ -863,6 +872,7 @@ impl Ui {
         }
         self.m.zscale = self.m.tscale;
         self.m.zdelay = self.m.delay;
+        self.wrote([super::requests::Field::Zoom, super::requests::Field::ZoomDelay]);
         self.zoom_view.vfactor = 1.0;
         self.zoom_view.vcenter = 0.0;
         self.zoom_box.arm = false;

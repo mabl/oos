@@ -556,6 +556,7 @@ impl Ui {
                 if push {
                     if self.m.zoom {
                         self.m.zdelay = self.m.delay;
+                        self.wrote([super::requests::Field::ZoomDelay]);
                     } else {
                         self.m.delay = 0.0;
                         self.wrote([super::requests::Field::Delay]);
@@ -805,8 +806,8 @@ impl Ui {
     /// A press: the touch state starts, and what the finger is on picks the drag it may become.
     fn touch_down(&mut self, x: i32, y: i32, hits: PressHits) {
         let PressHits { in_plot, zmap, grip } = hits;
+        let sd = if self.m.zoom { self.requested_zoom().1 } else { self.m.delay };
         let t = &mut self.touch;
-        let sd = if self.m.zoom { self.m.zdelay } else { self.m.delay };
         *t = TouchState {
             down: true,
             x0: x,
@@ -1001,14 +1002,21 @@ impl Ui {
         let start_offset = match drag {
             Drag::Offset(c) => old.ch[c].offset,
             Drag::RefOffset(i) => self.refs[i].as_ref().map_or(0.0, |reference| reference.offset),
-            Drag::ZoomLeft | Drag::ZoomRight => tscales()[self.m.zscale],
+            // A held handle needs the requested starting span. Otherwise keep
+            // the usual mapping from the finger's position to overview time.
+            Drag::ZoomLeft | Drag::ZoomRight
+                if (old.zscale, old.zdelay, old.delay, old.time_per_div())
+                    != (self.m.zscale, self.m.zdelay, self.m.delay, self.m.time_per_div()) =>
+            {
+                tscales()[old.zscale] * HDIV
+            }
             Drag::ZoomVertical => self.zoom_view.vcenter,
             Drag::Bus => self.m.bus.pos,
             _ => 0.0,
         };
         let start_cur = match drag {
-            Drag::ZoomLeft => self.m.zdelay + tscales()[self.m.zscale] * HDIV * 0.5,
-            Drag::ZoomRight => self.m.zdelay - tscales()[self.m.zscale] * HDIV * 0.5,
+            Drag::ZoomLeft => old.zdelay + tscales()[old.zscale] * HDIV * 0.5,
+            Drag::ZoomRight => old.zdelay - tscales()[old.zscale] * HDIV * 0.5,
             Drag::CursorA => self.m.cur_a,
             Drag::CursorB => self.m.cur_b,
             Drag::CursorC => self.m.cur_c,
@@ -1028,8 +1036,8 @@ impl Ui {
             _ => {}
         }
         let start_level = if drag == Drag::Level2 { old.trig_level2 } else { old.trig_level };
-        if drag == Drag::Delay && !self.m.zoom {
-            self.touch.start_delay = old.delay;
+        if matches!(drag, Drag::Delay | Drag::Overview) {
+            self.touch.start_delay = if self.m.zoom { old.zdelay } else { old.delay };
         }
         let t = &mut self.touch;
         t.start_level = start_level;
@@ -1064,40 +1072,51 @@ impl Ui {
             }
             Drag::Overview => {
                 let overview = Self::split_zoom(self.plot.grid).0;
-                self.m.zdelay = t.start_delay + dx as f32 / (overview.w as f32 / HDIV) * self.m.time_per_div();
+                self.m.zdelay = t.start_delay + dx as f32 / (overview.w as f32 / HDIV) * self.requested_time();
+                self.wrote([super::requests::Field::ZoomDelay]);
                 self.clamp_zoom();
                 self.settings_changed();
             }
             Drag::ZoomLeft | Drag::ZoomRight => {
                 let overview = Self::split_zoom(self.plot.grid).0;
-                let time = self.m.delay
-                    + (x - overview.x - overview.w / 2) as f32 / (overview.w as f32 / HDIV) * self.m.time_per_div();
-                let span = if t.drag == Drag::ZoomLeft { t.start_cur - time } else { time - t.start_cur };
+                let span = if t.start_offset > 0.0 {
+                    let delta = dx as f32 / (overview.w as f32 / HDIV) * self.requested_time();
+                    t.start_offset + if t.drag == Drag::ZoomLeft { -delta } else { delta }
+                } else {
+                    let time = self.m.delay
+                        + (x - overview.x - overview.w / 2) as f32 / (overview.w as f32 / HDIV) * self.m.time_per_div();
+                    if t.drag == Drag::ZoomLeft {
+                        t.start_cur - time
+                    } else {
+                        time - t.start_cur
+                    }
+                };
                 let wanted = (span / HDIV).max(tscales()[0]);
                 self.m.zscale = tscales()
                     .iter()
                     .enumerate()
                     .min_by(|a, b| (a.1 - wanted).abs().total_cmp(&(b.1 - wanted).abs()))
-                    .map_or(0, |(i, _)| i)
-                    .min(self.m.tscale);
+                    .map_or(0, |(i, _)| i);
                 let half = tscales()[self.m.zscale] * HDIV * 0.5;
                 self.m.zdelay = if t.drag == Drag::ZoomLeft { t.start_cur - half } else { t.start_cur + half };
+                self.wrote([super::requests::Field::Zoom, super::requests::Field::ZoomDelay]);
                 self.clamp_zoom();
                 self.settings_changed();
             }
             Drag::Offset(c) => {
-                let vpd = self.requested().ch[c].volts_per_div();
+                let vpd = self.requested_vpd(c);
                 self.m.ch[c].offset = t.start_offset - dy as f32 / ppy * vpd;
                 self.wrote([super::requests::Field::Offset(c)]);
                 self.settings_changed();
             }
             Drag::Delay => {
                 if self.m.zoom {
-                    let zt = tscales()[self.m.zscale];
+                    let zt = tscales()[self.requested_zoom().0];
                     self.m.zdelay = t.start_delay - dx as f32 / ppx * zt;
+                    self.wrote([super::requests::Field::ZoomDelay]);
                     self.clamp_zoom();
                 } else {
-                    self.m.delay = t.start_delay - dx as f32 / ppx * self.requested().time_per_div();
+                    self.m.delay = t.start_delay - dx as f32 / ppx * self.requested_time();
                     self.wrote([super::requests::Field::Delay]);
                 }
                 self.settings_changed();
@@ -1254,6 +1273,7 @@ impl Ui {
         }
         self.m.zscale = z;
         self.m.zdelay = (t0 + t1) * 0.5;
+        self.wrote([super::requests::Field::Zoom, super::requests::Field::ZoomDelay]);
         self.m.zoom = true;
         self.zoom_view.vfactor = next_factor;
         self.zoom_view.vcenter = next_center;
@@ -1597,6 +1617,49 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::testkit::demo_ui;
+
+    #[test]
+    fn held_zoom_pan_starts_in_requested_coordinates() {
+        check_zoom_drag(Drag::Overview);
+    }
+
+    #[test]
+    fn held_zoom_pan_edges_keep_the_requested_span() {
+        check_zoom_drag(Drag::ZoomLeft);
+        check_zoom_drag(Drag::ZoomRight);
+    }
+
+    fn check_zoom_drag(drag: Drag) {
+        use crate::ui::requests::Field;
+        for held in [false, true] {
+            let mut ui = demo_ui();
+            ui.m.zoom = true;
+            ui.m.tscale = 10;
+            ui.m.tfine = 1.0;
+            ui.m.zscale = 8;
+            ui.m.zdelay = tscales()[10];
+            ui.wrote([Field::Time, Field::Zoom, Field::ZoomDelay]);
+            if held {
+                ui.m.tscale = 5;
+                ui.m.zscale = 5;
+                ui.m.zdelay = 0.0;
+            }
+            ui.plot.grid.w = 800;
+            let overview = Ui::split_zoom(ui.plot.grid).0;
+            let side = if drag == Drag::ZoomLeft { -1.0 } else { 1.0 };
+            let edge = ui.m.zdelay + side * tscales()[ui.m.zscale] * HDIV * 0.5;
+            let x = overview.x + overview.w / 2 + (edge / ui.m.time_per_div() * 800.0 / HDIV).round() as i32;
+            ui.touch_down(x, 10, PressHits { in_plot: true, zmap: None, grip: None });
+            ui.touch_start_drag(drag);
+            let dx = if drag == Drag::Overview { 50 } else { 0 };
+            ui.touch_drag_to(x + dx, 10);
+            let requested = ui.requested();
+            assert_eq!(requested.zscale, 8);
+            let shift = dx as f32 * HDIV / 800.0 * tscales()[10];
+            assert!((requested.zdelay - (tscales()[10] + shift)).abs() < tscales()[0]);
+            assert!(ui.m.zscale <= ui.m.tscale);
+        }
+    }
 
     // Break it catches: a report packing the picture of the step before (the menu still open, the address still in the
     // top bar), because the GPU kept the frame of its step and handed it back one step later

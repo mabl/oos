@@ -338,9 +338,11 @@ impl Ui {
                 }
             }
             self.m.zdelay = t as f32;
+            self.wrote([super::requests::Field::ZoomDelay]);
             self.clamp_zoom();
         } else {
             self.m.delay = t as f32;
+            self.wrote([super::requests::Field::Delay]);
         }
         if self.m.trig_ref.is_some() {
             self.refresh_stopped_reference();

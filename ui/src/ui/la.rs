@@ -232,7 +232,8 @@ impl Ui {
             Item::TrigSrc if self.m.trig_la_ok() => {
                 // channels first, then D0..D15
                 let n = n_ch();
-                let i = self.m.trig_line().map_or(self.m.trig_src, |l| n + l as usize) as i32;
+                let old = self.requested();
+                let i = old.trig_line().map_or(old.trig_src, |l| n + l as usize) as i32;
                 self.la_trig_select((i + d).rem_euclid((n + 16) as i32) as usize);
                 return true;
             }
@@ -297,8 +298,12 @@ impl Ui {
             return false;
         }
         let k = self.la_options(it).and_then(|o| o.iter().position(|o| o == want));
-        if let Some(k) = k.filter(|_| self.value(it) != want) {
-            self.la_trig_select(k);
+        if let Some(k) = k {
+            if self.value(it) == want {
+                self.pick_displayed(it);
+            } else {
+                self.la_trig_select(k);
+            }
         }
         true
     }
@@ -310,9 +315,11 @@ impl Ui {
         }
         if !self.m.la.on {
             self.m.la.on = true;
+            self.wrote([super::requests::Field::Logic]);
             self.open_menu(MenuId::La);
         } else if self.menu_open && matches!(self.menu_root(), MenuId::La | MenuId::LaLines) {
             self.m.la.on = false;
+            self.wrote([super::requests::Field::Logic]);
             self.close_menu();
         } else {
             self.open_menu(MenuId::La);
@@ -823,6 +830,10 @@ mod remote_tests {
         assert_eq!(s(q(&mut ui, ":LA:STAT?")), "0");
         q(&mut ui, ":LA:STAT ON");
         assert!(ui.m.la.on);
+        ui.m.la.on = false;
+        assert!(ui.requested().la.on);
+        q(&mut ui, ":LA:STAT ON");
+        assert!(ui.m.la.on);
         q(&mut ui, ":LA:DIG3:DISP OFF");
         assert_eq!((ui.m.la.show >> 3 & 1, s(q(&mut ui, ":LA:DIGital3:DISPlay?"))), (0, "0".to_string()));
         q(&mut ui, ":LA:POD2:THR 0.8");
@@ -875,6 +886,12 @@ mod trigger_tests {
         assert!(!ui.trigger_items().contains(&Item::TrigLevel));
         // no analog channel is needed for the trigger
         assert_eq!(ui.m.trig_channels(), [false; NCH]);
+        ui.m.trig_la = Some(3);
+        ui.adjust(Item::TrigSrc, 1);
+        assert_eq!(ui.m.trig_line(), Some(15));
+        ui.m.trig_la = Some(3);
+        ui.select_option(Item::TrigSrc, "D3");
+        assert_eq!(ui.requested().trig_line(), Some(3));
         ui.select_option(Item::TrigSrc, "CH2");
         assert_eq!((ui.m.trig_line(), ui.m.trig_src), (None, 1));
         // saved in setups; other types and LA off fall back to the channel

@@ -124,6 +124,7 @@ impl Ui {
         }
         if !self.m.la.on {
             self.m.la.on = true;
+            self.wrote([super::requests::Field::Logic]);
             self.relayout();
         }
         self.m.trig_la = Some(line);
@@ -145,7 +146,8 @@ impl Ui {
         }
         self.m.ch[channel].on = true;
         self.select_workspace_source(WaveId::Ch(channel));
-        self.m.set_trigger_wave(WaveId::Ch(channel), false);
+        self.choose_primary(WaveId::Ch(channel));
+        self.wrote([super::requests::Field::Enabled(channel)]);
         self.m.run = RunState::Run;
         self.m.status = TrigStatus::Wait;
         self.m.floor_live_tdiv();

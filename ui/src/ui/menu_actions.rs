@@ -760,11 +760,14 @@ impl Ui {
                 self.set_zoom(on);
             }
             Item::ZScale => {
-                self.m.zscale = step_index(self.m.zscale, tscales().len(), d);
+                self.m.zscale = step_index(self.requested().zscale, tscales().len(), d);
+                self.wrote([super::requests::Field::Zoom]);
                 self.clamp_zoom();
             }
             Item::ZDelay => {
-                self.m.zdelay += d as f32 * tscales()[self.m.zscale] / 25.0;
+                let old = self.requested();
+                self.m.zdelay = old.zdelay + d as f32 * tscales()[old.zscale] / 25.0;
+                self.wrote([super::requests::Field::ZoomDelay]);
                 self.clamp_zoom();
             }
             Item::XyMode => self.xy = !self.xy,

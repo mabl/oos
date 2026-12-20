@@ -348,6 +348,7 @@ impl Scpi {
             self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
             return None;
         }
+        ui.wrote(crate::ui::requests::Field::key(row.key));
         ui.mark_changed_by(row.resets);
         None
     }

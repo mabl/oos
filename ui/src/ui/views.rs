@@ -75,6 +75,8 @@ impl Ui {
                 _ if KEYS.contains(&k) => {
                     if let Err(e) = store::set(&mut self.m, k, v) {
                         eprintln!("oos-ui: view: {}: {}", k, e);
+                    } else {
+                        self.wrote(super::requests::Field::key(k));
                     }
                 }
                 _ => {}

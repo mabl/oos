@@ -36,6 +36,7 @@ macro_rules! fields {
                 match key {
                     $($key => Some(Self::$id),)*
                     "tscale" => Some(Self::Time),
+                    "zscale" => Some(Self::Zoom),
                     _ => {
                         let (number, part) = key.strip_prefix("ch")?.split_once('.')?;
                         let c = number.parse::<usize>().ok()?.checked_sub(1)?;
@@ -114,7 +115,8 @@ fields! {
     FineTime tfine: f32 = "tfine",
     Depth mdepth: usize = "mdepth",
     Delay delay: f32 = "delay",
-    Zoom zscale: usize = "zscale",
+    Zoom zscale: usize = "zoom_tdiv",
+    ZoomDelay zdelay: f32 = "zdelay",
     ;
     Enabled on: bool = "on",
     Coupling coupling: Coupling = "coupling",
@@ -203,6 +205,34 @@ impl Requests {
 }
 
 impl Ui {
+    /// Pointer motion reads these values on every move. Read the sparse slots
+    /// directly and leave the live requests dormant during record navigation.
+    pub(super) fn requested_time(&self) -> f32 {
+        if self.record_mode() {
+            return self.m.time_per_div();
+        }
+        let m = &self.m;
+        tscales()[self.requests.tscale.unwrap_or(m.tscale)] * self.requests.tfine.unwrap_or(m.tfine)
+    }
+
+    pub(super) fn requested_zoom(&self) -> (usize, f32) {
+        if self.record_mode() {
+            return (self.m.zscale, self.m.zdelay);
+        }
+        let m = &self.m;
+        (self.requests.zscale.unwrap_or(m.zscale), self.requests.zdelay.unwrap_or(m.zdelay))
+    }
+
+    pub(super) fn requested_vpd(&self, c: usize) -> f32 {
+        if self.record_mode() {
+            return self.m.ch[c].volts_per_div();
+        }
+        let ch = &self.m.ch[c];
+        VSCALES[self.requests.vscale[c].unwrap_or(ch.vscale)]
+            * self.requests.vfine[c].unwrap_or(ch.vfine)
+            * self.requests.probe[c].unwrap_or(ch.probe)
+    }
+
     /// An absolute picker computes its step from the displayed option. A zero step
     /// is still an explicit edit, including a script that asks for the current value.
     pub(super) fn pick_displayed(&mut self, it: super::Item) {
@@ -303,6 +333,17 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zoom_write_keeps_the_requested_step_while_the_screen_limits_it() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        ui.m.tscale = 3;
+        let line = format!(":TIM:DEL:SCAL {}", tscales()[6]);
+        scpi.exec_line(&mut ui, &cv, &line);
+        assert_eq!((ui.m.zscale, ui.requested().zscale), (3, 6));
+        ui.adjust(crate::ui::Item::ZScale, -1);
+        assert_eq!((ui.m.zscale, ui.requested().zscale), (3, 5));
+    }
 
     #[test]
     fn time_steps_walk_the_request_and_expand_at_the_requested_position() {

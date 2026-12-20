@@ -1254,12 +1254,14 @@ impl Ui {
                 }
                 if self.m.ch[c].on {
                     self.m.ch[c].on = false;
+                    self.wrote([super::requests::Field::Enabled(c)]);
                     self.settings_changed();
                 } else if self.record_mode() {
                     self.activate_live_channel(c);
                 } else {
                     // in Live as the channel key: the channel goes on, the trigger and Run/Stop stay
                     self.m.ch[c].on = true;
+                    self.wrote([super::requests::Field::Enabled(c)]);
                     self.select_workspace_source(WaveId::Ch(c));
                     if self.m.run == RunState::Run {
                         self.m.floor_live_tdiv();
@@ -1610,6 +1612,8 @@ impl Ui {
             1.0
         };
         self.m.delay = center;
+        use super::requests::Field;
+        self.wrote([Field::Time, Field::FineTime, Field::Delay]);
         self.set_zoom(false);
         self.zoom_view.vfactor = 1.0;
         self.zoom_view.vcenter = 0.0;
