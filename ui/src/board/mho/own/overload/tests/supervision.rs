@@ -8,6 +8,8 @@ use super::{Fake, Sampler, US};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod blocked;
+
 const FRESH: u64 = 10;
 const RISE: u64 = 4;
 const WRITE: u64 = 6;
@@ -61,6 +63,13 @@ enum Write {
     Enter(Generation),
     Adjust(Generation),
     Release(usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Exit {
+    Pending,
+    WritesReported,
+    Uncertain,
 }
 
 struct Supervisor {
@@ -153,6 +162,19 @@ impl Supervisor {
         self.revoke_all(None);
     }
 
+    fn exit(&self) -> Exit {
+        if self.terminal {
+            Exit::Uncertain
+        } else if self.closing
+            && self.busy.is_none()
+            && self.lines.iter().all(|l| matches!(l.phase, Phase::Idle | Phase::Reported))
+        {
+            Exit::WritesReported
+        } else {
+            Exit::Pending
+        }
+    }
+
     fn monitor_lost(&mut self) {
         self.monitor_lost = true;
         self.revoke_all(Some(Fault::MonitorLost));
@@ -225,7 +247,10 @@ impl Supervisor {
         match line.phase {
             Phase::Idle | Phase::Queued(_) if high => self.revoke(ch, Some(Fault::UnexpectedHigh)),
             Phase::Entering | Phase::AwaitHigh(_) if fell => self.revoke(ch, Some(Fault::Fall)),
-            Phase::AwaitHigh(_) if high => line.phase = Phase::Active,
+            Phase::AwaitHigh(_) if high => {
+                line.generation += 1;
+                line.phase = Phase::Active;
+            }
             Phase::Active if !high => self.revoke(ch, Some(Fault::Fall)),
             _ => {}
         }
@@ -431,7 +456,9 @@ fn detector_failures_revoke_before_any_late_read_can_restore_the_input() {
             let g = s.generation(ch);
             if fault != Fault::NoRise {
                 level(&mut s, ch, true);
+                assert!(!s.accepts_result(g), "work prepared before the rise");
             }
+            let g = s.generation(ch);
             match fault {
                 Fault::NoRise => {
                     level(&mut s, ch, false);
@@ -474,6 +501,7 @@ fn one_writer_prioritizes_release_and_preserves_faults_across_failed_cleanup() {
     assert_eq!(s.lines[3].fault, Some(Fault::Fall));
     assert_eq!(s.lines[3].phase, Phase::Failed);
     assert!(s.terminal && s.lines[3].unknown);
+    assert_eq!(s.exit(), Exit::Uncertain);
     assert_eq!(s.claim(), Some(Write::Release(1)));
     s.complete(Write::Release(1), true);
     assert_eq!(s.claim(), None);
@@ -489,12 +517,14 @@ fn shutdown_during_entry_revokes_before_the_writer_reports() {
         queue(&mut s, 2);
         let write = s.claim().unwrap();
         s.shutdown();
+        assert_eq!(s.exit(), Exit::Pending);
         assert_eq!(s.claim(), None);
         s.complete(write, ok);
         assert_eq!(s.claim(), Some(Write::Release(2)));
         s.complete(Write::Release(2), true);
         assert_eq!(s.lines[2].unknown, !ok);
         assert_eq!(s.terminal, !ok);
+        assert_eq!(s.exit(), if ok { Exit::WritesReported } else { Exit::Uncertain });
         assert_eq!(s.claim(), None);
     }
 }

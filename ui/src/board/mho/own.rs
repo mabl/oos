@@ -1974,6 +1974,7 @@ mod tests {
         counted_gate: bool,
         running: bool,
         after_read: Option<Box<dyn FnOnce()>>,
+        during_bar_read: Option<Box<dyn FnOnce()>>,
         after_gear: Option<Box<dyn FnOnce()>>,
         on_stop: Option<Box<dyn FnOnce()>>,
         on_arm: Option<Box<dyn FnOnce()>>,
@@ -2021,6 +2022,9 @@ mod tests {
                 if (0x221c..=0x2240).contains(&off) {
                     assert!(out.try_lock().is_err(), "unserialized counter read {off:x}");
                 }
+            }
+            if let Some(pause) = self.during_bar_read.take() {
+                pause();
             }
             if off == 0x2238 {
                 if let Some(next) = self.next_snapshot.take() {
@@ -2108,6 +2112,18 @@ mod tests {
             let mut out: Vec<u8> = frame.iter().copied().cycle().take(bytes).collect();
             out.truncate(bytes - self.short.min(bytes));
             Ok(out)
+        }
+    }
+
+    pub(super) fn blocked_read(out: &HwShared, bar: bool, pause: Box<dyn FnOnce()>) {
+        let mut io = Board { counter_lock: Some(out.clone()), ..Board::default() };
+        if bar {
+            let _guard = lock(out);
+            io.during_bar_read = Some(pause);
+            io.rd(0x221c);
+        } else {
+            io.after_read = Some(pause);
+            ff::Io::c2h(&mut io, 20_016).unwrap();
         }
     }
 
