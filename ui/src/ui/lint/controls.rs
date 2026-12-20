@@ -725,12 +725,13 @@ fn the_offset_stays_in_the_range_of_the_scale() {
     assert_eq!(u.m.ch[0].offset, 3.0);
     u.m.ch[0].vscale = at(0.05);
     u.step(0.04);
-    assert_eq!(u.m.ch[0].offset, 2.0);
+    let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
+    assert_eq!(u.m.ch[0].offset, limit);
     // at the tip, behind a probe, ten times that
     u.m.ch[0].probe = 10.0;
     u.m.ch[0].offset = -30.0;
     u.step(0.04);
-    assert_eq!(u.m.ch[0].offset, -20.0);
+    assert_eq!(u.m.ch[0].offset, -10.0 * limit);
 }
 
 #[test]

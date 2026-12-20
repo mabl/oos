@@ -95,12 +95,6 @@ impl Channel {
         VSCALES[self.vscale] * self.vfine * self.probe
     }
 
-    /// Largest offset of the scale at the probe tip: the input gain path has its own range (afe-settings.md 3.2), the
-    /// file's limits vary a little from block to block.
-    pub fn offset_max(&self) -> f32 {
-        Self::dho_offset_max(VSCALES[self.vscale] * self.vfine, self.probe)
-    }
-
     /// DHO offset range at the probe tip for the effective connector scale in V/div.
     pub fn dho_offset_max(bnc: f32, probe: f32) -> f32 {
         probe
@@ -229,14 +223,6 @@ pub const BW_FULL: usize = 1;
 pub const BW_AUTO: usize = 0;
 
 impl Model {
-    /// Keeps every offset within what the AFE of its scale can do.
-    pub fn clamp_offsets(&mut self) {
-        for ch in &mut self.ch {
-            let m = ch.offset_max();
-            ch.offset = ch.offset.clamp(-m, m);
-        }
-    }
-
     /// The bandwidth limit channel `c` acquires with, index into BWS: 20 MHz while the board holds every input there
     /// (`bw_held`), else the requested `ch[c].bw`. The menu, the channel card and the query show it.
     pub fn effective_bw(&self, c: usize) -> usize {

@@ -78,6 +78,35 @@ fn live_setup(u: &Ui) -> (Vec<bool>, usize, Vec<(Meas, WaveId)>) {
 }
 
 #[test]
+fn reference_session_offsets_answer_immediately_and_leave_live_volts_alone() {
+    let (mut scpi, mut u, cv) = testkit::scpi_session();
+    scpi.exec_line(&mut u, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS -3");
+    u.step(0.05);
+    u.refs[0] = Some(square_ref());
+    assert!(u.set_trigger_source(WaveId::Ref(0), false));
+    u.step(0.05);
+    assert!(u.record_mode());
+    let limit = if cfg!(oos_board = "dho") { 2. } else { 1. };
+    for line in [
+        ":CHAN1:SCAL 0.05;:CHAN1:OFFS 5;:CHAN1:OFFS?",
+        ":CHAN1:SCAL 1;:CHAN1:OFFS 5;:CHAN1:SCAL 0.05;:CHAN1:OFFS?",
+        ":CHAN1:PROB 10;:CHAN1:OFFS 5;:CHAN1:PROB 1;:CHAN1:OFFS?",
+    ] {
+        let reply = testkit::q(&mut scpi, &mut u, &cv, line);
+        assert_eq!(reply.trim().parse::<f32>().unwrap(), limit, "{line}");
+        u.step(0.05);
+        assert_eq!(testkit::q(&mut scpi, &mut u, &cv, ":CHAN1:OFFS?"), reply);
+    }
+    assert!(u.set_trigger_source(WaveId::Ch(0), false));
+    u.step(0.05);
+    assert!(!u.record_mode());
+    assert_eq!(u.requested().ch[0].offset, -3.);
+    assert_eq!(u.m.ch[0].offset, -limit);
+    u.set_vertical_scale(0, 0.1);
+    assert_eq!(u.m.ch[0].offset, -3.);
+}
+
+#[test]
 fn trigger_source_back_on_a_channel_brings_back_the_live_setup() {
     let mut u = crate::ui::testkit::demo_ui();
     for c in 0..3 {

@@ -903,7 +903,6 @@ impl Scpi {
                     "DC50" => {
                         ch.coupling = Coupling::Dc;
                         ui.wrote([Field::Coupling(c)]);
-                        ui.m.clamp_offsets();
                         ui.dc50_notice();
                         return Some(None);
                     }
@@ -914,7 +913,7 @@ impl Scpi {
                 if query {
                     return Some(t(&e(ch.probe as f64)));
                 }
-                let Some(p) = num(arg).filter(|&p| p > 0.0) else {
+                let Some(p) = num(arg).filter(|&p| crate::ui::requests::valid_probe(p)) else {
                     return self.refused(arg);
                 };
                 ch.probe = p;
@@ -945,10 +944,6 @@ impl Scpi {
             } else {
                 return None;
             }
-            // the offset within what the scale can reach now, as the next frame would leave it: the result of a
-            // line of commands does not depend on whether a frame ran between them, and a query answers the offset
-            // in force
-            ui.m.clamp_offsets();
             return Some(None);
         }
         self.trigger_acquire_cmd(ui, nodes, query, arg)

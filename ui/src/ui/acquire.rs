@@ -610,7 +610,7 @@ impl Ui {
             poll(self);
         }
         self.log_tick();
-        self.m.clamp_offsets();
+        self.resolve_offsets([true; NCH]);
     }
 
     /// A board that applies only some settings puts the others back and says which (`Board::hold_to`).
@@ -618,7 +618,8 @@ impl Ui {
         if self.src.is_hw() {
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
-            let notice = board().hold_to(&mut self.m);
+            let offsets = self.requested_offsets();
+            let notice = board().hold_to(&mut self.m, offsets);
             #[cfg(oos_board = "mho")]
             let reset = {
                 self.apply_own_holdoff();

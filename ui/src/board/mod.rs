@@ -16,8 +16,8 @@
 
 #[cfg(oos_board = "dho")]
 pub mod dho;
-// Exercise the request evaluator beside both live paths before routing edits to it (ADR 9002).
-#[cfg(test)]
+// DHO uses the offset evaluator. The MHO plan remains under comparison (ADR 9002).
+#[cfg(any(test, oos_board = "dho"))]
 pub(crate) mod evaluate;
 #[cfg(oos_board = "mho")]
 pub mod mho;
@@ -217,7 +217,7 @@ pub trait Board: Sync + 'static {
     /// While the board's acquisition applies only some settings: the model's others put back at what the board
     /// acquires, and a line naming them for the screen (a refusal the user sees); None when nothing was put back. The
     /// default holds nothing.
-    fn hold_to(&self, _: &mut Model) -> Option<String> {
+    fn hold_to(&self, _: &mut Model, _: [Option<f32>; 4]) -> Option<String> {
         None
     }
     /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System

@@ -72,9 +72,9 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | Command | Parameters / reply |
 | --- | --- |
 | `:CHANnel<n>:SCALe[?]` | Volts/div; setter chooses the nearest supported scale. Probe factor applies. |
-| `:CHANnel<n>:OFFSet[?]` | Volts; kept within what the vertical scale can reach (2, 12, 56 or 550 V at the BNC, by scale), also when `:SCALe` gets smaller. |
+| `:CHANnel<n>:OFFSet[?]` | Volts at the probe tip. The query returns the effective offset. The requested volts return when the scale or probe allows them. Writing the displayed limit replaces the request. DHO800/DHO900 limits at the BNC are 2, 12, 56 or 550 V by gain. The [MHO900](protocols/mho-acquisition.md) uses the active input's gain and bandwidth calibration. |
 | `:CHANnel<n>:COUPling[?]` | `DC|AC|GND`. On MHO900 `DC50` displays a refusal and selects DC at 1 MOhm, even on an inactive input. The next query returns `DC`. `:SYST:SET ch1.coupling=Dc50` does the same. A misspelled key such as `ch01.coupling` gives -224 and leaves the coupling unchanged. `:CHAN:IMP FIFT` and `:CHAN1:IMP FIFT` give -113. |
-| `:CHANnel<n>:PROBe[?]` | Positive attenuation factor. |
+| `:CHANnel<n>:PROBe[?]` | Positive attenuation factor. The tip scale must stay positive and the offset range finite across gains. The MHO900 minimum factor is `1e-9`. |
 | `:CHANnel<n>:CLIPping?` | OOS extension, query only: `1` while channel n is on and its record reaches an end of the range its samples can read (the clipping that spoils measurements, under `:MEASure`), else `0`. `0` without such a range (demo, replay) and in record mode. The plot names the channel in red while it answers `1`. |
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |
 | `:TIMebase[:MAIN]:OFFSet[?]` | Horizontal delay in seconds; `POSition` is an alias. On the MHO900 the query gives up to 9 significant digits where the usual 7 would not read back as the same position. |

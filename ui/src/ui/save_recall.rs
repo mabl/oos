@@ -174,7 +174,11 @@ impl Ui {
         if self.own_holdoff_active() {
             return self.own_setup(text);
         }
-        crate::store::parse_setup_with(text, |m, k, v| self.requests.setup_line(m, k, v))
+        let (mut m, bad) = crate::store::parse_setup_with(text, |m, k, v| self.requests.setup_line(m, k, v));
+        // All setup lines have been read. Resolve against the final
+        // scale and probe while the store keeps the original volts.
+        super::requests::resolve(&mut m, [None; NCH], [true; NCH]);
+        (m, bad)
     }
 
     /// Loads setup<slot>.txt of the storage directory; the acquisition state (run / stop) stays as it is.

@@ -6,7 +6,20 @@
 //! Only the writer names its outputs. Board holds and observations never enter this store.
 
 use super::Ui;
+#[cfg(oos_board = "dho")]
+pub(crate) use crate::board::evaluate::{offsets as resolve, valid_probe};
+#[cfg(oos_board = "mho")]
+pub(crate) use crate::board::mho::{demo_offsets as resolve, valid_probe};
 use crate::model::*;
+
+/// Validate live setup inputs before the reader or the request store
+/// commits them. A rejected probe must leave the previous range intact.
+pub(crate) fn set_live(m: &mut Model, key: &str, value: &str) -> Result<(), String> {
+    if matches!(Field::key(key), Some(Field::Probe(_))) && !crate::words::num(value).is_some_and(valid_probe) {
+        return Err("invalid probe for the offset range".into());
+    }
+    crate::store::set(m, key, value)
+}
 
 // Keep the typed slots, setup names and both directions of transfer together. In particular
 // a missing reference selection differs from an explicit `trig_ref = none`.
@@ -129,6 +142,15 @@ fields! {
     Probe probe: f32 = "probe",
 }
 
+impl Field {
+    fn offset_channel(self) -> Option<usize> {
+        match self {
+            Self::Offset(c) | Self::Scale(c) | Self::Fine(c) | Self::Probe(c) | Self::Band(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
 impl Requests {
     /// `own::seed` has converted the start into screen units. Merge only the fields
     /// it supplies. Take the active set before restoring any requested switches.
@@ -170,7 +192,7 @@ impl Requests {
             self.edit(m, [Field::SetupWait(wait)]);
             return Ok(());
         }
-        crate::store::set(m, key, value)?;
+        set_live(m, key, value)?;
         self.edit(m, Field::key(key));
         Ok(())
     }
@@ -207,6 +229,25 @@ impl Requests {
 }
 
 impl Ui {
+    pub(super) fn requested_offsets(&self) -> [Option<f32>; NCH] {
+        if self.record_mode() || self.auto_running() {
+            [None; NCH]
+        } else {
+            self.requests.offset
+        }
+    }
+
+    /// The MHO owner takes the offset with the final gain and band at
+    /// hold_to_board. A demo has no calibration or started layout.
+    pub(super) fn resolve_offsets(&mut self, changed: [bool; NCH]) {
+        #[cfg(oos_board = "mho")]
+        if self.src.is_hw() {
+            return;
+        }
+        let offsets = self.requested_offsets();
+        resolve(&mut self.m, offsets, changed);
+    }
+
     /// Pointer motion reads these values on every move. Read the sparse slots
     /// directly and leave the live requests dormant during record navigation.
     pub(super) fn requested_time(&self) -> f32 {
@@ -266,7 +307,7 @@ impl Ui {
     pub(crate) fn edit_fields(&mut self, fields: &[Field], change: impl FnOnce(&mut Model)) {
         if self.record_mode() {
             change(&mut self.m);
-            return;
+            return self.resolve_edited_offsets(fields.iter().copied());
         }
         let mut next = self.requested();
         change(&mut next);
@@ -278,6 +319,17 @@ impl Ui {
         for &field in fields {
             self.requests.apply(field, &mut self.m);
         }
+        self.resolve_edited_offsets(fields.iter().copied());
+    }
+
+    fn resolve_edited_offsets(&mut self, fields: impl IntoIterator<Item = Field>) {
+        let mut offsets = [false; NCH];
+        for c in fields.into_iter().filter_map(Field::offset_channel) {
+            offsets[c] = true;
+        }
+        if offsets.contains(&true) {
+            self.resolve_offsets(offsets);
+        }
     }
 
     pub(crate) fn set_vertical_scale(&mut self, c: usize, volts: f32) {
@@ -286,7 +338,7 @@ impl Ui {
             let old = ch.volts_per_div();
             (ch.vscale, ch.vfine) = Self::vscale_for(volts / ch.probe, m.fine_v);
             if m.v_expand_gnd && old > 0.0 {
-                ch.offset *= ch.volts_per_div() / old;
+                ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
             }
         });
     }
@@ -308,8 +360,11 @@ impl Ui {
     }
 
     pub(crate) fn wrote(&mut self, fields: impl IntoIterator<Item = Field>) {
-        if !self.record_mode() {
+        if self.record_mode() {
+            self.resolve_edited_offsets(fields);
+        } else {
             let mut order = false;
+            let mut offsets = [false; NCH];
             #[cfg(oos_board = "mho")]
             let edit = &mut self.ops.edit;
             self.requests.edit(
@@ -320,8 +375,14 @@ impl Ui {
                         edit.written = true;
                     }
                     order |= matches!(field, Field::Trigger | Field::Level | Field::Lower);
+                    if let Some(c) = field.offset_channel() {
+                        offsets[c] = true;
+                    }
                 }),
             );
+            if offsets.contains(&true) {
+                self.resolve_offsets(offsets);
+            }
             if order {
                 let mut next = self.requested();
                 if next.trig_type.two_level() && next.trig_level2 > next.trig_level {
@@ -462,10 +523,7 @@ mod tests {
             let ch = format!(":CHAN{}", c + 1);
             let line = format!("{ch}:SCAL 0.05;{ch}:OFFS 5;{ch}:OFFS?");
             let reply = scpi.exec_line(&mut ui, &cv, &line);
-            let mut legacy = ui.m.clone();
-            legacy.ch[c].offset = 5.0;
-            legacy.clamp_offsets();
-            let limit = legacy.ch[c].offset;
+            let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
             assert_eq!(String::from_utf8(reply).unwrap().trim().parse::<f32>().unwrap(), limit);
             assert_eq!(ui.requests.offset[c], Some(5.0));
             let before = ui.requests.clone();
@@ -526,16 +584,116 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_keeps_its_single_and_statistics_reset_on_a_held_offset_write() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS 5;:SINGLE");
+        let old = ui.ops.single;
+        ui.results.rows.push(Default::default());
+        let held = ui.m.ch[0].offset;
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:OFFS 3");
+        assert_eq!(ui.m.ch[0].offset, held);
+        assert!(ui.results.rows.is_empty());
+        assert_ne!(ui.ops.single, old);
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.1");
+        assert_eq!(ui.m.ch[0].offset, 3.);
+    }
+
+    #[test]
+    fn a_probe_releases_a_held_offset_on_every_input_in_either_order() {
+        let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
+        for c in 0..n_ch() {
+            for reverse in [false, true] {
+                let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+                let ch = format!(":CHAN{}", c + 1);
+                scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL 0.05;{ch}:DISP OFF"));
+                let mut pair = ["OFFS -5", "PROB 10"];
+                if reverse {
+                    pair.reverse();
+                }
+                for cmd in pair {
+                    scpi.exec_line(&mut ui, &cv, &format!("{ch}:{cmd}"));
+                    ui.step(0.02);
+                }
+                assert_eq!(ui.m.ch[c].offset, -5.);
+                scpi.exec_line(&mut ui, &cv, &format!("{ch}:PROB 1"));
+                assert_eq!(ui.m.ch[c].offset, -limit);
+                ui.adjust(crate::ui::Item::ChOffset(c), 1);
+                let next = -5.0 + 0.05 / 25.0;
+                assert_eq!(ui.requested().ch[c].offset, next);
+                assert_eq!(ui.m.ch[c].offset, -limit);
+                ui.adjust(crate::ui::Item::ChProbe(c), 1);
+                assert_eq!(ui.m.ch[c].offset, next);
+                #[cfg(oos_board = "dho")]
+                {
+                    use crate::board::Board;
+                    let owner = crate::board::board().want(&ui.m);
+                    assert_eq!(owner.ch[c].offset, f64::from(next));
+                    assert_eq!(owner.ch[c].probe, 10.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_offset_and_probe_edits_preserve_the_request_and_range() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS 5");
+        let before = ui.requests.clone();
+        let limit = ui.m.ch[0].offset;
+        for cmd in [
+            ":CHAN1:OFFS 1e39",
+            ":CHAN1:POS NaN",
+            ":CHAN1:PROB 1e38",
+            ":CHAN1:PROB 1e-45",
+            ":SYST:SET ch1.probe=-1",
+            ":SYST:SET ch1.probe=0",
+            ":SYST:SET ch1.offset=inf",
+        ] {
+            let reply = scpi.exec_line(&mut ui, &cv, &format!("{cmd};:SYST:ERR?"));
+            assert!(reply.starts_with(b"-224,"), "{cmd}: {reply:?}");
+            assert_eq!(ui.requests, before);
+            assert_eq!((ui.m.ch[0].offset, ui.m.ch[0].probe), (limit, 1.0));
+        }
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:OFFS 3e38");
+        assert_eq!(ui.m.ch[0].offset, limit);
+        ui.m.v_expand_gnd = true;
+        ui.set_vertical_scale(0, 1.0);
+        assert!(ui.requested().ch[0].offset.is_finite() && ui.m.ch[0].offset.is_finite());
+    }
+
+    #[test]
+    fn recalling_an_offset_replaces_the_old_request_and_keeps_the_last_valid_line() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        let dir = std::env::temp_dir().join(format!("oos-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        ui.files.dir = dir.clone();
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:OFFS -4");
+        let text = "ch1.offset = 3\nch1.probe = 1\nch1.vdiv = 0.05\nch1.probe = -1\nch1.offset = inf\n";
+        std::fs::write(ui.setup_path(), text).unwrap();
+        ui.recall_setup();
+        ui.step(0.02);
+        assert_eq!(ui.requested().ch[0].offset, 3.);
+        assert_eq!(ui.m.ch[0].offset, if cfg!(oos_board = "dho") { 2. } else { 1. });
+        scpi.exec_line(&mut ui, &cv, ":SYST:SET ch1.vdiv=0.1");
+        assert_eq!(ui.m.ch[0].offset, 3.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn writing_the_limit_replaces_a_request_even_when_the_screen_does_not_change() {
         let mut ui = crate::ui::testkit::demo_ui();
-        for c in 0..NCH {
+        let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
+        for c in 0..n_ch() {
+            ui.set_vertical_scale(c, 0.05);
             ui.m.ch[c].offset = 5.0;
             ui.wrote([Field::Offset(c)]);
-            ui.m.ch[c].offset = 1.0;
+            assert_eq!(ui.m.ch[c].offset, limit);
             ui.wrote([Field::Probe(c)]);
             assert_eq!(ui.requested().ch[c].offset, 5.0);
             ui.wrote([Field::Offset(c)]);
-            assert_eq!(ui.requested().ch[c].offset, 1.0);
+            assert_eq!(ui.requested().ch[c].offset, limit);
+            ui.set_vertical_scale(c, 1.0);
+            assert_eq!(ui.m.ch[c].offset, limit);
         }
         assert_eq!(ui.requests.trig_ref, None);
         ui.m.trig_ref = None;

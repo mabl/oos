@@ -1125,7 +1125,11 @@ impl Ui {
             }
             Drag::Offset(c) => {
                 let vpd = self.requested_vpd(c);
-                self.m.ch[c].offset = t.start_offset - dy as f32 / ppy * vpd;
+                let offset = t.start_offset - dy as f32 / ppy * vpd;
+                if !offset.is_finite() {
+                    return;
+                }
+                self.m.ch[c].offset = offset;
                 self.wrote([super::requests::Field::Offset(c)]);
                 self.settings_changed();
             }

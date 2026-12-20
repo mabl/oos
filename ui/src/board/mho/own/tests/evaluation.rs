@@ -8,6 +8,7 @@ use crate::board::evaluate::tests::{checked, orders, programs, replay, send, Edi
 use crate::board::evaluate::{evaluate, Evaluation, Settings};
 use crate::board::mho::evaluate::{Plan, Snapshot};
 use crate::board::mho::{self, OffsetLimits};
+use crate::board::Board;
 use crate::hostile::Rng;
 use crate::model::{tscales, AcqMode, Coupling, Model, TrigCoup, TrigType, WhenKind, BW_20M, BW_AUTO};
 
@@ -369,6 +370,42 @@ fn fractional_microvolt_limits_round_towards_zero() {
 }
 
 #[test]
+fn refused_calibration_skips_the_trigger_interval_for_extreme_offsets() {
+    for volts in [3e38_f32, -3e38_f32] {
+        let out = Default::default();
+        let mut s = super::remote_holds::running(&out, 3, 0, 200e-6, 10_000);
+        let mut o = native_record::owner(3);
+        varied_book(&mut o, 0);
+        mho::TEST_BOOKS.set(Some(tables(&o)));
+        let check = |m: &Model| {
+            let want = mho::Mho.want(m);
+            o.check_request(&effective(o.scope().shape, &want, 0, false).unwrap())
+        };
+        s.scpi.exec_line(&mut s.ui, &s.cv, ":CHAN1:SCAL 0.2;:CHAN1:BWL 20M;:CHAN2:OFFS 5");
+        assert_eq!(s.ui.m.trig_src, 0);
+        assert_eq!(s.ui.m.trig_coupling(), TrigCoup::Dc);
+        assert_eq!(s.ui.m.ch[0].bw, BW_20M);
+        let gain = ff::Vertical { scale_nv: 200_000_000, coupling: ff::Coupling::Dc, band: ff::Band::Limit20 };
+        let refusal = o.book.cal(&gain).unwrap_err();
+        assert_eq!(check(&s.ui.m), Err(refusal.clone()));
+        let level = s.ui.m.trig_level;
+        s.scpi.exec_line(&mut s.ui, &s.cv, &format!(":CHAN1:OFFS {volts:e}"));
+        for step in [false, true] {
+            if step {
+                s.ui.step(0.02);
+            }
+            assert_eq!(s.ui.requested().ch[0].offset, volts);
+            assert_eq!(s.ui.m.trig_level, level);
+            assert_eq!(s.ui.m.ch[1].offset, 1.);
+            assert_eq!(check(&s.ui.m), Err(refusal.clone()));
+        }
+        s.scpi.exec_line(&mut s.ui, &s.cv, ":CHAN1:BWL FULL");
+        assert_eq!(s.ui.m.ch[0].offset, 10.0_f32.copysign(volts));
+        check(&s.ui.m).unwrap();
+    }
+}
+
+#[test]
 fn snapshot_matches_owner_calibration() {
     for (mask, source, start) in window::layouts() {
         let mut o = native_record::owner(mask);
@@ -693,8 +730,10 @@ fn display_values_with_the_same_gain_sample_and_timer_share_a_plan() {
 fn legacy_commands_have_exactly_the_recorded_losses() {
     use Edit::*;
     // Each entry pins the entire ordered program and both answers. Reverse order has no exemption.
+    // Offset follows the request. The source level still carries the
+    // earlier 4.5-division limit until level restoration is implemented.
     const KNOWN: &[(&str, [f32; 2], [f32; 2])] =
-        &[("OFFS 5;SCAL 1", [1., -0.775], [5., -0.5]), ("LEV 3;SCAL 1", [0., 0.225], [0., 3.])];
+        &[("OFFS 5;SCAL 1", [5., -0.775], [5., -0.5]), ("LEV 3;SCAL 1", [0., 0.225], [0., 3.])];
     for (mask, source, start) in window::layouts() {
         mho::test_stray_ready(false);
         let o = native_record::owner(mask);
@@ -764,11 +803,14 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
                     assert_eq!(s.ui.m.holdoff, 8e-9);
                     let mut actual = Settings::read(&s.ui.m, 8e-9);
                     let desired = expected.effective;
+                    assert_eq!(actual.inputs[source].offset, desired.inputs[source].offset);
+                    let want = mho::Mho.want(&s.ui.m);
+                    let request = effective(o.scope().shape, &want, 0, false).unwrap();
+                    o.check_request(&request).unwrap();
                     let pair = |s: &Settings| [s.inputs[source].offset, s.level];
                     if pair(&actual) != pair(&desired) {
                         assert!(!reverse, "{commands:?} {group:?}");
                         seen.push((name, pair(&actual), pair(&desired)));
-                        actual.inputs[source].offset = desired.inputs[source].offset;
                         actual.level = desired.level;
                     }
                     assert_eq!(actual, desired, "{mask} {source} {commands:?} {group:?}");

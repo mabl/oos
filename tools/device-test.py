@@ -1001,7 +1001,23 @@ def offset_stays_in_the_scale_range(s, o):
     s.settle(extra=0.3)
     near("clamped at 50 mV", s.num(f":CHAN{c}:OFFS?"), 2.0, ab=0.01)
     near("level at 50 mV", s.meas("VAVG", c), -2.0, rel=0.03)
-    s.w(f":CHAN{c}:OFFS 0")
+    s.w(f":CHAN{c}:SCAL 0.1")
+    near("restored at 100 mV", s.num(f":CHAN{c}:OFFS?"), 3.0, ab=0.01)
+    s.w(f":CHAN{c}:SCAL 0.05;:CHAN{c}:OFFS 2;:CHAN{c}:SCAL 0.1")
+    near("explicit offset at 100 mV", s.num(f":CHAN{c}:OFFS?"), 2.0, ab=0.01)
+    # Reverse the first pair: ask for 3 V while still at 50 mV/div.
+    ch = f":CHAN{c}"
+    try:
+        s.w(f"{ch}:SCAL 0.05;{ch}:OFFS 3")
+        near("offset first at 50 mV", s.num(f"{ch}:OFFS?"), 2.0, ab=0.01)
+        s.w(f"{ch}:SCAL 0.1")
+        near("scale second at 100 mV", s.num(f"{ch}:OFFS?"), 3.0, ab=0.01)
+        s.w(f"{ch}:SCAL 0.05;{ch}:PROB 10")
+        near("restored at 10x", s.num(f"{ch}:OFFS?"), 3.0, ab=0.01)
+        s.w(f"{ch}:PROB 1")
+        near("held again at 1x", s.num(f"{ch}:OFFS?"), 2.0, ab=0.01)
+    finally:
+        s.w(f"{ch}:PROB 1;{ch}:SCAL 0.05;{ch}:OFFS 0")
 
 
 @test("a1", need=(1,))

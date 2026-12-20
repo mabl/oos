@@ -4,7 +4,8 @@
 //! The own path's admission decision, before publication. Only the caller observes the owner.
 
 use super::{
-    edge_coupling, nearest_timebase, screen_delay, screen_nv, screen_position, Chan, Holdoff, OffsetLimits, Trig, Want,
+    edge_coupling, endpoint, nearest_timebase, screen_delay, screen_nv, screen_position, Chan, Holdoff, OffsetLimits,
+    Trig, Want,
 };
 use crate::board::evaluate::{Context, Field, Holds, Settings};
 use crate::model::{
@@ -76,19 +77,6 @@ fn gains(m: &mut Settings, holds: &mut Holds) -> [i64; 4] {
         // Compare in display precision: one ULP above a key needs the next covering gain.
         ladder.iter().copied().find(|&nv| (nv as f64 / 1e9) as f32 >= display).unwrap_or(ff::SCALE_MAX_NV)
     })
-}
-
-// Choose the adjacent inward float if the endpoint rounds outside the owner's integer range.
-fn endpoint(nv: i64, probe: f64, upper: bool) -> f32 {
-    let value = (nv as f64 / 1e9 * probe) as f32;
-    let read = screen_nv(f64::from(value) / probe);
-    if upper && read > nv {
-        value.next_down()
-    } else if !upper && read < nv {
-        value.next_up()
-    } else {
-        value
-    }
 }
 
 impl Snapshot<'_> {
@@ -217,7 +205,7 @@ impl Snapshot<'_> {
             if screen_nv(f64::from(k.offset) / probe).unsigned_abs() > limit as u64 {
                 // The owner accepts whole microvolts. First take the largest legal code;
                 // only then choose a screen float which reads back inside that code.
-                k.offset = endpoint(limit / 1000 * 1000, probe, true).copysign(k.offset);
+                k.offset = super::limited_offset(k.offset, probe, limit);
                 holds.push((Field::Offset(i), "calibrated gain and bandwidth range"));
             }
             let offset = f64::from(k.offset) / probe;

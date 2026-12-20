@@ -28,7 +28,7 @@ impl Scpi {
         let r = arg
             .split_once('=')
             .ok_or("no '='".to_string())
-            .and_then(|(k, v)| crate::store::set(target, k.trim(), v.trim()));
+            .and_then(|(k, v)| crate::ui::requests::set_live(target, k.trim(), v.trim()));
         // Optional keys can disappear on a write of the default.
         let k = arg.split('=').next().unwrap_or("").trim();
         let optional = ["vfine", "unit", "bias", "skew", "label", "tfine"].iter().any(|s| k.ends_with(s))

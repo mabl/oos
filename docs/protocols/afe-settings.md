@@ -241,7 +241,10 @@ Typical LSB table values (V per code, `cal_lsb.hex`, they vary by about 1 % betw
 | 6.1e-5 | -3.7e-4 | -1.7e-3 | -1.7e-2 |
 
 So the offset range is about +-2 V (IG 0), +-12 V (IG 1), +-56 V (IG 2), +-550 V (IG 3). The sign flips between IG 0 and the
-attenuated paths. Clamp the offset to the range of the scale before.
+attenuated paths. The DHO800/DHO900 screen limits the offset before publication and keeps the request in volts at
+the probe tip. With a 1x probe, requesting 3 V at 100 mV/div, selecting 50 mV/div and returning to 100 mV/div gives
+3 V, 2 V and 3 V. Writing 2 V at the middle step keeps 2 V on return. Host-tested; the device check is
+`offset_stays_in_the_scale_range` in `tools/device-test.py`.
 
 ### 3.3 Coupling
 

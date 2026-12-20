@@ -153,6 +153,9 @@ impl Ui {
                 self.set_vertical_scale(c, v);
             }
             Item::ChOffset(c) => {
+                if !v.is_finite() {
+                    return self.toast("Offset out of range");
+                }
                 self.m.ch[c].offset = v;
                 self.wrote([Field::Offset(c)]);
             }
@@ -218,6 +221,20 @@ mod tests {
         u.open_numpad(it);
         assert!(u.menu == MenuId::Pick && u.pick.is_some_and(|p| p.it == Item::NumEntry));
         u
+    }
+
+    #[test]
+    fn a_typed_offset_keeps_its_volts_until_the_limit_is_entered() {
+        let mut u = opened(Item::ChOffset(0));
+        u.set_vertical_scale(0, 0.05);
+        press(&mut u, &["5", "V"]);
+        let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
+        assert_eq!((u.m.ch[0].offset, u.requested().ch[0].offset), (limit, 5.));
+        u.numpad_set(Item::ChOffset(0), f64::MAX);
+        assert_eq!(u.requested().ch[0].offset, 5.);
+        u.numpad_set(Item::ChOffset(0), limit.into());
+        u.numpad_set(Item::ChScale(0), 1.);
+        assert_eq!((u.m.ch[0].offset, u.requested().ch[0].offset), (limit, limit));
     }
 
     #[test]

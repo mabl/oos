@@ -262,6 +262,64 @@ fn a_held_segment_pick_keeps_average_but_clear_and_single_still_act() {
 }
 
 #[test]
+fn a_held_offset_preserves_single_until_an_effective_edit() {
+    for c in 0..NCH {
+        let (mut ui, shared, mut scpi, cv) = screen(c);
+        let ch = format!(":CHAN{}", c + 1);
+        scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL 0.05;{ch}:OFFS 5;:SINGLE"));
+        ui.step(0.02);
+        let receipt = ui.scpi_operations();
+        let stamp = ui.m.hw_stamp;
+        let revision = shared.lock().unwrap().mho_raw.revision;
+        ui.results.rows.push(Default::default());
+        ui.adjust(Item::ChOffset(c), -1);
+        assert_eq!(ui.requested().ch[c].offset, 5. - 0.05 / 25.);
+        ui.step(0.02);
+        for value in [3., 1.] {
+            scpi.exec_line(&mut ui, &cv, &format!("{ch}:OFFS {value}"));
+            ui.step(0.02);
+            assert_eq!(ui.requested().ch[c].offset, value);
+            assert_eq!(ui.m.ch[c].offset, 1.);
+            assert_eq!(ui.results.rows.len(), 1);
+            assert!(ui.single_armed);
+            assert_eq!(receipt.state(&ui), OperationState::Pending);
+            assert_eq!((ui.m.hw_stamp, shared.lock().unwrap().mho_raw.revision), (stamp, revision));
+        }
+        scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL 1"));
+        assert_eq!(ui.m.ch[c].offset, 1.);
+        assert!(ui.results.rows.is_empty());
+        assert_eq!(receipt.state(&ui), OperationState::Cancelled);
+    }
+}
+
+#[test]
+fn an_offset_recalled_on_the_own_path_uses_only_the_started_inputs() {
+    for c in 0..NCH {
+        let (mut ui, shared, mut scpi, cv) = screen(c);
+        let other = (c + 1) % NCH;
+        let mut saved = ui.m.clone();
+        for k in &mut saved.ch {
+            k.offset = 5.;
+            k.vscale = VSCALES.iter().position(|&s| s == 0.05).unwrap();
+        }
+        let (m, bad) = ui.live_setup(&crate::store::setup_text(&saved));
+        assert!(bad.is_empty());
+        ui.m = m;
+        ui.step(0.02);
+        assert_eq!(ui.m.ch[c].offset, 1.);
+        assert_eq!(ui.m.ch[other].offset, 5.);
+        assert!(ui.requested().ch.iter().all(|k| k.offset == 5.));
+        scpi.exec_line(&mut ui, &cv, &format!(":CHAN{}:SCAL 1", c + 1));
+        assert_eq!(ui.m.ch[c].offset, 5.);
+        ui.step(0.02);
+        let owner = shared.lock().unwrap();
+        let inputs = &owner.want.as_ref().unwrap().chans;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!((inputs[0].ch, inputs[0].vertical.offset), (c + 1, 5.));
+    }
+}
+
+#[test]
 fn a_held_switch_does_not_hide_another_effective_change() {
     let (mut ui, _, mut scpi, cv) = screen(0);
     scpi.exec_line(&mut ui, &cv, ":SINGLE");

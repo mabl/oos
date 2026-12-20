@@ -4,8 +4,11 @@
 //! Evaluate acquisition settings from one snapshot (ADR 9002). No session, saved trigger history,
 //! previous result or observation of the running board is an input.
 
-use crate::model::{AcqMode, Coupling, Model, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind, VSCALES};
+#[cfg(test)]
+use crate::model::{AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind};
+use crate::model::{Model, VSCALES};
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Input {
     pub on: bool,
@@ -17,6 +20,7 @@ pub(crate) struct Input {
     pub offset: f32,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Settings {
     pub inputs: [Input; 4],
@@ -44,6 +48,7 @@ pub(crate) struct Settings {
     pub holdoff: f64,
 }
 
+#[cfg(test)]
 impl Settings {
     /// Project the settings alone. The holdoff argument keeps the precision of the session request.
     pub fn read(m: &Model, holdoff: f64) -> Self {
@@ -81,6 +86,7 @@ impl Settings {
 }
 
 /// Declaration order is the order of notices, independent of candidate search and command order.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Field {
     Enabled(usize),
@@ -102,8 +108,10 @@ pub(crate) enum Field {
     Holdoff,
 }
 
+#[cfg(test)]
 pub(crate) type Holds = Vec<(Field, &'static str)>;
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub(crate) struct Evaluation<P> {
     pub effective: Settings,
@@ -111,11 +119,13 @@ pub(crate) struct Evaluation<P> {
     pub holds: Holds,
 }
 
+#[cfg(test)]
 pub(crate) trait Context {
     type Plan;
     fn resolve(&self, m: &mut Settings, holds: &mut Holds) -> Result<Self::Plan, &'static str>;
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate<C: Context>(asked: &Settings, context: &C) -> Result<Evaluation<C::Plan>, &'static str> {
     let mut effective = *asked;
     let mut holds = Vec::new();
@@ -153,27 +163,63 @@ pub(crate) struct DhoInput {
     pub probe: f64,
 }
 
+impl Dho {
+    /// Evaluate each connector independently. An unrelated trigger or
+    /// an absent input cannot change this input's offset.
+    fn evaluate_input(&self, i: usize, scale: f32, probe: f32, offset: f32) -> Result<Option<DhoInput>, &'static str> {
+        if !matches!(self.channels, 2 | 4) {
+            return Err("unknown DHO channel count");
+        }
+        if i >= self.channels {
+            return Ok(None);
+        }
+        let tip = scale * probe;
+        let limit = crate::model::Channel::dho_offset_max(scale, probe);
+        if !(probe > 0. && tip > 0. && tip.is_finite() && limit.is_finite() && offset.is_finite()) {
+            return Err("invalid DHO input scale, probe or offset");
+        }
+        Ok(Some(DhoInput { scale: tip.into(), offset: offset.clamp(-limit, limit).into(), probe: probe.into() }))
+    }
+}
+
+#[cfg(test)]
 impl Context for Dho {
     type Plan = [Option<DhoInput>; 4];
 
     fn resolve(&self, m: &mut Settings, holds: &mut Holds) -> Result<Self::Plan, &'static str> {
-        if !matches!(self.channels, 2 | 4) {
-            return Err("unknown DHO channel count");
-        }
         let mut plan = [None; 4];
-        for (i, k) in m.inputs.iter_mut().take(self.channels).enumerate() {
-            let scale = k.scale * k.probe;
-            if !scale.is_finite() {
-                return Err("DHO probe-tip scale is not finite");
-            }
-            let limit = crate::model::Channel::dho_offset_max(k.scale, k.probe);
-            if k.offset.abs() > limit {
-                k.offset = k.offset.clamp(-limit, limit);
+        for (i, k) in m.inputs.iter_mut().enumerate() {
+            plan[i] = self.evaluate_input(i, k.scale, k.probe, k.offset)?;
+            if let Some(input) = plan[i].filter(|input| input.offset != f64::from(k.offset)) {
+                k.offset = input.offset as f32;
                 holds.push((Field::Offset(i), "DHO gain range"));
             }
-            plan[i] = Some(DhoInput { scale: scale.into(), offset: k.offset.into(), probe: k.probe.into() });
         }
         Ok(plan)
+    }
+}
+
+#[cfg(oos_board = "dho")]
+pub(crate) fn valid_probe(probe: f32) -> bool {
+    let context = Dho { channels: crate::model::n_ch() };
+    [VSCALES[0], VSCALES[VSCALES.len() - 1]]
+        .into_iter()
+        .all(|scale| context.evaluate_input(0, scale, probe, 0.).is_ok())
+}
+
+#[cfg(oos_board = "dho")]
+pub(crate) fn offsets(m: &mut Model, requested: [Option<f32>; 4], changed: [bool; 4]) {
+    let context = Dho { channels: crate::model::n_ch() };
+    for (i, ch) in m.ch.iter_mut().enumerate() {
+        if !changed[i] {
+            continue;
+        }
+        let scale = VSCALES[ch.vscale] * ch.vfine;
+        match context.evaluate_input(i, scale, ch.probe, requested[i].unwrap_or(ch.offset)) {
+            Ok(Some(input)) => ch.offset = input.offset as f32,
+            Ok(None) => {}
+            Err(_) => ch.offset = 0.,
+        }
     }
 }
 

@@ -52,12 +52,13 @@ fn reference_trigger_source_query_takes_precedence_over_a_stale_la_selection() {
 #[test]
 fn a_channel_offset_from_a_script_stays_in_the_range_of_its_scale() {
     let (mut s, mut ui, cv) = session();
-    // at 10 mV/div the input reaches 2 V
-    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:SCAL 0.01;:CHAN1:OFFS 100;:CHAN1:OFFS?"), "2.000000E+00");
-    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:OFFS -100;:CHAN1:OFFS?"), "-2.000000E+00");
+    let (low, high) =
+        if cfg!(oos_board = "dho") { ("2.000000E+00", "1.200000E+01") } else { ("1.000000E+00", "1.000000E+01") };
+    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:SCAL 0.01;:CHAN1:OFFS 100;:CHAN1:OFFS?"), low);
+    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:OFFS -100;:CHAN1:OFFS?"), format!("-{low}"));
     // a smaller scale brings an offset into its range at once
     line(&mut s, &mut ui, &cv, ":CHAN2:SCAL 1;:CHAN2:OFFS 20");
-    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN2:SCAL 0.1;:CHAN2:OFFS?"), "1.200000E+01");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN2:SCAL 0.1;:CHAN2:OFFS?"), high);
     // the same commands give the same offset with or without a frame between them
     let (mut s2, mut ui2, _) = session();
     for cmd in [":CHAN1:SCAL 0.01", ":CHAN1:OFFS 3", ":CHAN1:SCAL 0.5"] {
@@ -66,7 +67,7 @@ fn a_channel_offset_from_a_script_stays_in_the_range_of_its_scale() {
     }
     line(&mut s, &mut ui, &cv, ":CHAN1:SCAL 0.01;:CHAN1:OFFS 3;:CHAN1:SCAL 0.5");
     assert_eq!(ui.m.ch[0].offset, ui2.m.ch[0].offset);
-    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:OFFS?"), "2.000000E+00");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":CHAN1:OFFS?"), "3.000000E+00");
 }
 
 #[test]

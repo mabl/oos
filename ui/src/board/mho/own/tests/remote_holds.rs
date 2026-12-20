@@ -493,24 +493,20 @@ fn answers(a: [&str; 3]) -> [String; 3] {
     a.map(String::from)
 }
 
-// Break it catches: a setting limited by another held against a limit other than the one in force when it arrives (one
-// command at a time, in order), or the limiting setting sent first giving other than the step's view of the line gave:
-// an offset against the scale or probe the line sets after it, a trigger level against its source's scale set after it,
-// a position against a time base and depth set after it, a time base against a depth set after it; an input, a source
-// or a layout left out where the case applies. On one input alone the limited setting first gives 1.0 V where the step
-// gave 2.0 V (the scale, or the probe of 10, set after; 5.0 V first), 0.225 V for 3 V and 9.998 us for 99999.994 us. A
-// time base and a depth set after it no longer depend on their order where stock's rate gives the record
-// (`a_time_base_and_a_depth_give_stocks_time_base_in_either_order`).
+// The offset returns as soon as the gain or probe allows it. Trigger
+// level and horizontal position still take the limit at each command.
 #[test]
 fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
-    for (mask, source) in layouts().filter(|&(mask, source)| source == mask.trailing_zeros() as usize) {
+    for (mask, source) in layouts() {
         for c in (0..4).filter(|c| mask & (1 << c) != 0) {
             let n = c + 1;
             for limiting in [format!(":CHAN{n}:SCAL 1"), format!(":CHAN{n}:PROB 10")] {
                 let (line, first) = (format!(":CHAN{n}:OFFS 5;{limiting}"), format!("{limiting};:CHAN{n}:OFFS 5"));
-                let got = both_orders((mask, source), (200e-6, 10_000), (&line, &first), &format!(":CHAN{n}:OFFS?"));
-                if mask.count_ones() == 1 {
-                    assert_eq!(got, answers(["1.000000E+00", "2.000000E+00", "5.000000E+00"]), "{line}");
+                for cmd in [&line, &first] {
+                    for remote in [false, true] {
+                        let got = after_line(mask, source, (200e-6, 10_000), cmd, &format!(":CHAN{n}:OFFS?"), remote);
+                        assert_eq!(got, "5.000000E+00", "{mask} {source} {cmd} {remote}");
+                    }
                 }
             }
         }

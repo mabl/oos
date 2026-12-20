@@ -350,9 +350,7 @@ fn dho_grouped_commands_agree_with_the_last_writes() {
 #[cfg(oos_board = "dho")]
 #[test]
 fn legacy_dho_loses_only_the_listed_offset() {
-    // At 50 mV/div the first write is irreversibly clamped before the gain changes.
-    const KNOWN: &[(&str, f32, f32)] = &[("offset first", 2., 3.)];
-    let mut seen = Vec::new();
+    // The legacy loss at 50 mV/div has no exemption left.
     for (name, commands) in
         [("offset first", [":CHAN1:OFFS 3", ":CHAN1:SCAL 0.1"]), ("gain first", [":CHAN1:SCAL 0.1", ":CHAN1:OFFS 3"])]
     {
@@ -368,18 +366,12 @@ fn legacy_dho_loses_only_the_listed_offset() {
             send(&mut ui, &mut scpi, &cv, group, &commands.map(String::from));
             let actual = ui.m.ch[0].offset;
             let wanted = expected.effective.inputs[0].offset;
-            let mut observed = Settings::read(&ui.m, ui.m.holdoff.into());
-            observed.inputs[0].offset = wanted;
+            let observed = Settings::read(&ui.m, ui.m.holdoff.into());
             assert_eq!(observed, expected.effective, "{group:?} {name}");
             assert_eq!(wanted, 3.);
-            let diff = (name, actual, wanted);
-            assert_eq!(actual != wanted, KNOWN.iter().any(|k| k.0 == name), "{group:?}");
-            if actual != wanted && !seen.contains(&diff) {
-                seen.push(diff);
-            }
+            assert_eq!(actual, wanted);
         }
     }
-    assert_eq!(seen, KNOWN);
 }
 
 #[test]

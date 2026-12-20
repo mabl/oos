@@ -624,11 +624,18 @@ web interface's, take the front panel's path and are held at the step as before.
 next line and every query find the settings the own path applies; before, they found the setting as written until the
 next step (a unit, MHO984, 2026-12-14, CH1 alone at 20 ms/div and 100M: after `:TIM:MAIN:OFFS 0.2`, `:TIM:MAIN:OFFS?`
 answered `2.000000E-01` for 9.7 to 17.6 ms, and always in the same line, for a record that starts at the held
-`9.9999994E-02`; G-ACQ-73). Publication stays at the step. The commands of a line are held one at a time, in order, as
-separate lines are, so a setting limited by another is held against the values in force when it arrives: send the
-limiting setting first. On one input alone, with the step's view of the whole line before: `:CHAN1:OFFS 5;:CHAN1:SCAL 1`
-holds the offset to 1.0 V at 50 mV/div (2.0 V before), as does `:CHAN1:OFFS 5;:CHAN1:PROB 10`, where
-`:CHAN1:SCAL 1;:CHAN1:OFFS 5` keeps 5 V; `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V before); from
+`9.9999994E-02`; G-ACQ-73). Publication stays at the step. The commands of a line are held one at a time, in order,
+as separate lines are.
+
+The screen keeps each requested offset in probe-tip volts. At 50 mV/div with a 1x probe and a 1 V limit,
+`:CHAN1:OFFS 5;:CHAN1:OFFS?` answers 1 V. Either `:CHAN1:SCAL 1` or `:CHAN1:PROB 10` then restores 5 V where
+the calibration allows it. Sending the scale or probe first gives the same offset. Writing 1 V while held
+replaces the 5 V request. Each active input uses the limit for its gain and acquired band. The owner still
+refuses an unavailable calibration record. Inactive inputs keep their requests outside the capture. The demo
+uses nominal MHO900 limits. These offset examples have run on the host only.
+
+For level and position, send the limiting setting first. On one input alone at 50 mV/div,
+`:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V with the scale first); from
 2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
 record (`9.9999994E-02` before, and with the position last); from 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
 takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read), so the time base goes to the

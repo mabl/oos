@@ -475,7 +475,8 @@ impl Ui {
                 }
                 // around ground: the zero line keeps its place on the screen
                 if m.v_expand_gnd {
-                    m.ch[c].offset *= m.ch[c].volts_per_div() / old;
+                    let ch = &mut m.ch[c];
+                    ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
                 }
             }),
             Item::ChBias(c) => m.ch[c].bias += 0.01 * m.ch[c].volts_per_div() * d as f32,
@@ -490,7 +491,8 @@ impl Ui {
             }
             Item::LogIvl => m.log_ivl = step_index(m.log_ivl, logger::LOG_STEPS.len(), d),
             Item::ChOffset(c) => self.edit_fields(&[Field::Offset(c)], |m| {
-                m.ch[c].offset += d as f32 * m.ch[c].volts_per_div() / 25.0;
+                let ch = &mut m.ch[c];
+                ch.offset = (ch.offset + d as f32 * ch.volts_per_div() / 25.0).clamp(f32::MIN, f32::MAX);
             }),
             Item::HScale => self.edit_time(|m| {
                 let old = m.time_per_div();
