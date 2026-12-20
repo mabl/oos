@@ -47,7 +47,7 @@ impl Ui {
         let mut request = None;
         let (mut m, bad) = crate::store::parse_setup_with(text, |m, key, value| {
             if key != "holdoff" {
-                super::requests::set_live(m, key, value, true)?;
+                super::requests::set_live(m, key, value, Some(&self.requests))?;
                 self.requests.edit(m, Field::key(key));
                 return Ok(());
             }

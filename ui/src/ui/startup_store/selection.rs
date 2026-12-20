@@ -324,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn setup_writes_cannot_publish_two_trigger_sources() {
+        use crate::ui::mho_band_tests::screen;
+        for (first, second) in [("trig_la", "trig_ref"), ("trig_ref", "trig_la")] {
+            let (mut ui, _, mut scpi, cv) = screen(0);
+            let line = format!(":SYST:SET {first}=0;:SYST:SET {second}=1;:SYST:ERR?");
+            assert!(scpi.exec_line(&mut ui, &cv, &line).starts_with(b"-224,"));
+            let query = format!(":SYST:GET? {first};:SYST:GET? {second}");
+            assert_eq!(scpi.exec_line(&mut ui, &cv, &query), b"0;none");
+            let saved = crate::startup_text(&ui);
+            assert_eq!(selection(&saved, 4).as_deref(), Some("1 1\n"));
+            let (m, bad) = ui.live_setup(&format!("{first}=0\n{second}=1"));
+            assert_eq!(bad.len(), 1);
+            ui.m = m;
+            assert_eq!(scpi.exec_line(&mut ui, &cv, &query), b"0;none");
+            let line = format!(":SYST:SET {first}=none;:SYST:SET {second}=1;{query}");
+            assert_eq!(scpi.exec_line(&mut ui, &cv, &line), b"none;1");
+        }
+    }
+
+    #[test]
     fn setup_publication_distinguishes_the_live_layout_from_the_next_start() {
         use crate::ui::{mho_band_tests::screen, startup_store::Startup};
         let d = std::env::temp_dir().join(format!("oos-next-layout-{}", std::process::id()));

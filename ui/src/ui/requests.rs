@@ -14,12 +14,21 @@ use crate::model::*;
 
 /// Validate live setup inputs before the reader or the request store
 /// commits them. A rejected probe must leave the previous range intact.
-pub(crate) fn set_live(m: &mut Model, key: &str, value: &str, own: bool) -> Result<(), String> {
+pub(crate) fn set_live(m: &mut Model, key: &str, value: &str, own: Option<&Requests>) -> Result<(), String> {
     if matches!(Field::key(key), Some(Field::Probe(_))) && !crate::words::num(value).is_some_and(valid_probe) {
         return Err("invalid probe for the offset range".into());
     }
+    // Both selectors can be absent on the effective screen while one
+    // is still requested. A file with both would refuse the next start.
+    if let Some(r) = own.filter(|_| value != "none") {
+        if (key == "trig_ref" && r.trig_la.unwrap_or(m.trig_la).is_some())
+            || (key == "trig_la" && r.trig_ref.unwrap_or(m.trig_ref).is_some())
+        {
+            return Err("choose either a reference or a logic trigger source".into());
+        }
+    }
     crate::store::set(m, key, value)?;
-    if own {
+    if own.is_some() {
         let Some(Field::Fine(c)) = Field::key(key) else { return Ok(()) };
         // The step can follow the factor. Check their product in setup_factor
         // once both are known. The generic reader already checked finiteness.
@@ -218,7 +227,7 @@ impl Requests {
             self.edit(m, [Field::SetupWait(wait)]);
             return Ok(());
         }
-        set_live(m, key, value, false)?;
+        set_live(m, key, value, None)?;
         self.edit(m, Field::key(key));
         #[cfg(all(oos_board = "mho", target_os = "linux"))]
         if let Some(Field::Fine(c)) = Field::key(key) {
