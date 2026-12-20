@@ -1679,7 +1679,20 @@ none of it.
 
 ### 9.4 Measurement and analysis blocks
 
-- Counter: its gate and result words are not described here; OOS does not drive the counter (the MHO900 offers none).
+- Frequency counter (`hal/src/mho/counter.rs`, RT688, not yet verified on hardware):
+  the selected input uses its own level A. A sample above bits 15:4 sets the comparator. Otherwise a sample at
+  or below bits 31:20 clears it. Between those limits it keeps its state.
+  At 0x2210 put the input number (1 to 4) in bits 9:5 and 14:10, set bit 1 for Totalize and bit 0 to run.
+  Source code 0 in bits 9:5 deselects the analog input. Bit 0 stays set. Whether counting stops is unverified.
+  Clear by replacing bit 0 with bit 2 and then restoring the word. Changing the gate (0x2214, nominal 4 ns
+  units) also clears the counter. The gate spans one extra clock cycle. The conversion assumes the programmed
+  duration and nominal 250 ps ticks. The resulting timing error needs measurement.
+  Write 1 once to 0x2218 for a snapshot of four low/high pairs starting at 0x221c: first and last edge
+  distances from the gate boundaries, edge count and single period. Bit 31 of 0x2220 qualifies the gate result.
+  Bit 31 of 0x2238 reports a new period since the previous accepted request. Both flags are outside the values.
+  There is no gate completion flag or request acknowledgement. A missed request can repeat the entire snapshot.
+  Totalize reads the live count at 0x223c (low) and 0x2240 (high) independently of the snapshot.
+  The same count for one second also occurs at a separate address:
   0x0ee6b280 (1 s in 4 ns steps), once read as the counter's 1 s gate, is the auto trigger's timeout at its 1 s cap
   (0x2270, section 9.1), not a counter word. DVM: 0x2244 = 0x38, as on the DHO800/DHO900.
 - Logic analyser: on with 0x4008 bit 26. Thresholds in 0x12d4, low half pod 1 (D0 to D7), high half pod 2 (D8 to

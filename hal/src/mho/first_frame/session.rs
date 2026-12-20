@@ -267,8 +267,14 @@ impl Session {
         }
     }
 
+    /// A failed transfer invalidates the session. Leave only the mandatory shutdown
+    /// sequence to run in that case, without auxiliary register accesses.
+    pub fn can_request_stop(&self) -> bool {
+        !matches!(self.phase, Phase::Unconfigured | Phase::Invalid)
+    }
+
     pub fn request_stop(&mut self, io: &mut impl Io) -> Result<(), &'static str> {
-        if matches!(self.phase, Phase::Unconfigured | Phase::Invalid) {
+        if !self.can_request_stop() {
             return Err("the session has no configured acquisition to stop");
         }
         self.stop(io);
