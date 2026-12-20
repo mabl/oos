@@ -53,6 +53,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 mod average_single;
+#[cfg(test)]
+mod candidate;
 mod counter;
 mod overload;
 
@@ -1234,13 +1236,27 @@ fn vertical(
     current: &ff::Cal,
     book: &ff::Book,
 ) -> Result<(ff::Settings, ff::Cal), String> {
+    calibrated(w, from.sweep, |vertical| {
+        let key = |v: ff::Vertical| (v.scale_nv, v.band);
+        if key(vertical) == key(from.vertical) {
+            Ok(current.clone())
+        } else {
+            book.cal(&vertical)
+        }
+    })
+}
+
+fn calibrated(
+    w: &Wanted,
+    sweep: Sweep,
+    select: impl FnOnce(ff::Vertical) -> Result<ff::Cal, String>,
+) -> Result<(ff::Settings, ff::Cal), String> {
     let scale_nv = w.scale_nv.ok_or("the scale is not one of the 1 MOhm grid (1 mV/div to 10 V/div)")?;
     let coupling = w.coupling.ok_or("50 Ohm is not covered yet")?;
     let band = w.band.ok_or("of the bandwidth limits only 20 MHz is covered")?;
     let vertical = ff::Vertical { scale_nv, coupling, band };
-    let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, ..from };
-    let key = |v: ff::Vertical| (v.scale_nv, v.band);
-    let cal = if key(vertical) == key(from.vertical) { current.clone() } else { book.cal(&vertical)? };
+    let to = ff::Settings { offset_nv: w.offset_nv, level_nv: w.level_nv, vertical, sweep };
+    let cal = select(vertical)?;
     cal.check_gain(coupling)?;
     w.filter.coupling.check(&to, cal.offset_limit_nv())?;
     Ok((to, cal))
@@ -1760,6 +1776,7 @@ mod tests {
     mod depth_ceiling;
     mod effective;
     mod evaluation;
+    mod layouts;
     mod lifecycle;
     mod native_record;
     mod position;
@@ -2138,6 +2155,11 @@ mod tests {
     }
 
     fn book_with_input(channel: usize, selector: impl Fn(usize, i64) -> i32) -> ff::Book {
+        let [v, l, z, b, a] = payloads(channel, selector);
+        ff::channel_book(&v, &l, &z, &b, &a, 17, channel).unwrap()
+    }
+
+    fn payloads(channel: usize, selector: impl Fn(usize, i64) -> i32) -> [Vec<u8>; 5] {
         use oos_hal::mho::calfiles;
         let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
         let mut v = vec![0u8; f("cal_vertical.hex")];
@@ -2161,7 +2183,7 @@ mod tests {
         }
         let z: Vec<u8> = (0..f("cal_afe_zero.hex") / 4).flat_map(|i| (i as u32).to_le_bytes()).collect();
         let b: Vec<u8> = (0..f("cal_afe_bandwidth.hex") / 4).flat_map(|i| (i as u32).to_le_bytes()).collect();
-        ff::channel_book(&v, &l, &z, &b, &vec![0u8; f("cal_adc.hex")], 17, channel).unwrap()
+        [v, l, z, b, vec![0u8; f("cal_adc.hex")]]
     }
 
     fn fresh_session() -> ff::Session {

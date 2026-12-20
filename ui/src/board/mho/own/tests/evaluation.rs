@@ -38,7 +38,7 @@ fn step(seconds: f32) -> usize {
     tscales().iter().position(|&s| seconds == s).unwrap()
 }
 
-fn initial(source: usize) -> Settings {
+pub(super) fn initial(source: usize) -> Settings {
     let mut r = Settings::read(&Model::default(), 0.);
     for k in &mut r.inputs {
         k.scale = 0.05;
