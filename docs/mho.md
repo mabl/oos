@@ -450,6 +450,11 @@ outside its cell), the own path keeps the time base and depth and runs at 500 MS
 and the system page say 500 MSa/s, the record is longer than the screen and the position may go further than the
 stock system allows (to the record's ends). Auto takes the screen at 500 MSa/s there (at least 1k).
 
+**Trigger level and position follow the final record.** A wider source range can release a held
+level. A longer record can release a held position. Turning the knob adjusts the original request;
+writing the displayed limit keeps that value when the range widens. See the
+[host-tested SCPI examples](protocols/mho-acquisition.md) for the next unit check.
+
 **Time base takes priority over depth.** On one input or a pair with room for 10k, in Normal,
 `:ACQ:MDEP 1K;:TIM:SCAL 5e-8;:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?` should return
 `5.000000E-08;1.000000E+04;5.000000E+08`. The same applies in reverse order and with Auto.

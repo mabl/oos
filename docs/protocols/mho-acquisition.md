@@ -634,10 +634,25 @@ replaces the 5 V request. Each active input uses the limit for its gain and acqu
 refuses an unavailable calibration record. Inactive inputs keep their requests outside the capture. The demo
 uses nominal MHO900 limits. These offset examples have run on the host only.
 
-For level and position, send the limiting setting first. On one input alone at 50 mV/div,
-`:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V with the scale first); from
-2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
-record (`9.9999994E-02` before, and with the position last); from 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
+The final record determines the trigger level and position in either command order. At 1 GSa/s the screen
+selects 20 MHz on all channels before looking up the offset limits. It then centres the trigger range on
+the source's effective screen centre, or on zero for AC trigger coupling. At either endpoint it chooses a
+screen value that reads back inside the comparator range. For example, at 2.9 V/div with a 1x probe,
+DC trigger coupling and a -100 V offset, the nearest screen value to 86.95 V falls below the lower limit.
+The next higher value passes the [simulated owner's check](../../ui/src/board/mho/own/tests/evaluation.rs).
+
+Bench expectations for CH1 alone in Normal, with a 1x probe, zero offset, DC Edge on CH1 and room for 100M:
+
+- From 50 mV/div, `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1;:TRIG:EDGE:LEV?` should return `3.000000E+00`.
+  The intermediate limit is 0.225 V.
+- From 2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M;:TIM:OFFS?` should return
+  `9.9999994E-02` (99,999.994 us). The intermediate limit is 9.998 us.
+
+The [host tests](../../ui/src/board/mho/own/tests/remote_holds.rs) check both orders in one line,
+before the next step and after publication. These results still need a unit check. Writing the displayed
+limit replaces the request. A relative adjustment starts from the request.
+
+From 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
 holds 1k to 10k at 20 ns/div and 500 MSa/s, then makes 10k explicit. Time base and depth can arrive in either
 order: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and
 `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both take 1 us/div at 1k and 50 MSa/s, as the stock system does, and from CH1+CH4
