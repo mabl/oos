@@ -24,7 +24,7 @@ fn shapes() -> impl Iterator<Item = (u32, usize, ff::AcquisitionShape)> {
 /// The screen's holds at the standard memory limits, the 1 GSa/s cells not prepared.
 fn hold(m: &mut Model, shape: ff::AcquisitionShape) -> Vec<&'static str> {
     let limits: [Option<&OffsetLimits>; 4] = [None; 4];
-    own_target_within(m, limits, None, shape, false, shape.depth_ceiling(&oos_hal::model::Limits::standard()))
+    own_target_within(m, limits, shape, false, shape.depth_ceiling(&oos_hal::model::Limits::standard()))
 }
 
 /// The view `m`'s time base and depth give `shape` where the screen covers them without a hold (None otherwise).

@@ -91,17 +91,33 @@ fn a_window_of_the_500_msas_fallback_draws_the_trigger_at_zero() {
     }
 }
 
+// Break it catches: choosing by step count or seconds across a future gap, or rounding an exact ratio tie
+// towards the slower step. Today's covered steps have no interior gap, so omit steps on the real screen grid.
+#[test]
+fn gaps_take_the_nearest_time_base_by_ratio_and_the_faster_on_a_tie() {
+    use crate::board::mho::nearest_timebase;
+    let ts = tscales();
+    let step = |s| ts.iter().position(|&t| t == s).unwrap();
+    let at = |s, allowed: &[f32]| nearest_timebase(&ts, step(s), |i| allowed.contains(&ts[i])).map(|i| ts[i]);
+    assert_eq!(at(10e-6, &[2e-6, 50e-6]), Some(2e-6));
+    assert_eq!(at(10e-6, &[2e-6, 20e-6]), Some(20e-6));
+    assert_eq!(at(10e-6, &[5e-6, 50e-6]), Some(5e-6));
+    assert_eq!(at(5e-6, &[2e-6, 10e-6]), Some(10e-6));
+    assert_eq!(at(10e-6, &[]), None);
+}
+
 // Break it catches: the screen moving a time base that an admitted rate covers (stock's, or 500 MSa/s where stock's is
 // above those admitted), with or without the 1 GSa/s cell's Stray table, at any depth of the layout; a time base
 // kept that no view covers. Held: 1k from 50 ns/div down (a capture's frames beyond one read) and from 50 ms/div up
-// (the record and AUTO's timeout beyond the capture's limit). Every layout and input, Normal and an edge trigger.
+// (the record and AUTO's timeout beyond the capture's limit). Different coverage with the high cell, a depth
+// changed to keep the time base, or 1 GSa/s by fallback. Every layout and input, Normal and an edge trigger.
 #[test]
 fn the_screen_keeps_every_time_base_but_the_held_ends() {
     use crate::board::mho::own_target_within;
     let ts = tscales();
     let depths = crate::model::mdepths();
     let mut kept = 0;
-    for (_, _, shape) in layouts() {
+    for (mask, source, shape) in layouts() {
         let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
         for stray_ready in [false, true] {
             for (k, &(_, d)) in depths.iter().enumerate() {
@@ -109,12 +125,34 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
                     continue;
                 }
                 for (i, &t) in ts.iter().enumerate() {
-                    let Some(s) = ff::timebase_key(t as f64) else { continue };
+                    let s = ff::timebase_key(t as f64).unwrap_or_else(|| (f64::from(t) * 1e15).round() as i64);
                     let mut m = Model { tscale: i, mdepth: k, ..Model::default() };
-                    let held = own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
-                    let ends = (d == 1000 && s <= 50_000_000) || (d == 0 && s <= 50_000_000) || s >= 50_000_000_000_000;
-                    let case = format!("{:#06b} {} fs {d} ready {stray_ready}: {held:?}", shape.mask(), s);
-                    assert_eq!(m.tscale != i, ends, "{case}");
+                    m.set_trigger_wave(WaveId::Ch(source), false);
+                    let held = own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
+                    let case = format!("{mask:#06b} CH{} {s} fs {d} ready {stray_ready}: {held:?}", source + 1);
+                    let h = ff::Horizontal { timebase_fs: s, depth: d as u32, delay_fs: 0 };
+                    let covered = |cells| shape.view(&h, ff::Processing::Normal, cells).is_ok();
+                    let cells = ff::RateCells::when(stray_ready, true, ff::Processing::Normal);
+                    let fast = d <= 1000 && s <= 50_000_000;
+                    let slow = s >= 50_000_000_000_000;
+                    assert_eq!(covered(cells), s >= ff::TIMEBASE_MIN_FS && !fast && !slow, "{case}");
+                    assert_eq!(covered(cells), covered(ff::RateCells::STANDARD), "{case}");
+                    // Auto at 1 GSa/s grows to 1M at 100 us/div. At fixed 1k only 100 ns/div uses that cell.
+                    let high = stray_ready && mask.count_ones() == 1;
+                    let expected = if fast && high && d == 0 {
+                        200e-6
+                    } else if fast && high {
+                        200e-9
+                    } else if fast {
+                        100e-9
+                    } else if s < ff::TIMEBASE_MIN_FS {
+                        1e-9
+                    } else if slow {
+                        20e-3
+                    } else {
+                        t
+                    };
+                    assert_eq!((ts[m.tscale], m.mdepth, m.trig_src), (expected, k, source), "{case}");
                     kept += usize::from(m.tscale == i);
                 }
             }
@@ -144,9 +182,9 @@ fn a_second_look_of_the_holds_changes_nothing() {
                         for i in (0..ts.len()).filter(|&i| ff::timebase_key(ts[i] as f64).is_some()) {
                             let mut m = Model { tscale: i, mdepth: k, acq, trig_type, ..Model::default() };
                             m.set_trigger_wave(WaveId::Ch(source), false);
-                            own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
+                            own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
                             let once = m.clone();
-                            let again = own_target_within(&mut m, [None; 4], None, shape, stray_ready, ceiling);
+                            let again = own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
                             let case = format!(
                                 "{:#06b} CH{} ready {stray_ready} {acq:?} {trig_type:?} {} at {} s/div",
                                 shape.mask(),

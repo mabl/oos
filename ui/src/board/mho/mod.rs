@@ -92,9 +92,6 @@ pub const OWN_ARG: &str = "--mho-own";
 /// What `hold_to` keeps for its next look: of the one screen of the process, of each test thread's own screen in the
 /// tests (`held`).
 struct Held {
-    /// The screen's time base step `hold_to` left last (`usize::MAX`: none yet): the direction a step not covered came
-    /// from, so that turning the knob passes a gap of time bases not covered instead of falling back into it.
-    tscale: std::sync::atomic::AtomicUsize,
     acq: std::sync::atomic::AtomicU8,
     /// Last accepted holdoff in the screen's units (f32 seconds).
     holdoff: std::sync::atomic::AtomicU32,
@@ -102,12 +99,8 @@ struct Held {
 
 impl Held {
     const fn new() -> Self {
-        use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize};
-        Held {
-            tscale: AtomicUsize::new(usize::MAX),
-            acq: AtomicU8::new(AcqMode::Normal as u8),
-            holdoff: AtomicU32::new(0),
-        }
+        use std::sync::atomic::{AtomicU32, AtomicU8};
+        Held { acq: AtomicU8::new(AcqMode::Normal as u8), holdoff: AtomicU32::new(0) }
     }
 }
 
@@ -244,7 +237,7 @@ impl Board for Mho {
     /// While the own start's thread acquires (`own::ACTIVE`): first the start's scale, offset and trigger level into
     /// the screen, once (`own::seed`); then every setting the own start does not cover back at the first target's
     /// value, CH4's scale onto the grid, its offset and the level into their limits (`own::LIMITS`), and which were
-    /// put back, for the screen to say (`own_hold`); the held time base, mode and holdoff kept for the next look.
+    /// put back, for the screen to say (`own_hold`); the held mode and holdoff kept for the next look.
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
         if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
@@ -254,7 +247,6 @@ impl Board for Mho {
         }
         let (back, shape, channel) = own_hold(m)?;
         held().holdoff.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        held().tscale.store(m.tscale, std::sync::atomic::Ordering::Relaxed);
         held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
@@ -486,7 +478,7 @@ fn own_active() -> bool {
 }
 
 /// The screen's holds of `Mho::hold_to` on `m` without the seed and without keeping anything for the next look: the
-/// mode entry, `own_target_with_stray` and the holdoff, from the time base, mode and holdoff held last. What was put
+/// mode entry, `own_target_with_stray` and the holdoff, from the mode and holdoff held last. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
     let Some((shape, channel)) = own_started() else {
@@ -494,7 +486,6 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
         return None;
     };
     let test = test_own_hold_get();
-    let last = Some(held().tscale.load(std::sync::atomic::Ordering::Relaxed)).filter(|&t| t != usize::MAX);
     if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
         && shape.supports_processing(own_processing(m))
     {
@@ -502,18 +493,12 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     }
     #[cfg(target_os = "linux")]
     let mut back = if test.is_some() {
-        own_target_with_stray(m, [None; 4], last, shape, stray_ready())
+        own_target_with_stray(m, [None; 4], shape, stray_ready())
     } else {
-        own_target_with_stray(
-            m,
-            crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref),
-            last,
-            shape,
-            stray_ready(),
-        )
+        own_target_with_stray(m, crate::board::lock(&own::LIMITS).each_ref().map(Option::as_ref), shape, stray_ready())
     };
     #[cfg(not(target_os = "linux"))]
-    let mut back = own_target_with_stray(m, [None; 4], last, shape, test.is_some());
+    let mut back = own_target_with_stray(m, [None; 4], shape, test.is_some());
     if let Err(why) = own_holdoff(m.holdoff as f64) {
         m.holdoff = f32::from_bits(held().holdoff.load(std::sync::atomic::Ordering::Relaxed));
         back.push(why);
@@ -832,33 +817,13 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; an unsupported depth
 /// to 10k, a depth above the unit's memory limit to the deepest within it (`own_target_within`); a time base not
-/// covered to the nearest covered one at the depth (`own_target_from`: onward in the knob's direction); a position
+/// covered to the nearest covered one at the depth (`nearest_timebase`); a position
 /// beyond its limit to the
 /// limit) and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and STOP and what only the screen does (display,
 /// measurements, cursors) stay the screen's.
 #[cfg(test)]
 fn own_target(m: &mut Model, limits: Option<&OffsetLimits>) -> Vec<&'static str> {
-    own_target_from(m, [limits, None], None, 3, false)
-}
-
-/// `own_target` with the step `last` the screen's time base held before (`Held::tscale`): a step not covered moves on
-/// to the next covered one in the direction it came from (the knob turned past a gap), else, without a direction, to
-/// the nearest covered one.
-#[cfg(test)]
-fn own_target_from(
-    m: &mut Model,
-    limits: [Option<&OffsetLimits>; 2],
-    last: Option<usize>,
-    channel: usize,
-    pair: bool,
-) -> Vec<&'static str> {
-    let mask = if pair { 9 } else { 1 << channel };
-    let mut by_channel = [None; 4];
-    by_channel[channel] = limits[0];
-    if pair {
-        by_channel[3] = limits[1];
-    }
-    own_target_shape(m, by_channel, last, own_shape(mask, channel))
+    own_target_shape(m, [None, None, None, limits], own_shape(8, 3))
 }
 
 fn own_shape(mask: u32, channel: usize) -> oos_hal::mho::first_frame::AcquisitionShape {
@@ -871,10 +836,9 @@ fn own_shape(mask: u32, channel: usize) -> oos_hal::mho::first_frame::Acquisitio
 fn own_target_shape(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
-    last: Option<usize>,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
 ) -> Vec<&'static str> {
-    own_target_with_stray(m, limits, last, shape, false)
+    own_target_with_stray(m, limits, shape, false)
 }
 
 const DEPTH_CEILING_HOLD: &str = "the memory depth above the unit's memory limit";
@@ -885,11 +849,10 @@ const AVERAGE_BOUND_HOLD: &str = "the Average depth (provisional bound)";
 fn own_target_with_stray(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
-    last: Option<usize>,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
     stray_ready: bool,
 ) -> Vec<&'static str> {
-    own_target_within(m, limits, last, shape, stray_ready, own_ceiling(shape))
+    own_target_within(m, limits, shape, stray_ready, own_ceiling(shape))
 }
 
 /// The screen's record ceiling of `shape` (`AcquisitionShape::depth_ceiling`): the unit's limits as the process
@@ -922,6 +885,17 @@ fn auto_within(
     }
 }
 
+/// Nearest fallback to an uncovered step on the increasing screen grid (ADR 9002). Only the first candidate
+/// on either side can win. Compare the ratios asked/fast and slow/asked exactly in fs, faster on a tie.
+/// Screen steps below the hardware grid have candidates only on the slow side.
+fn nearest_timebase(ts: &[f32], asked: usize, admits: impl Fn(usize) -> bool) -> Option<usize> {
+    let fast = (0..asked).rev().find(|&i| admits(i));
+    let slow = (asked + 1..ts.len()).find(|&i| admits(i));
+    let (Some(a), Some(b)) = (fast, slow) else { return fast.or(slow) };
+    let fs = |i: usize| oos_hal::mho::first_frame::timebase_key(ts[i] as f64).map(i128::from);
+    Some(if fs(asked)?.pow(2) <= fs(a)? * fs(b)? { a } else { b })
+}
+
 /// The screen held to what the own path covers (`own_target`), the depth also within `ceiling`: an explicit depth
 /// above it, and Auto where its prepared record at the time base is above it, take the deepest selector within it
 /// (`DepthCeiling::selector`), named; the time base, the 1 GSa/s band hold, the offsets, the level and the position
@@ -929,7 +903,6 @@ fn auto_within(
 fn own_target_within(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
-    last: Option<usize>,
     shape: oos_hal::mho::first_frame::AcquisitionShape,
     stray_ready: bool,
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
@@ -1004,15 +977,7 @@ fn own_target_within(
     if pin(at(m.tscale).is_none(), "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
         // An unsupported setting must not select the unqualified high-rate cell by fallback.
         let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
-        let now = ts[m.tscale];
-        let far = |i: usize| (ts[i] / now).ln().abs();
-        let onward = match last.filter(|&l| l < ts.len()) {
-            Some(l) if l < m.tscale => (m.tscale + 1..ts.len()).find(|&i| fallback(i)),
-            Some(l) if l > m.tscale => (0..m.tscale).rev().find(|&i| fallback(i)),
-            _ => None,
-        };
-        let nearest = || (0..ts.len()).filter(|&i| fallback(i)).min_by(|&a, &b| far(a).total_cmp(&far(b)));
-        if let Some(i) = onward.or_else(nearest) {
+        if let Some(i) = nearest_timebase(&ts, m.tscale, fallback) {
             m.tscale = i;
         }
     }
@@ -1063,11 +1028,11 @@ fn own_target_within(
         taken.acq = AcqMode::Normal;
         *m = taken;
         merge_holds(&mut back, vec!["the acquisition mode"]);
-        merge_holds(&mut back, own_target_within(m, limits, last, shape, stray_ready, ceiling));
+        merge_holds(&mut back, own_target_within(m, limits, shape, stray_ready, ceiling));
     } else if ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m)) != cells {
         // the mode or the trigger type held above can change the rate cells the time base, the band and the position
         // were judged with: judged once more with the final ones, so that the next look holds nothing
-        merge_holds(&mut back, own_target_within(m, limits, last, shape, stray_ready, ceiling));
+        merge_holds(&mut back, own_target_within(m, limits, shape, stray_ready, ceiling));
     }
     back
 }
@@ -1313,7 +1278,7 @@ mod tests {
                 for k in &mut m.ch {
                     k.bw = crate::model::BW_AUTO;
                 }
-                let held = own_target_with_stray(&mut m, [None; 4], None, shape, ready);
+                let held = own_target_with_stray(&mut m, [None; 4], shape, ready);
                 assert_eq!(m.tscale, fast, "the time base stays");
                 if ready && shape.lanes() == 1 {
                     assert!(held.contains(&"wider bandwidth at 1 GSa/s (20 MHz only)"));
@@ -1321,7 +1286,7 @@ mod tests {
                     assert!(m.ch.iter().all(|k| k.bw == crate::model::BW_AUTO), "the requests stay");
                     // stock's 2 GSa/s at 500 ns/div: 500 MSa/s, never the 1 GSa/s cell by fallback
                     m.tscale = faster;
-                    own_target_with_stray(&mut m, [None; 4], None, shape, ready);
+                    own_target_with_stray(&mut m, [None; 4], shape, ready);
                     assert_eq!((m.tscale, m.bw_held), (faster, false), "500 MSa/s with the full bandwidth");
                 } else {
                     let band_or_time = |h: &&str| h.contains("1 GSa/s") || h.starts_with("the time base");
@@ -1411,13 +1376,13 @@ mod tests {
         m.ch[0].on = true;
         m.ch[3].on = false;
         m.trig_src = 3;
-        let held = own_target_shape(&mut m, [None; 4], None, shape);
+        let held = own_target_shape(&mut m, [None; 4], shape);
         assert!(held.contains(&"CH1"));
         assert!(held.contains(&"CH4 off"));
         assert_eq!(m.trig_src, 3);
         assert_eq!(m.ch.each_ref().map(|c| c.on), [false, true, true, true]);
         m.trig_src = 0;
-        assert!(own_target_shape(&mut m, [None; 4], None, shape).contains(&"the trigger source"));
+        assert!(own_target_shape(&mut m, [None; 4], shape).contains(&"the trigger source"));
         assert_eq!(m.trig_src, 1);
     }
 
@@ -1429,7 +1394,7 @@ mod tests {
         m.tscale = crate::model::tscales().iter().position(|&s| s == 0.01).unwrap();
         let before = (m.mdepth, m.tscale);
         m.acq = AcqMode::Average;
-        assert!(own_target_shape(&mut m, [None; 4], None, shape).contains(&"the acquisition mode"));
+        assert!(own_target_shape(&mut m, [None; 4], shape).contains(&"the acquisition mode"));
         assert_eq!((m.mdepth, m.tscale, m.acq), (before.0, before.1, AcqMode::Normal));
     }
 
@@ -1437,7 +1402,8 @@ mod tests {
     fn the_pair_holds_the_mask_and_keeps_each_triggers_own_level() {
         use crate::model::WaveId;
         let mut m = Model::default();
-        own_target_from(&mut m, [None; 2], None, 0, true);
+        let pair = own_shape(9, 0);
+        own_target_shape(&mut m, [None; 4], pair);
         m.set_trigger_wave(WaveId::Ch(0), false);
         m.trig_level = 0.02;
         m.set_trigger_wave(WaveId::Ch(3), false);
@@ -1447,7 +1413,7 @@ mod tests {
         m.ch[0].on = false;
         m.ch[1].on = true;
         m.ch[3].coupling = Coupling::Dc50;
-        let held = own_target_from(&mut m, [None; 2], None, 0, true);
+        let held = own_target_shape(&mut m, [None; 4], pair);
         for name in ["CH1 off", "CH2", "50 Ohm", "the trigger source"] {
             assert!(held.contains(&name), "{held:?}");
         }
@@ -1455,7 +1421,7 @@ mod tests {
         assert_eq!(m.trigger_wave(), WaveId::Ch(3));
         assert_eq!(m.trig_level, 0.03);
         m.set_trigger_wave(WaveId::Ch(1), false);
-        own_target_from(&mut m, [None; 2], None, 0, true);
+        own_target_shape(&mut m, [None; 4], pair);
         assert_eq!(m.trigger_wave(), WaveId::Ch(0));
         assert_eq!(m.trig_level, 0.02);
     }
@@ -1494,19 +1460,13 @@ mod tests {
         (m.tscale, m.mdepth) = (step(200e-6), depth(10_000_000));
         m.mdepth = 0;
         assert!(own_target(&mut m, None).is_empty(), "Auto");
+        let time_base = ["the time base (1k and Auto from 100 ns/div, up to 20 ms/div)"];
         (m.tscale, m.mdepth) = (step(50e-9), depth(1000));
-        assert_eq!(own_target(&mut m, None).len(), 1);
+        assert_eq!(own_target(&mut m, None), time_base);
         assert_eq!(ts[m.tscale], 100e-9, "1k: a capture's frames beyond one read at 50 ns/div");
         (m.tscale, m.mdepth) = (step(50e-3), depth(10_000));
-        own_target(&mut m, None);
+        assert_eq!(own_target(&mut m, None), time_base);
         assert_eq!(ts[m.tscale], 20e-3, "beyond 20 ms/div");
-        // the knob turned past the covered steps: no covered step beyond in its direction, the nearest one (the only
-        // steps not covered are at the fast and the slow end)
-        for (from, to, d, now) in [(200e-9, 50e-9, 1000, 100e-9), (20e-3, 50e-3, 10_000, 20e-3)] {
-            (m.tscale, m.mdepth) = (step(to), depth(d));
-            assert_eq!(own_target_from(&mut m, [None; 2], Some(step(from)), 3, false).len(), 1);
-            assert_eq!(ts[m.tscale], now, "{} to {} s/div at {}", from, to, d);
-        }
         // the position: within 5 divisions less a sample of the centre
         (m.tscale, m.mdepth, m.delay) = (step(2e-6), depth(10_000), -4e-6);
         assert!(own_target(&mut m, None).is_empty());
@@ -1553,7 +1513,7 @@ mod tests {
                 for choice in [0, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] {
                     let fresh = || {
                         let mut m = Model { trig_src: source, ..Model::default() };
-                        own_target_within(&mut m, [None; 4], None, shape, false, shape.depth_ceiling(&standard));
+                        own_target_within(&mut m, [None; 4], shape, false, shape.depth_ceiling(&standard));
                         (m.tscale, m.mdepth) = (step(200e-6), at(choice));
                         m
                     };
@@ -1564,14 +1524,14 @@ mod tests {
                     };
                     // the standard limits: what the lanes cover, as before
                     let mut m = fresh();
-                    let before = own_target_with_stray(&mut m.clone(), [None; 4], None, shape, false);
-                    let held = own_target_within(&mut m, [None; 4], None, shape, false, shape.depth_ceiling(&standard));
+                    let before = own_target_with_stray(&mut m.clone(), [None; 4], shape, false);
+                    let held = own_target_within(&mut m, [None; 4], shape, false, shape.depth_ceiling(&standard));
                     assert_eq!(held, before);
                     assert!(!held.contains(&DEPTH_CEILING_HOLD) && !held.contains(&AUTO_CEILING_HOLD));
                     for points in [1000, 2500, 10_000, 99_999, 100_000, 1_000_000] {
                         let limit = ceiling(lanes, points);
                         let mut m = fresh();
-                        let held = own_target_within(&mut m, [None; 4], None, shape, false, limit);
+                        let held = own_target_within(&mut m, [None; 4], shape, false, limit);
                         let h = ff::Horizontal {
                             timebase_fs: ff::timebase_key(ts[m.tscale] as f64).unwrap(),
                             depth: depths[m.mdepth].1 as u32,
@@ -1595,7 +1555,7 @@ mod tests {
                             );
                             assert_eq!(depths[m.mdepth].1, covered, "Auto and a depth within the limit stay");
                         }
-                        assert!(own_target_within(&mut m, [None; 4], None, shape, false, limit).is_empty(), "settled");
+                        assert!(own_target_within(&mut m, [None; 4], shape, false, limit).is_empty(), "settled");
                     }
                 }
             }
@@ -1613,35 +1573,35 @@ mod tests {
         let single = own_shape(1, 0);
         // Auto at 100 us/div is 1M at 1 GSa/s, held at 20 MHz; 1k there is 1 MSa/s, its band released
         let mut m = Model { tscale: step(100e-6), mdepth: 0, ..Model::default() };
-        own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 100_000_000));
+        own_target_within(&mut m, [None; 4], single, true, ceiling(1, 100_000_000));
         assert!(m.bw_held);
         m.delay = 499.5e-6;
-        let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
+        let held = own_target_within(&mut m, [None; 4], single, true, ceiling(1, 1000));
         assert!(held.contains(&AUTO_CEILING_HOLD), "{held:?}");
         assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (100e-6, 1000, false));
         assert!(held.contains(&"the horizontal position (the trigger point inside the record)"), "{held:?}");
         // 10k at 1 us/div is 1 GSa/s; 1k there is 50 MSa/s, a fraction of a sample per pixel: the time base stays, the
         // band released
         let mut m = Model { tscale: step(1e-6), mdepth: at(10_000), ..Model::default() };
-        own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 100_000_000));
+        own_target_within(&mut m, [None; 4], single, true, ceiling(1, 100_000_000));
         assert!(m.bw_held);
-        let held = own_target_within(&mut m, [None; 4], None, single, true, ceiling(1, 1000));
+        let held = own_target_within(&mut m, [None; 4], single, true, ceiling(1, 1000));
         assert!(held.contains(&DEPTH_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
         assert_eq!((ts[m.tscale], depths[m.mdepth].1, m.bw_held), (1e-6, 1000, false));
         // Auto at 2 us/div is 10k at 500 MSa/s (the initial rate of 4 GSa/s is not admitted): the time base stays;
         // above a 1k limit 1k at 50 MSa/s is judged there and the time base stays
         let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
-        let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 100_000_000));
+        let held = own_target_within(&mut m, [None; 4], single, false, ceiling(1, 100_000_000));
         assert_eq!((ts[m.tscale], m.mdepth), (2e-6, 0), "{held:?}");
         let mut m = Model { tscale: step(2e-6), mdepth: 0, ..Model::default() };
-        let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, 1000));
+        let held = own_target_within(&mut m, [None; 4], single, false, ceiling(1, 1000));
         assert_eq!((ts[m.tscale], depths[m.mdepth].1), (2e-6, 1000));
         assert!(held.contains(&AUTO_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
         // a depth the pair does not cover falls back to 10k, then to the limit
         let pair = own_shape(9, 0);
         for (points, depth) in [(50_000_000, 10_000), (1000, 1000)] {
             let mut m = Model { tscale: step(20e-3), mdepth: at(100_000_000), ..Model::default() };
-            own_target_within(&mut m, [None; 4], None, pair, false, ceiling(2, points));
+            own_target_within(&mut m, [None; 4], pair, false, ceiling(2, points));
             assert_eq!(depths[m.mdepth].1, depth);
         }
         // Average's entry from Auto keeps Auto; Auto's record above a 1k limit takes 1k, as in Normal
@@ -1649,7 +1609,7 @@ mod tests {
             let mut m = Model { tscale: step(200e-6), mdepth: 0, acq: AcqMode::Average, ..Model::default() };
             own_mode_entry(&mut m);
             assert_eq!(m.mdepth, 0, "the entry keeps Auto");
-            let held = own_target_within(&mut m, [None; 4], None, single, false, ceiling(1, points));
+            let held = own_target_within(&mut m, [None; 4], single, false, ceiling(1, points));
             assert_eq!(
                 (depths[m.mdepth].1, m.acq, held.contains(&AUTO_CEILING_HOLD)),
                 (depth, AcqMode::Average, points == 1000),
@@ -1674,7 +1634,7 @@ mod tests {
             }
             own_mode_entry(&mut m);
             assert_eq!(depths[m.mdepth].1, asked, "the entry keeps {asked}");
-            let held = own_target_within(&mut m, [None; 4], None, shape, false, ceiling(lanes, 100_000_000));
+            let held = own_target_within(&mut m, [None; 4], shape, false, ceiling(lanes, 100_000_000));
             assert_eq!((depths[m.mdepth].1, m.acq), (depth, AcqMode::Average), "{asked}: {held:?}");
             assert!(why.map_or(held.is_empty(), |w| held.contains(&w)), "{asked}: {held:?}");
         }
@@ -1767,7 +1727,7 @@ mod tests {
     }
 
     fn hold(m: &mut Model, shape: oos_hal::mho::first_frame::AcquisitionShape) -> Vec<&'static str> {
-        own_target_with_stray(m, [None; 4], None, shape, true)
+        own_target_with_stray(m, [None; 4], shape, true)
     }
 
     fn requests(m: &Model) -> [usize; 4] {
@@ -1787,15 +1747,15 @@ mod tests {
                 (m.ch[i].offset, m.trig_level) = (-2.0, 2.0);
                 let mut limits = [None; 4];
                 limits[i] = Some(&bands);
-                let first = own_target_with_stray(&mut m, limits, None, shape, true);
+                let first = own_target_with_stray(&mut m, limits, shape, true);
                 assert!(first.contains(&WIDER), "CH{}: {first:?}", i + 1);
                 assert_eq!(m.ch[i].offset, kept.0, "CH{} {full} V full, {narrow} V at 20 MHz", i + 1);
                 assert!((m.trig_level - kept.1).abs() < 1e-6, "CH{}: {}", i + 1, m.trig_level);
                 let settled = m.clone();
-                assert!(own_target_with_stray(&mut m, limits, None, shape, true).is_empty(), "the first step is final");
+                assert!(own_target_with_stray(&mut m, limits, shape, true).is_empty(), "the first step is final");
                 assert_eq!(m, settled);
                 m.tscale = timebase(2e-6);
-                own_target_with_stray(&mut m, limits, None, shape, true);
+                own_target_with_stray(&mut m, limits, shape, true);
                 assert_eq!((m.bw_held, requests(&m)), (false, [crate::model::BW_AUTO; 4]));
                 assert_eq!(m.ch[i].offset, -1.0, "500 MSa/s: the full band's limit");
             }
