@@ -433,7 +433,13 @@ Where the stock rate is above the rates the own path takes (2 or 4 GSa/s, and 1 
 outside its cell), the own path keeps the time base and depth and runs at 500 MSa/s: `:ACQuire:SRATe?`, the top bar
 and the system page say 500 MSa/s, the record is longer than the screen and the position may go further than the
 stock system allows (to the record's ends). Auto takes the screen at 500 MSa/s there (at least 1k). Host-tested only;
-the time base is held only at 1k from 50 ns/div down and from 50 ms/div up.
+the time base is held only at 1k (including Auto's minimum) from 50 ns/div down and from 50 ms/div up.
+
+When the screen moves the time base, it chooses a step at 500 MSa/s or less using the effective trigger and
+acquisition mode. For example, with one input, Stray ready, Normal and a fixed 1k record, 50 ns/div moves to
+200 ns/div at 500 MSa/s for Edge or a Slope trigger held to Edge. Pulse keeps its trigger and takes 100 ns/div
+at 500 MSa/s. Selecting 100 ns/div directly with Edge still gives 1 GSa/s.
+
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).

@@ -161,15 +161,51 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
     assert!(kept > 0);
 }
 
-// Break it catches: the screen's holds leaving a setting that a second look changes again: the rate cells judged
-// before the mode or the trigger type was held (Peak, High res or Average, or a Slope trigger, at the 1 GSa/s cell of
-// one input with the Stray table: the time base and band of 500 MSa/s, then the mode held to Normal, and the next
-// look holds the band to 20 MHz). Every layout and input, both Stray states, the modes and trigger types, every depth
-// and time base.
+// Break it catches: holding Slope to Edge turns a fallback at 100 ns/div into a direct request for 1 GSa/s.
+#[test]
+fn a_held_trigger_cannot_select_one_gsas_by_fallback() {
+    use crate::board::mho::own_target_within;
+    use crate::model::{TrigType, WhenKind};
+    let ts = tscales();
+    let k = crate::model::mdepths().iter().position(|d| d.1 == 1000).unwrap();
+    for (mask, source, shape) in layouts() {
+        let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
+        for trig_type in [TrigType::Slope, TrigType::Edge, TrigType::Pulse] {
+            let mut m = Model {
+                tscale: ts.iter().position(|&s| s == 50e-9).unwrap(),
+                mdepth: k,
+                acq: AcqMode::Normal,
+                trig_type,
+                trig_when: WhenKind::Gt,
+                ..Model::default()
+            };
+            m.set_trigger_wave(WaveId::Ch(source), false);
+            let held = own_target_within(&mut m, [None; 4], shape, true, ceiling);
+            let case = format!("{mask:#06b} CH{} {trig_type:?}: {held:?}", source + 1);
+            let pulse = trig_type == TrigType::Pulse;
+            assert_eq!(m.trig_type, if pulse { TrigType::Pulse } else { TrigType::Edge }, "{case}");
+            assert_eq!(held.contains(&"the trigger type"), trig_type == TrigType::Slope, "{case}");
+            assert_eq!((m.trig_src, m.mdepth, m.acq), (source, k, AcqMode::Normal), "{case}");
+            let timebase_fs = ff::timebase_key(ts[m.tscale] as f64).unwrap();
+            let h = ff::Horizontal { timebase_fs, depth: 1000, delay_fs: 0 };
+            let cells = ff::RateCells::when(true, !pulse, ff::Processing::Normal);
+            let v = shape.view(&h, ff::Processing::Normal, cells).unwrap();
+            let ns = if !pulse && shape.lanes() == 1 { 200 } else { 100 };
+            assert_eq!((timebase_fs, v.rate), (ns * 1_000_000, 500_000_000), "{case}");
+            let once = m.clone();
+            assert!(own_target_within(&mut m, [None; 4], shape, true, ceiling).is_empty() && m == once, "{case}");
+        }
+    }
+}
+
+// Break it catches: a rejected mode or trigger leaves a fallback at 1 GSa/s or a setting the next look changes.
+// Every layout and input, both Stray states, every depth and time base.
 #[test]
 fn a_second_look_of_the_holds_changes_nothing() {
-    use crate::board::mho::own_target_within;
+    use crate::board::mho::{own_target_within, test_own_seeded, Mho};
+    use crate::board::Board as _;
     use crate::model::TrigType;
+    test_own_seeded();
     let ts = tscales();
     let depths = crate::model::mdepths();
     let mut looked = 0;
@@ -193,6 +229,10 @@ fn a_second_look_of_the_holds_changes_nothing() {
                                 ts[i]
                             );
                             assert!(m == once && again.is_empty(), "{case}: {again:?}");
+                            if m.tscale != i {
+                                let v = preview(shape, &Mho.want(&m), ceiling, stray_ready).expect(&case);
+                                assert!(v.rate <= ff::RATE_MAX, "{case}: {} Sa/s", v.rate);
+                            }
                             looked += 1;
                         }
                     }

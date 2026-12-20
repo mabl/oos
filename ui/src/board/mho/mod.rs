@@ -910,9 +910,6 @@ fn own_target_within(
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
-    // the model and the holds before Average's bound, taken again in Normal where the bound cut the depth and Average
-    // is then not covered (below)
-    let mut before_bound: Option<Model> = None;
     let mut pin = |differs: bool, what: &'static str| {
         if differs {
             back.push(what);
@@ -940,6 +937,10 @@ fn own_target_within(
     if pin(!shape.supports_processing(own_processing(m)), "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
+    // An unsupported trigger becomes Edge before choosing rate cells: Edge can admit 1 GSa/s.
+    if pin(!matches!(m.trig_type, TrigType::Edge | TrigType::Pulse), "the trigger type") {
+        m.trig_type = TrigType::Edge;
+    }
     let depths = crate::model::mdepths();
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
     // a depth the lanes do not cover falls back to 10k in every mode before Average's limit is judged, so that a depth
@@ -950,11 +951,9 @@ fn own_target_within(
     ) {
         m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
     }
+    let before_bound = m.mdepth;
     if m.acq == AcqMode::Average {
         let max = ff::average_depth_bound(shape.is_pair()) as u64;
-        if points(m.mdepth) > max {
-            before_bound = Some(m.clone());
-        }
         if pin(points(m.mdepth) > max, AVERAGE_BOUND_HOLD) {
             m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
         }
@@ -974,12 +973,28 @@ fn own_target_within(
         let depth = auto_within(depth, timebase_fs, shape, cells, ceiling);
         shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal, cells).ok()
     };
-    if pin(at(m.tscale).is_none(), "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
+    let mut step = m.tscale;
+    if at(step).is_none() {
         // An unsupported setting must not select the unqualified high-rate cell by fallback.
         let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
         if let Some(i) = nearest_timebase(&ts, m.tscale, fallback) {
-            m.tscale = i;
+            step = i;
         }
+    }
+    // A rejected mode can change the rate cells and the depth bound. Judge Normal from the original step
+    // and depth: a provisional fallback must never become a direct request for 1 GSa/s.
+    let processing = own_processing(m);
+    let covered =
+        processing != ff::Processing::Normal && at(step).is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
+    if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
+        m.acq = AcqMode::Normal;
+        m.mdepth = before_bound;
+        back.retain(|&w| w != AVERAGE_BOUND_HOLD && w != DEPTH_CEILING_HOLD);
+        back.extend(own_target_within(m, limits, shape, stray_ready, ceiling));
+        return back;
+    }
+    if pin(step != m.tscale, "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
+        m.tscale = step;
     }
     if pin(at(m.tscale).is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
         m.mdepth = selector.unwrap_or(m.mdepth);
@@ -993,17 +1008,6 @@ fn own_target_within(
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
             m.delay = screen_delay(delay, v.dt, limit);
         }
-    }
-    let processing = own_processing(m);
-    let covered = processing != ff::Processing::Normal
-        && at(m.tscale).is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
-    if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
-        m.acq = AcqMode::Normal;
-    } else {
-        before_bound = None;
-    }
-    if pin(!matches!(m.trig_type, TrigType::Edge | TrigType::Pulse), "the trigger type") {
-        m.trig_type = TrigType::Edge;
     }
     if m.trig_type == TrigType::Pulse {
         use crate::model::WhenKind;
@@ -1020,30 +1024,7 @@ fn own_target_within(
     if m.acq == AcqMode::Average && pin(!m.avg_hw, "disabling FPGA Average") {
         m.avg_hw = true;
     }
-    // Average not applied after its bound cut the depth: the bound does not apply to Normal, so the depth asked is
-    // judged again in Normal from where the bound was taken, its hold dropped (a depth ends alike whether Average was
-    // entered before or after it)
-    if let Some(mut taken) = before_bound {
-        back.truncate(back.iter().position(|&w| w == AVERAGE_BOUND_HOLD).unwrap_or(back.len()));
-        taken.acq = AcqMode::Normal;
-        *m = taken;
-        merge_holds(&mut back, vec!["the acquisition mode"]);
-        merge_holds(&mut back, own_target_within(m, limits, shape, stray_ready, ceiling));
-    } else if ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m)) != cells {
-        // the mode or the trigger type held above can change the rate cells the time base, the band and the position
-        // were judged with: judged once more with the final ones, so that the next look holds nothing
-        merge_holds(&mut back, own_target_within(m, limits, shape, stray_ready, ceiling));
-    }
     back
-}
-
-/// `more` after `back`, each hold named once.
-fn merge_holds(back: &mut Vec<&'static str>, more: Vec<&'static str>) {
-    for why in more {
-        if !back.contains(&why) {
-            back.push(why);
-        }
-    }
 }
 
 fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str> {
