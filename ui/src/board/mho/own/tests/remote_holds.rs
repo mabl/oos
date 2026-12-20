@@ -1439,6 +1439,10 @@ fn the_one_gigasample_setting_without_its_stray_table_keeps_the_time_base_at_500
 fn named_holds(toast: Option<String>) -> Vec<&'static str> {
     let toast = toast.unwrap_or_default();
     let named = toast.split_once("not applied: ").map_or("", |(_, holds)| holds);
+    hold_reasons(named)
+}
+
+fn hold_reasons(named: &str) -> Vec<&'static str> {
     [
         AVERAGE_BOUND,
         LANES,
@@ -1457,7 +1461,7 @@ const LANES: &str = "the memory depth for the active channels";
 const MODE: &str = "the acquisition mode";
 
 /// From `start` points at `tdiv`, `lines` sent one at a time (the screen's holds at each), then the step: the type,
-/// depth and rate answered, and the holds named at each line and at the step.
+/// depth and rate answered, and the holds named at each line, at the step and in the final depth detail.
 fn sent(mask: u32, source: usize, (tdiv, start): (f32, u64), lines: &[&str]) -> (String, Vec<Vec<&'static str>>) {
     let mut s = running(&Default::default(), mask, source, tdiv, start);
     s.ui.take_toast();
@@ -1468,6 +1472,15 @@ fn sent(mask: u32, source: usize, (tdiv, start): (f32, u64), lines: &[&str]) -> 
     }
     s.ui.step(0.02);
     named.push(named_holds(s.ui.take_toast()));
+    // A second limit on an already held depth changes the detail only.
+    // Check that no depth transition repeats, then include the final
+    // detail in the comparison of all causes across command orders.
+    if let Some(reason) = s.ui.held_depth_reason() {
+        let notices = named.iter().filter(|line| line.contains(&LANES) || line.contains(&AVERAGE_BOUND)).count();
+        let detail = hold_reasons(reason);
+        assert_eq!(notices, usize::from(!detail.is_empty()), "{lines:?}: {named:?}");
+        named.push(detail);
+    }
     (q(&mut s, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?"), named)
 }
 

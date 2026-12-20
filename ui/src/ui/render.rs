@@ -156,7 +156,7 @@ impl Ui {
             self.draw_top(cv);
             self.draw_bottom(cv);
         }
-        self.draw_menu(cv);
+        self.draw_menu_with_holds(cv);
         self.draw_meas_cfg(cv);
         self.draw_toast(cv);
         self.draw_greeting(cv);

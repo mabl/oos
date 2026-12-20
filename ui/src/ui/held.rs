@@ -3,11 +3,13 @@
 
 //! Differences for the next capture. A stopped record has its own rate, depth and preamble.
 
-use super::{Item, Ui};
+use super::{Canvas, Fonts, Item, Rect, Ui, AMBER, BAR, TEXT};
 use crate::model::*;
 
 #[derive(Default)]
-pub(super) struct Holds(Vec<Row>);
+pub(super) struct Holds {
+    rows: Vec<Row>,
+}
 
 struct Row {
     item: Item,
@@ -15,24 +17,27 @@ struct Row {
     request: String,
     effective: String,
     reason: String,
+    notice_until: f64,
 }
 
 impl Holds {
     fn row(&self, item: Item) -> Option<&Row> {
-        self.0.iter().find(|r| r.item == item)
+        self.rows.iter().find(|r| r.item == item)
     }
 
-    fn entered(&self, old: &Self) -> Vec<String> {
-        self.0
+    fn notice(&self, now: f64) -> Option<String> {
+        let names: Vec<_> = self
+            .rows
             .iter()
-            .filter(|r| old.row(r.item).is_none_or(|last| last.reason != r.reason))
+            .filter(|r| now < r.notice_until)
             .map(|r| match r.item {
-                Item::AcqMode => "the acquisition mode".into(),
-                Item::AcqDepth | Item::TrigHoldoff => r.reason.clone(),
-                Item::HScale => "the time base".into(),
-                _ => r.header.clone(),
+                Item::AcqMode => "the acquisition mode",
+                Item::AcqDepth | Item::TrigHoldoff => r.reason.as_str(),
+                Item::HScale => "the time base",
+                _ => r.header.as_str(),
             })
-            .collect()
+            .collect();
+        (!names.is_empty()).then(|| format!("not applied: {}", names.join(", ")))
     }
 
     fn add<T: ToString + PartialEq>(
@@ -44,12 +49,13 @@ impl Holds {
         reason: impl Into<String>,
     ) {
         if a != b {
-            self.0.push(Row {
+            self.rows.push(Row {
                 item,
                 header: header.into(),
                 request: a.to_string(),
                 effective: b.to_string(),
                 reason: reason.into(),
+                notice_until: 0.,
             });
         }
     }
@@ -64,13 +70,28 @@ impl Holds {
     }
 
     fn reply(mut self) -> String {
-        self.0.sort_unstable_by(|a, b| a.header.cmp(&b.header));
-        let rows: Vec<_> = self.0.into_iter().map(|r| format!("{},{},{}", r.header, r.request, r.effective)).collect();
+        self.rows.sort_unstable_by(|a, b| a.header.cmp(&b.header));
+        let rows: Vec<_> =
+            self.rows.into_iter().map(|r| format!("{},{},{}", r.header, r.request, r.effective)).collect();
         format!("\"{}\"", rows.join(";"))
+    }
+
+    #[cfg(all(test, oos_board = "mho"))]
+    pub(super) fn take_notice(&mut self, now: f64) -> Option<String> {
+        let notice = self.notice(now);
+        for row in &mut self.rows {
+            row.notice_until = 0.;
+        }
+        notice
     }
 }
 
 impl Ui {
+    #[cfg(all(test, oos_board = "mho"))]
+    pub(crate) fn held_depth_reason(&self) -> Option<&str> {
+        self.holds.row(Item::AcqDepth).map(|row| row.reason.as_str())
+    }
+
     pub(super) fn refresh_holds(
         &mut self,
         #[cfg(oos_board = "mho")] start: Option<crate::board::mho::selection::Start>,
@@ -78,16 +99,119 @@ impl Ui {
         if self.record_mode() || self.auto_running() {
             return;
         }
-        let next = self.holds_for(
+        let mut next = self.holds_for(
             &self.m,
             #[cfg(oos_board = "mho")]
             start,
         );
-        let entered = next.entered(&self.holds);
-        self.holds = next;
-        if !entered.is_empty() {
-            self.toast(&format!("not applied: {}", entered.join(", ")));
+        // Commands in one line can enter several holds before the next
+        // repaint. Preserve each deadline until that particular hold ends.
+        for row in &mut next.rows {
+            row.notice_until = self.holds.row(row.item).map_or(self.now + 2.5, |old| old.notice_until);
         }
+        self.holds = next;
+    }
+
+    fn visible_holds(&self) -> bool {
+        !self.holds.rows.is_empty() && !self.record_mode() && !self.auto_running()
+    }
+
+    pub(super) fn held_item(&self, item: Item) -> bool {
+        self.visible_holds() && self.holds.row(item).is_some()
+    }
+
+    pub(super) fn held_mode(&self, item: Item) -> Option<String> {
+        if !matches!(item, Item::AcqMode | Item::TrigType) || !self.held_item(item) {
+            return None;
+        }
+        let a = self.requested();
+        let name = |m: &Model| {
+            if item == Item::AcqMode {
+                crate::settings::find("acq").expect("acquisition mode setting").shown(m, 0)
+            } else {
+                m.trig_type.name().to_owned()
+            }
+        };
+        Some(format!("{} (held: {})", name(&a), name(&self.m)))
+    }
+
+    pub(super) fn draw_held_mark(&self, cv: &mut Canvas, item: Item, label: Rect, ctrl: Rect) {
+        if self.held_item(item) {
+            let x = if label.w > 0 { label.x } else { ctrl.x };
+            cv.circle(x - 6, ctrl.y + ctrl.h / 2, 4, AMBER);
+        }
+    }
+
+    /// The detail goes under the menu. A notice without room beside the menu goes over it.
+    pub(super) fn draw_menu_with_holds(&self, cv: &mut Canvas) {
+        let notice = self.draw_holds(cv);
+        self.draw_menu(cv);
+        if let Some(text) = notice {
+            self.draw_hold_notice(cv, &text);
+        }
+    }
+
+    // Keep a mark when the notice expires. A focused setting pins its detail;
+    // otherwise cycle through the differences, including hidden menu rows.
+    fn draw_holds(&self, cv: &mut Canvas) -> Option<String> {
+        if !self.visible_holds() {
+            return None;
+        }
+        let rows = &self.holds.rows;
+        let dlg = self.dlg_layout();
+        let focus = dlg.as_ref().and_then(|d| d.rows.get(self.focus)).map(|r| r.it);
+        let index = rows.iter().position(|r| Some(r.item) == focus).unwrap_or((self.now / 4.) as usize % rows.len());
+        let row = &rows[index];
+        let value = self
+            .held_mode(row.item)
+            .unwrap_or_else(|| format!("{}: {} (requested {})", row.header, row.effective, row.request));
+        let heading = format!("Held {}/{} · Next: {value}", index + 1, rows.len());
+        let body = self.frame().body;
+        let mut area = body;
+        if let Some(d) = dlg {
+            let left = d.r.x - body.x;
+            let right = body.right() - d.r.right();
+            if left.max(right) >= 300 {
+                area.w = left.max(right);
+                if right > left {
+                    area.x = d.r.right();
+                }
+            } else if body.bottom() - d.r.bottom() < 90 {
+                area.h = d.r.y - body.y;
+            }
+        }
+        let f = self.fonts();
+        let small = &Fonts::get(0).s;
+        let mut y = area.bottom() - 6;
+        let notice = self.holds.notice(self.now);
+        for &(text, color) in
+            &[(Some(heading.as_str()), AMBER), (Some(row.reason.as_str()), TEXT), (notice.as_deref(), AMBER)]
+        {
+            let Some(text) = text else { continue };
+            let width = (area.w - 12).min(f.s.width(text) + 22);
+            let font = if f.s.width(text) + 12 <= width { &f.s } else { small };
+            let height = if font.width(text) + 12 > width { 44 } else { 24 };
+            y -= height;
+            if y < area.y {
+                return notice;
+            }
+            let r = Rect::new(area.x + (area.w - width) / 2, y, width, height);
+            cv.round(r, 4, BAR, 245);
+            super::menu_dialog::fitted_text(cv, &[font], r, text, color);
+        }
+        None
+    }
+
+    // A tall menu can leave no margin. Overlay only the transient line,
+    // clear of the owner message above or below the menu.
+    fn draw_hold_notice(&self, cv: &mut Canvas, text: &str) {
+        let body = self.frame().body;
+        let font = &Fonts::get(0).s;
+        let width = (body.w - 12).min(font.width(text) + 22);
+        let height = if font.width(text) + 12 > width { 44 } else { 24 };
+        let r = Rect::new(body.x + (body.w - width) / 2, body.y + (body.h - height) / 2, width, height);
+        cv.round(r, 4, BAR, 245);
+        super::menu_dialog::fitted_text(cv, &[font], r, text, AMBER);
     }
 
     pub(crate) fn held_reply(&self) -> String {
@@ -148,11 +272,20 @@ impl Holds {
                 self.add(Item::ChBw(c), format!(":CHAN{n}:BWL"), band.query(a, c), band.query(m, c), why);
             }
             if k.connector_scale() != b.connector_scale() {
+                let tip = |ch: &Channel| {
+                    let short = ch.volts_per_div().to_string();
+                    let probe = f64::from(ch.probe);
+                    if crate::words::num64(&short).is_some_and(|v| (v / probe) as f32 == ch.connector_scale()) {
+                        short
+                    } else {
+                        (f64::from(ch.connector_scale()) * probe).to_string()
+                    }
+                };
                 self.add(
                     Item::ChScale(c),
                     format!(":CHAN{n}:SCAL"),
-                    k.volts_per_div(),
-                    b.volts_per_div(),
+                    tip(k),
+                    tip(b),
                     "Connector range: 1 mV to 10 V/div",
                 );
             }
@@ -229,13 +362,10 @@ impl Holds {
             self.add(Item::HScale, ":TIM:SCAL", a.time_per_div(), m.time_per_div(), start.time_detail(a, m));
         }
         self.add(Item::HDelay, ":TIM:OFFS", a.delay, m.delay, "Trigger must fit inside the record");
-        self.add(
-            Item::ZScale,
-            ":TIM:DEL:SCAL",
-            tscales()[a.zscale],
-            tscales()[m.zscale],
-            "Zoom must fit the main time base",
-        );
+        if a.zscale != m.zscale {
+            let ts = tscales();
+            self.add(Item::ZScale, ":TIM:DEL:SCAL", ts[a.zscale], ts[m.zscale], "Zoom must fit the main time base");
+        }
         self.add(Item::ZDelay, ":TIM:DEL:OFFS", a.zdelay, m.zdelay, "Zoom must fit the main window");
     }
 }

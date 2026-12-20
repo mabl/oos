@@ -720,6 +720,7 @@ impl Ui {
             }
             let focus = i == self.focus;
             let kind = Self::kind(row.it);
+            self.draw_held_mark(cv, row.it, row.label, row.ctrl);
             if row.label.w > 0 && kind != Kind::Action {
                 cv.text_in(&f.s, row.label, 0, self.item_label(row.it), if focus { ACCENT } else { LABEL });
             }
@@ -728,9 +729,10 @@ impl Ui {
                 Ctl::Seg(opts, sel) => {
                     let n = opts.len() as i32;
                     let sw = (c.w - (n - 1) * 4) / n;
+                    let requested = self.held_mode(row.it);
                     for (k, o) in opts.iter().enumerate() {
                         let r = Rect::new(c.x + k as i32 * (sw + 4), c.y, sw, c.h);
-                        if *sel == Some(k) {
+                        if requested.as_ref().map_or(*sel == Some(k), |s| s.starts_with(o.as_str())) {
                             cv.round(r, 5, ACCENT, 255);
                             fitted_text(cv, &[&f.mb, &f.m, &f.s], r, o, DARK_TEXT);
                         } else {
@@ -749,8 +751,12 @@ impl Ui {
                     btn(cv, mi, BTN, BTN_BORDER);
                     cv.text_in(&f.mb, mi, 1, "-", TEXT);
                     btn(cv, mid, BTN, if focus { ACCENT } else { BTN_BORDER });
-                    let value = self.value_shown(row.it);
-                    cv.text_in(self.value_font(mid, matches!(row.ctl, Ctl::Pick), &value), mid, 1, &value, TEXT);
+                    if let Some(value) = self.held_mode(row.it) {
+                        fitted_text(cv, &[&f.m, &f.s], mid, &value, AMBER);
+                    } else {
+                        let value = self.value_shown(row.it);
+                        cv.text_in(self.value_font(mid, matches!(row.ctl, Ctl::Pick), &value), mid, 1, &value, TEXT);
+                    }
                     if let Ctl::Pick = row.ctl {
                         // the value opens the list
                         chevron_down(cv, mid.x + mid.w - 20, mid.y + mid.h / 2 - 3, DIM);
@@ -948,7 +954,7 @@ impl Ui {
 }
 
 /// `s` centred in `r` in the first of `fonts` that fits; a text too long for the last one goes on two lines of it.
-fn fitted_text(cv: &mut Canvas, fonts: &[&'static Font], r: Rect, s: &str, c: Rgb) {
+pub(super) fn fitted_text(cv: &mut Canvas, fonts: &[&'static Font], r: Rect, s: &str, c: Rgb) {
     let room = r.w - 12;
     let f = fit_font(fonts, room, s);
     if f.width(s) <= room {

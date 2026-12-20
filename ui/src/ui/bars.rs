@@ -294,6 +294,9 @@ impl Ui {
 
     /// The acquisition mode as the top bar names it.
     fn acq_name(&self) -> String {
+        if let Some(name) = self.held_mode(Item::AcqMode) {
+            return name;
+        }
         match self.m.acq {
             AcqMode::Normal => "Normal".to_string(),
             AcqMode::Peak => "Peak".to_string(),

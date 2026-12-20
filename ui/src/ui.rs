@@ -18,7 +18,6 @@ mod analysers;
 mod analysis;
 mod autoset;
 mod bars;
-mod held;
 #[cfg(test)]
 mod batch1_tests;
 #[cfg(test)]
@@ -37,6 +36,7 @@ pub(crate) mod facts;
 #[cfg(test)]
 mod fix_tests;
 mod greeting;
+mod held;
 mod hwmask;
 mod hwzone;
 mod init;
@@ -970,10 +970,10 @@ impl Ui {
         self.toast = Some((s.to_string(), self.now + 2.5));
     }
 
-    /// The toast shown, taken off the screen: what a step or a command said last.
+    /// Take only the transition line. Other notifications have their own lifetime.
     #[cfg(all(test, oos_board = "mho"))]
     pub(crate) fn take_toast(&mut self) -> Option<String> {
-        self.toast.take().map(|t| t.0)
+        self.holds.take_notice(self.now)
     }
 
     /// Clear (CLEAR key, Display > Clear, Quick key, SCPI :CLEar): empties the screen like a scope does. The
