@@ -855,6 +855,34 @@ pub(super) fn screen_delay(delay_fs: i64, dt: i64, limit: i64) -> f32 {
         .unwrap_or(0.0)
 }
 
+fn gain_rows() -> &'static [i64] {
+    static ROWS: std::sync::OnceLock<Vec<i64>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(oos_hal::mho::board::scale_ladder)
+}
+
+fn display_scale(nv: i64) -> f32 {
+    (nv as f64 / 1e9) as f32
+}
+
+/// Older setups stored the shortest decimal of a binary32 quotient.
+/// Multiplying it back can miss the original row by one display step.
+/// Match the old writer's numeric result at either neighbouring row;
+/// a new full-precision quotient must keep its side of the boundary.
+pub(crate) fn setup_factor(step: usize, factor: f64) -> f64 {
+    let base = crate::model::VSCALES[step];
+    let display = (f64::from(base) * factor) as f32;
+    let rows = gain_rows();
+    let i = rows.partition_point(|&nv| display_scale(nv) < display);
+    for &nv in &rows[i.saturating_sub(1)..(i + 1).min(rows.len())] {
+        let row = display_scale(nv);
+        let old = row / base;
+        if old.to_string().parse::<f64>() == Ok(factor) {
+            return f64::from(row) / f64::from(base);
+        }
+    }
+    factor
+}
+
 /// The screen's CH4 at the scale `nv` (nV/div at the input): the 1-2-5 step at or below it and the fine factor to it,
 /// as the screen's fine steps through the grid set them.
 pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {

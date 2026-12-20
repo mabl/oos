@@ -128,6 +128,30 @@ fn a_pick_of_the_limit_shown_at_1_gsas_is_the_request() {
     }
 }
 
+#[test]
+fn fine_factor_storage_alone_keeps_statistics_and_the_waiting_shot() {
+    use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel};
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    shared.lock().unwrap().mho_raw.shape = Some(AcquisitionShape::Single(AnalogChannel::from_index(0).unwrap()));
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:OFFS 0;:CHAN1:VERN ON;:CHAN1:SCAL 0.05;:SINGLE");
+    ui.step(0.02);
+    let shot = ui.scpi_operations();
+    let mut fence = Program::new("*OPC?");
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    ui.results.rows.push(Default::default());
+    let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear);
+    let revision = shared.lock().unwrap().mho_raw.revision;
+    scpi.exec_line(&mut ui, &cv, ":SYST:SET ch1.vfine=1.00000000001");
+    ui.step(0.02);
+    assert_eq!(ui.requested().ch[0].vfine, 1.00000000001);
+    assert_eq!(ui.m.ch[0].connector_scale(), 0.05);
+    assert_eq!(ui.results.rows.len(), 1);
+    assert_eq!(shot.state(&ui), OperationState::Pending);
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), stamp);
+    assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+}
+
 // Break it catches: a recall of the set-up the screen has, at 1 GSa/s during a Single, taken as a new hold whose
 // name counts as a change: the Single armed again, its `*OPC?` cancelled, the request published anew.
 #[test]

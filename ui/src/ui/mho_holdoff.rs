@@ -47,7 +47,9 @@ impl Ui {
         let mut request = None;
         let (mut m, bad) = crate::store::parse_setup_with(text, |m, key, value| {
             if key != "holdoff" {
-                return self.requests.setup_line(m, key, value);
+                super::requests::set_live(m, key, value, true)?;
+                self.requests.edit(m, Field::key(key));
+                return Ok(());
             }
             request = Some(Holdoff::parse(value).map_err(|error| match error {
                 HoldoffError::Malformed => "expected a number in seconds",
@@ -55,6 +57,15 @@ impl Ui {
             })?);
             Ok(())
         });
+        // The factor can precede its step in the file.
+        for c in 0..m.ch.len() {
+            let ch = &mut m.ch[c];
+            let factor = crate::board::mho::setup_factor(ch.vscale, ch.vfine);
+            if factor != ch.vfine {
+                ch.vfine = factor;
+                self.requests.edit(&m, [Field::Fine(c)]);
+            }
+        }
         self.requests.edit(&m, request.map(Field::OwnWait));
         m.holdoff = request.unwrap_or(Holdoff::MIN).effective();
         (m, bad)

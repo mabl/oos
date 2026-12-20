@@ -12,13 +12,25 @@ pub(crate) use crate::board::evaluate::{offsets as resolve, valid_probe};
 pub(crate) use crate::board::mho::{demo_offsets as resolve, valid_probe};
 use crate::model::*;
 
+// The generic reader still owns validation and the limits.
+fn precise_factor(value: &str) -> Option<f64> {
+    crate::words::num64(value).map(|v| v.clamp(1.0, 2.5))
+}
+
 /// Validate live setup inputs before the reader or the request store
 /// commits them. A rejected probe must leave the previous range intact.
-pub(crate) fn set_live(m: &mut Model, key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn set_live(m: &mut Model, key: &str, value: &str, own: bool) -> Result<(), String> {
     if matches!(Field::key(key), Some(Field::Probe(_))) && !crate::words::num(value).is_some_and(valid_probe) {
         return Err("invalid probe for the offset range".into());
     }
-    crate::store::set(m, key, value)
+    crate::store::set(m, key, value)?;
+    if own {
+        let Some(Field::Fine(c)) = Field::key(key) else { return Ok(()) };
+        if let Some(v) = precise_factor(value) {
+            m.ch[c].vfine = v;
+        }
+    }
+    Ok(())
 }
 
 // Keep the typed slots, setup names and both directions of transfer together. In particular
@@ -40,6 +52,8 @@ macro_rules! fields {
         pub(crate) struct Requests {
             #[cfg(oos_board = "mho")]
             pub(super) own_wait: Option<crate::board::mho::Holdoff>,
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            pending_fine: [Option<f64>; NCH],
             $($name: Option<$ty>,)*
             $($input: [Option<$it>; NCH],)*
         }
@@ -160,6 +174,16 @@ impl Requests {
         use Field::*;
         let active = m.ch.each_ref().map(|ch| ch.on);
         let grouped = active.iter().filter(|&&on| on).count() > 1;
+        // Only the owner uses the extra precision. Until hand-over the
+        // demo and its editors keep the generic reader's binary32 value.
+        for (c, pending) in self.pending_fine.iter_mut().enumerate() {
+            if let Some(factor) = pending.take() {
+                let step = self.vscale[c].unwrap_or(m.ch[c].vscale);
+                let factor = crate::board::mho::setup_factor(step, factor);
+                self.vfine[c] = Some(factor);
+                m.ch[c].vfine = factor;
+            }
+        }
         let mut merge = |field| {
             self.apply(field, m);
             self.edit(m, [field]);
@@ -197,8 +221,12 @@ impl Requests {
             self.edit(m, [Field::SetupWait(wait)]);
             return Ok(());
         }
-        set_live(m, key, value)?;
+        set_live(m, key, value, false)?;
         self.edit(m, Field::key(key));
+        #[cfg(all(oos_board = "mho", target_os = "linux"))]
+        if let Some(Field::Fine(c)) = Field::key(key) {
+            self.pending_fine[c] = precise_factor(value);
+        }
         Ok(())
     }
 
@@ -207,6 +235,10 @@ impl Requests {
     pub(crate) fn edit(&mut self, m: &Model, fields: impl IntoIterator<Item = Field>) {
         for field in fields {
             self.put(field, m);
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            if let Field::Fine(c) = field {
+                self.pending_fine[c] = None;
+            }
             #[cfg(oos_board = "mho")]
             if field == Field::Wait {
                 self.own_wait = crate::board::mho::Holdoff::from_screen(m.holdoff);
@@ -431,6 +463,13 @@ impl Ui {
         if offsets.contains(&true) {
             self.resolve_offsets(offsets);
         }
+    }
+
+    pub(crate) fn own_scale_editor(&self) -> bool {
+        #[cfg(oos_board = "mho")]
+        return self.own_holdoff_active();
+        #[cfg(oos_board = "dho")]
+        false
     }
 
     pub(crate) fn set_vertical_scale(&mut self, c: usize, volts: f32) {
@@ -661,6 +700,41 @@ mod tests {
         ui.live_setup("delay = 0\n");
         assert_eq!(ui.requests.offset, [None; NCH]);
         assert_eq!(ui.requests.delay, Some(0.0));
+    }
+
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    #[test]
+    fn fine_setup_recovers_old_rows_and_keeps_new_adjacent_values() {
+        let (mut owner, ..) = crate::ui::mho_band_tests::screen(0);
+        let mut startup = crate::ui::testkit::demo_ui();
+        let mut recall = |text: &str, expected: f32| {
+            let (live, bad) = owner.live_setup(text);
+            assert!(bad.is_empty(), "{bad:?}");
+            let (mut m, bad) = startup.live_setup(text);
+            assert!(bad.is_empty(), "{bad:?}");
+            m.ch[0].on = true;
+            m.ch[0].set_connector_scale(0.2);
+            startup.requests.seed(&mut m);
+            for model in [&live, &m] {
+                assert_eq!(model.ch[0].connector_scale(), expected, "{text}");
+            }
+        };
+        for spelling in ["1.1", "1.10", "11e-1"] {
+            recall(&format!("ch1.vdiv=0.05\nch1.vfine={spelling}"), 0.055);
+            recall(&format!("ch1.vfine={spelling}\nch1.vdiv=0.05"), 0.055);
+        }
+        let mut saved = Model::default();
+        for nv in oos_hal::mho::board::scale_ladder() {
+            let row = (nv as f64 / 1e9) as f32;
+            // The previous writer stored the binary32 quotient at the lower step.
+            let base = VSCALES.iter().copied().rfind(|&v| v <= row * 1.000001).unwrap();
+            let factor = row / base;
+            recall(&format!("ch1.vdiv={base}\nch1.vfine={factor}"), row);
+            for scale in [row.next_down(), row, row.next_up()] {
+                saved.ch[0].set_connector_scale(scale);
+                recall(&crate::store::setup_text(&saved), scale);
+            }
+        }
     }
 
     #[cfg(all(oos_board = "mho", target_os = "linux"))]

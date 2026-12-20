@@ -127,13 +127,13 @@ fn deskew_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
 }
 
 /// The `ch<N>.*` keys of each channel.
-fn channel_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
+fn channel_lines(m: &Model, wide: bool, kv: &mut dyn FnMut(&str, String)) {
     for (c, ch) in m.ch.iter().enumerate() {
         let p = |k: &str| format!("ch{}.{}", c + 1, k);
         crate::settings::write(&crate::settings::channel::ON, m, c, kv);
         kv(&p("vdiv"), VSCALES[ch.vscale].to_string());
         if ch.vfine != 1.0 {
-            kv(&p("vfine"), (ch.vfine as f32).to_string());
+            kv(&p("vfine"), if wide { ch.vfine.to_string() } else { (ch.vfine as f32).to_string() });
         }
         if ch.unit != AmpUnit::V {
             crate::settings::write(&crate::settings::channel::UNIT, m, c, kv);
@@ -528,7 +528,9 @@ fn zone_mask_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
 
 /// The setup as `key = value` lines: every Model field except the acquisition state (run / trigger status).
 /// Enums by variant name, indices into the value ladders as numbers, floats in Rust's shortest exact form.
-pub fn setup_text(m: &Model) -> String {
+/// With `wide`, keep the full fine factor even if it fits in binary32.
+/// Its short binary32 decimal may denote another gain in an older setup.
+pub fn setup_text(m: &Model, wide: bool) -> String {
     let mut s = String::from("# OOS setup v1: key = value (oos-ui)\n");
     let mut kv = |k: &str, v: String| {
         s.push_str(k);
@@ -537,7 +539,7 @@ pub fn setup_text(m: &Model) -> String {
         s.push('\n');
     };
     deskew_lines(m, &mut kv);
-    channel_lines(m, &mut kv);
+    channel_lines(m, wide, &mut kv);
     time_trigger_lines(m, &mut kv);
     acquire_window_lines(m, &mut kv);
     meas_lines(m, &mut kv);

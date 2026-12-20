@@ -19,6 +19,7 @@ impl Scpi {
     fn set_setup_key(&mut self, ui: &mut Ui, arg: &str) {
         let single = |m: &Model| m.trig_mode == TrigMode::Single && m.run == RunState::Run;
         let entered = !single(&ui.m);
+        let own = ui.own_scale_editor();
         #[cfg(oos_board = "mho")]
         let mut candidate = ui.m.clone();
         #[cfg(oos_board = "mho")]
@@ -28,7 +29,7 @@ impl Scpi {
         let r = arg
             .split_once('=')
             .ok_or("no '='".to_string())
-            .and_then(|(k, v)| crate::ui::requests::set_live(target, k.trim(), v.trim()));
+            .and_then(|(k, v)| crate::ui::requests::set_live(target, k.trim(), v.trim(), own));
         // Optional keys can disappear on a write of the default.
         let k = arg.split('=').next().unwrap_or("").trim();
         let optional = ["vfine", "unit", "bias", "skew", "label", "tfine"].iter().any(|s| k.ends_with(s))
@@ -41,6 +42,12 @@ impl Scpi {
         } else if known || cfg!(oos_board = "dho") {
             #[cfg(oos_board = "mho")]
             {
+                if own {
+                    if let Some(crate::ui::requests::Field::Fine(c)) = crate::ui::requests::Field::key(k) {
+                        let ch = &mut candidate.ch[c];
+                        ch.vfine = crate::board::mho::setup_factor(ch.vscale, ch.vfine);
+                    }
+                }
                 for ch in &mut candidate.ch {
                     if ch.coupling == Coupling::Dc50 {
                         ch.coupling = Coupling::Dc;

@@ -34,6 +34,10 @@ impl Effective {
         // The channel still carries its request during the high-rate hold.
         for c in 0..NCH {
             model.ch[c].bw = model.effective_bw(c);
+            // Compare the effective display scale. Two stored quotients
+            // can describe the same binary32 position on the same row.
+            let display = model.ch[c].connector_scale();
+            model.ch[c].set_connector_scale(display);
             if !model.ch[c].on {
                 model.ch[c].coupling = Coupling::Dc;
                 model.ch[c].bw = BW_AUTO;
