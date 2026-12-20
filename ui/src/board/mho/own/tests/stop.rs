@@ -81,6 +81,7 @@ fn restored_segments_wait_for_the_accepted_stop() {
             let request = lock(&out).final_req;
             let held = lock(&out).want.clone();
             assert!(lock(&out).final_ack < request);
+            s.scpi_line(":TRIG:EDGE:LEV 3;:TIM:OFFS 0.2");
             test_own_memory(None);
             for other in [request - 1, request + 1] {
                 lock(&out).final_ack = other;
@@ -89,6 +90,8 @@ fn restored_segments_wait_for_the_accepted_stop() {
                 assert_eq!(fence.state(&mut s), OperationState::Pending);
                 assert_eq!(lock(&out).final_req, request);
                 assert_eq!(lock(&out).want, held);
+                assert_eq!(s.ui.m.trig_level, 0.225);
+                assert!(s.ui.m.delay > 0.001);
                 if displayed {
                     assert_eq!(s.ui.shown_rate_depth(), (5e6, 10_000));
                 }

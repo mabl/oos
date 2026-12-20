@@ -39,6 +39,70 @@ fn q(s: &mut Screen, line: &str) -> String {
 }
 
 #[test]
+fn level_and_position_recover_in_the_line_before_publication_and_after_it() {
+    for (mask, source) in layouts() {
+        let n = source + 1;
+        for reverse in [false, true] {
+            let mut steps = [
+                ":TRIG:EDGE:LEV 3".to_owned(),
+                format!(":CHAN{n}:SCAL 1"),
+                ":TIM:OFFS 0.2".into(),
+                ":TIM:SCAL 0.02".into(),
+                ":ACQ:MDEP 100M".into(),
+            ];
+            if reverse {
+                steps.reverse();
+            }
+            for split in [false, true] {
+                let out = HwShared::default();
+                let mut s = running(&out, mask, source, 2e-6, 10_000);
+                let query = ":TRIG:EDGE:LEV?;:TIM:OFFS?";
+                let expected = "3.000000E+00;9.9999994E-02";
+                if split {
+                    for step in &steps {
+                        s.edit(step);
+                    }
+                } else {
+                    let line = steps.join(";");
+                    assert_eq!(q(&mut s, &format!("{line};{query}")), expected);
+                }
+                for _ in 0..2 {
+                    assert_eq!(q(&mut s, query), expected);
+                    let (held, _) = s.ui.projected_capture().unwrap();
+                    let want = Mho.want(&held);
+                    s.ui.step(0.02);
+                    assert_eq!(lock(&out).want.as_ref(), Some(&want));
+                }
+                assert_eq!(q(&mut s, query), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_extremes_fit_the_owner_and_stay_requested() {
+    for (mask, source) in layouts() {
+        let n = source + 1;
+        let out = Default::default();
+        let mut s = running(&out, mask, source, 2e-6, 10_000);
+        let o = super::native_record::owner(mask);
+        for v in [f32::MIN, f32::MAX] {
+            s.edit(&format!(":CHAN{n}:OFFS {v:e};:TRIG:EDGE:LEV {v:e};:TIM:OFFS {v:e}"));
+            assert_eq!(q(&mut s, ":SYST:ERR?"), "0,\"No error\"");
+            let requested = s.ui.requested();
+            assert_eq!((requested.ch[source].offset, requested.trig_level, requested.delay), (v, v, v));
+            let want = Mho.want(&s.ui.m);
+            let asked = effective(o.scope().shape, &want, 0, false).unwrap();
+            o.check_request(&asked).unwrap();
+            s.ui.step(0.02);
+            assert_eq!(Mho.want(&s.ui.m), want);
+            assert_eq!(s.ui.m.ch[source].offset, 1.0_f32.copysign(v));
+            assert_eq!(s.ui.m.trig_level, -0.775_f32.copysign(v));
+        }
+    }
+}
+
+#[test]
 fn time_priority_restores_the_selector_on_each_input_and_layout() {
     use crate::board::mho::{test_own_memory, test_stray_ready};
     for (mask, source) in layouts() {

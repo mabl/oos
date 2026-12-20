@@ -560,6 +560,7 @@ fn steps_beyond_the_level_limit_keep_statistics_until_the_effective_level_moves(
 #[test]
 fn autoset_search_and_cancel_preserve_a_held_mode_and_its_controls() {
     let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS 5;:TRIG:EDGE:LEV -5;:TIM:OFFS 0.2");
     scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF;:ACQ:TYPE AVER");
     ui.step(0.02);
     assert_eq!(ui.m.acq, AcqMode::Normal);
@@ -571,10 +572,13 @@ fn autoset_search_and_cancel_preserve_a_held_mode_and_its_controls() {
     ui.step(0.02);
     assert!(ui.auto_running());
     assert_eq!(ui.m.acq, AcqMode::Peak);
+    assert_eq!((ui.m.ch[0].offset, ui.m.delay), (0., 0.));
     assert!(shared.lock().unwrap().want.as_ref().unwrap().peak);
     ui.auto_cancel("cancelled");
     ui.step(0.02);
     assert_eq!(ui.requests, before);
+    assert_eq!((ui.m.ch[0].offset, ui.m.trig_level), (1., -1.225));
+    assert_eq!((ui.requested().trig_level, ui.requested().delay), (-5., 0.2));
     assert_eq!((ui.m.acq, ui.m.segments, ui.m.avg_hw), (AcqMode::Normal, 10, false));
     scpi.exec_line(&mut ui, &cv, ":RUN;:ACQ:MDEP 10K");
     ui.step(0.02);

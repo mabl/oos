@@ -191,9 +191,13 @@ fn a_held_edit_keeps_the_counted_claim_and_the_original_fence() {
         ":ACQ:AVER 2",
         ":ACQ:HRES:PROF 8",
         ":TRIG:EDGE:SOUR CHAN2",
+        ":TRIG:EDGE:LEV 4;:TIM:OFFS 0.3",
     ] {
         let out: HwShared = Default::default();
         let s = screen(&out, Kind::Counted, true);
+        if line.starts_with(":TRIG:EDGE:LEV") {
+            s.borrow_mut().edit(":TRIG:EDGE:LEV 3;:TIM:OFFS 0.2");
+        }
         let mut o = owner(Kind::Counted);
         let mut fence = opc(&mut s.borrow_mut(), "*OPC?");
         let receipt = s.borrow().ui.scpi_operations();

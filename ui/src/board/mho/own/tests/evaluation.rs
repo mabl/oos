@@ -581,6 +581,40 @@ fn check_live_record(o: &Own, r: Settings, ctx: Snapshot<'_>, got: &Evaluation<P
 }
 
 #[test]
+fn readiness_replans_every_band_and_the_source_limits_before_publication() {
+    for source in 0..4 {
+        let mask = 1 << source;
+        mho::test_stray_ready(false);
+        let out = Default::default();
+        let mut s = super::remote_holds::running(&out, mask, source, 1e-6, 10_000);
+        let mut o = native_record::owner(mask);
+        varied_book(&mut o, source);
+        valid_stray(&mut o);
+        mho::TEST_BOOKS.set(Some(tables(&o)));
+        let n = source + 1;
+        s.edit(&format!(":CHAN{n}:SCAL 0.1;:CHAN{n}:OFFS 5;:TRIG:EDGE:LEV -5;:TIM:OFFS 0.2"));
+        for ready in [true, false, true] {
+            mho::test_stray_ready(ready);
+            let (held, start) = s.ui.projected_capture().unwrap();
+            let want = mho::Mho.want(&held);
+            let (offset, level, delay) = if ready { (1., -1.45, 4.999e-6) } else { (5., -5., 9.998e-6) };
+            assert_eq!((held.ch[source].offset, held.trig_level, held.delay), (offset, level, delay));
+            for c in 0..4 {
+                assert_eq!(held.effective_bw(c) == BW_20M, ready);
+            }
+            let v = preview(start.shape, &want, start.ceiling, ready).unwrap();
+            assert_eq!(v.rate, if ready { ff::SINGLE_HIGH_RATE } else { ff::RATE_MAX });
+            o.check_request(&effective(o.scope().shape, &want, 0, false).unwrap()).unwrap();
+            for _ in 0..2 {
+                s.ui.step(0.02);
+                assert_eq!(super::lock(&out).want.as_ref(), Some(&want));
+            }
+        }
+        mho::TEST_BOOKS.set(None);
+    }
+}
+
+#[test]
 fn a_new_calibration_limit_releases_the_offset_and_level_in_one_step() {
     use crate::ui::OperationState;
     for (mask, source, _) in window::layouts() {
