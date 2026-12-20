@@ -485,6 +485,8 @@ impl Source {
                 (g.hold, g.final_req) = (hold, req);
                 return false;
             }
+            let own = own_path(&g);
+            let acknowledged = if own { g.final_ack == req } else { g.final_ack >= req };
             // The memory latch can hold a fresh source before its first acquisition request.
             if memory_hold {
                 // the latch withdraws a pending FORCE as STOP does, also one given from STOP that it holds already
@@ -494,9 +496,8 @@ impl Source {
                 }
                 publish_afg(&mut g, m);
                 (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
-                return g.final_ack >= req && g.queue.is_empty();
+                return acknowledged && g.queue.is_empty();
             }
-            let own = own_path(&g);
             let held = own && hold;
             let changed = !held
                 && (request_moved(&g, m, &board().want(m)) || (!own && g.want.is_some() && g.needs_raw != needs_raw));
@@ -535,7 +536,7 @@ impl Source {
             if !hold && g.mho_raw.own {
                 crate::board::mho::sync_own(&mut g);
             }
-            return g.final_ack >= req && g.queue.is_empty();
+            return acknowledged && g.queue.is_empty();
         }
         true
     }

@@ -1099,7 +1099,14 @@ impl Scpi {
     /// `model_cmd` of the acquisition: None when `nodes` is none of its commands, else its answer.
     fn acquire_cmd(&mut self, ui: &mut Ui, nodes: &[&str], query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
         let n0 = nodes.first().copied().unwrap_or("");
+        // A panel edit can still be waiting for the screen step. Answer from
+        // the same copy as the rate preview, leaving a stopped record intact.
+        #[cfg(oos_board = "mho")]
+        let mut held = (query && kw(n0, "ACQuire") && ui.own_holdoff_active() && crate::board::mho::own_seeded())
+            .then(|| crate::board::mho::held_model(&ui.m));
         let m = &mut ui.m;
+        #[cfg(oos_board = "mho")]
+        let m = held.as_mut().unwrap_or(m);
         #[cfg(oos_board = "mho")]
         let src = &ui.src;
         // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the
@@ -1124,24 +1131,22 @@ impl Scpi {
             return Some(None);
         }
         #[cfg(oos_board = "mho")]
-        if kw(n0, "ACQuire") && !query && src.is_hw() && crate::board::mho::own_seeded() {
-            if nodes.len() == 2 && kw(nodes[1], "AVERages") {
-                match arg.trim().parse::<u32>() {
-                    Ok(n) if crate::board::mho::OWN_AVERAGES.contains(&n) => m.avg_count = n,
-                    _ => return self.refused(arg),
-                }
-                ui.wrote([Field::Count]);
-                return Some(None);
+        if kw(n0, "ACQuire")
+            && !query
+            && src.is_hw()
+            && crate::board::mho::own_seeded()
+            && nodes.len() == 2
+            && kw(nodes[1], "AVERages")
+        {
+            match arg.trim().parse::<u32>() {
+                Ok(n) if crate::board::mho::OWN_AVERAGES.contains(&n) => m.avg_count = n,
+                _ => return self.refused(arg),
             }
-            if nodes.len() == 3 && kw(nodes[1], "AVERages") && kw(nodes[2], "HARDware") {
-                if parse_bool(arg) != Some(true) {
-                    return self.refused("FPGA Average cannot be disabled on the MHO900 own path");
-                }
-                m.avg_hw = true;
-                ui.wrote([Field::Average]);
-                return Some(None);
-            }
+            ui.wrote([Field::Count]);
+            return Some(None);
         }
+        // AVERages:HARDware uses the boolean row below. On the own path the
+        // board forces it on only while the admitted mode is Average.
         if kw(n0, "ACQuire") && nodes.len() == 3 && kw(nodes[1], "ULTRa") && kw(nodes[2], "MAXFrame") {
             if query {
                 return Some(t(&m.segments.to_string()));

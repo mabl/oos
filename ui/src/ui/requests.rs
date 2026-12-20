@@ -241,28 +241,43 @@ impl Ui {
         if !self.own_holdoff_active() || self.auto_running() || !crate::board::mho::own_seeded() {
             return;
         }
-        let r = &mut self.requests;
+        let r = &self.requests;
         let m = &mut self.m;
-        // Keep the displayed pair for notice and reset comparisons. The board consumes
-        // the original pair together, including on a mode or trigger change.
-        let asked = (r.tscale.unwrap_or(m.tscale), r.mdepth.unwrap_or(m.mdepth));
-        m.mho_horizontal = (asked != (m.tscale, m.mdepth)).then_some(asked);
+        // Keep the displayed values for notice and reset comparisons. The board
+        // retries the requested mode even when the previous record took Normal.
+        let asked = MhoRecord {
+            time: r.tscale.unwrap_or(m.tscale),
+            depth: r.mdepth.unwrap_or(m.mdepth),
+            mode: r.acq.unwrap_or(m.acq),
+            segments: r.segments.unwrap_or(m.segments),
+            avg_hw: r.avg_hw.unwrap_or(m.avg_hw),
+        };
+        m.mho_record = (asked != MhoRecord::read(m)).then_some(asked);
         let source = (r.trig_ref.unwrap_or(m.trig_ref).is_none() && r.trig_la.unwrap_or(m.trig_la).is_none())
             .then_some(r.trig_src.unwrap_or(m.trig_src));
         let trigger = r.trig_type.unwrap_or(m.trig_type);
         let when = r.trig_when.unwrap_or(m.trig_when);
         crate::board::mho::selection::restore(start, m, source, trigger, when, r.bw, r.coupling);
-        m.mho_rate_held |= r.acq.unwrap_or(m.acq) != AcqMode::Normal;
+        m.mho_rate_held |= asked.mode != AcqMode::Normal;
     }
 
     #[cfg(oos_board = "mho")]
-    pub(super) fn remember_horizontal(&mut self, (time, depth): (usize, usize)) {
+    pub(super) fn remember_record(&mut self, before: MhoRecord) {
         let r = &mut self.requests;
-        if time != self.m.tscale {
-            r.tscale.get_or_insert(time);
+        if before.time != self.m.tscale {
+            r.tscale.get_or_insert(before.time);
         }
-        if depth != self.m.mdepth {
-            r.mdepth.get_or_insert(depth);
+        if before.depth != self.m.mdepth {
+            r.mdepth.get_or_insert(before.depth);
+        }
+        if before.mode != self.m.acq {
+            r.acq.get_or_insert(before.mode);
+        }
+        if before.segments != self.m.segments {
+            r.segments.get_or_insert(before.segments);
+        }
+        if before.avg_hw != self.m.avg_hw {
+            r.avg_hw.get_or_insert(before.avg_hw);
         }
     }
 

@@ -639,8 +639,8 @@ pub struct Model {
     pub bw_held: bool,
     /// A retained selector prevents 1 GSa/s when previewing this held screen. Never saved.
     pub mho_rate_held: bool,
-    /// Requested time and depth indices for the pending own-path hold and its previews. Never saved.
-    pub mho_horizontal: Option<(usize, usize)>,
+    /// Requested record for the pending own-path hold and its previews. Never saved.
+    pub mho_record: Option<MhoRecord>,
     /// built-in generator: output on, frequency (Hz), amplitude (Vpp), offset (V); sine
     /// bandwidth test (Analysers > Bandwidth): source, signal frequency hint (0 = Auto), bins per period
     pub bw_src: usize,

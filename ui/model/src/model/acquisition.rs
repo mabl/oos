@@ -35,6 +35,23 @@ pub enum AcqMode {
     HiRes,
 }
 
+/// Selectors the MHO own path can displace together. The count and High res
+/// profile stay on the model even when their mode is unavailable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MhoRecord {
+    pub time: usize,
+    pub depth: usize,
+    pub mode: AcqMode,
+    pub segments: usize,
+    pub avg_hw: bool,
+}
+
+impl MhoRecord {
+    pub fn read(m: &Model) -> Self {
+        Self { time: m.tscale, depth: m.mdepth, mode: m.acq, segments: m.segments, avg_hw: m.avg_hw }
+    }
+}
+
 /// How long the record of Auto memory depth is (`Model::auto_depth`, ADR 0104). Extended: the record the time base
 /// gives (at most 100 k points live, more with a trigger delay). Screen: the screen and an eighth at the same sample
 /// rate, where that is shorter, for more records a second at slow time bases.

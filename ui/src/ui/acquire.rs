@@ -246,6 +246,10 @@ pub(super) struct Stop {
     pub final_req: u64,
     /// waiting for the final frame: until when (`STOP_FINAL_WAIT`)
     pub final_until: Option<f64>,
+    /// The displayed record's final-frame requirement at explicit STOP, before
+    /// the next hold can restore segments for a later RUN.
+    #[cfg(oos_board = "mho")]
+    own_final: Option<bool>,
     /// a hold published at the last record of a Single or a software segment set (`Ui::hold_record_taken`), under the
     /// final request of that run: the owner may acknowledge it before any step sees the STOP. A step that finds the
     /// acquisition running again releases it, and that is a start (`Ui::step_run_state`), with a new final request for
@@ -443,9 +447,10 @@ impl Ui {
         std::mem::take(&mut self.stop.memory_run)
     }
 
-    /// An explicit STOP (the RUN/STOP key, `:STOP`) on the MHO's own path with nothing shown. A source started in STOP
-    /// still takes its first record; this STOP withdraws the request at once, under a new final request and a new
-    /// generation (`Source::mho_stop_empty`), so that no capture armed, in its read or queued before it reaches the
+    /// An explicit STOP (the RUN/STOP key, `:STOP`) on the MHO's own path. For a displayed record, remember
+    /// whether to wait for the owner before the next hold changes the acquisition settings. A source started in STOP
+    /// still takes its first record. With nothing shown, STOP withdraws the request at once, under a new final request
+    /// and generation (`Source::mho_stop_empty`), so that no capture armed, in its read or queued before it reaches the
     /// empty screen. It is in place when the held owner has acknowledged that request (`Shared::final_ack`), not when
     /// the wait for it ends. A STOP repeated while it waits keeps its request and its deadline; one after the wait
     /// ended, answered or not, is a new request with a new receipt. An auto set-up under way is cancelled, so that its
@@ -453,7 +458,13 @@ impl Ui {
     /// and a shown record the STOP of a running acquisition.
     #[cfg(oos_board = "mho")]
     pub(crate) fn own_stop(&mut self, was_running: bool) {
-        if self.m.run != RunState::Stop || self.last[0].is_some() || self.record_mode() || !self.src.mho_own() {
+        if self.m.run != RunState::Stop || self.record_mode() || !self.src.mho_own() {
+            return;
+        }
+        if self.last[0].is_some() {
+            if was_running {
+                self.stop.own_final = Some(self.stop_wants_final());
+            }
             return;
         }
         self.auto_cancel("Auto set-up cancelled by STOP");
@@ -626,7 +637,7 @@ impl Ui {
             }
             let offsets = self.requested_offsets();
             #[cfg(oos_board = "mho")]
-            let horizontal = (self.m.tscale, self.m.mdepth);
+            let before = crate::model::MhoRecord::read(&self.m);
             #[cfg(oos_board = "mho")]
             let notice = board().hold_to(&mut self.m, offsets, start);
             #[cfg(oos_board = "dho")]
@@ -634,7 +645,7 @@ impl Ui {
             #[cfg(oos_board = "mho")]
             let reset = {
                 if start.is_some() && self.own_holdoff_active() && !self.auto_running() {
-                    self.remember_horizontal(horizontal);
+                    self.remember_record(before);
                 }
                 self.apply_own_holdoff();
                 self.hold_needs_reset(notice.is_some())
@@ -663,6 +674,26 @@ impl Ui {
         }
     }
 
+    fn start_single(&mut self) {
+        self.m.hw_stamp += 1;
+        self.hw_avg_restart();
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn start_single_segments(&mut self) {
+        // On the own path a new Single starts a new set of software segments,
+        // even when the step loop never saw the intervening STOP.
+        // A RUN edge initializes a segment set in step_run_state.
+        if self.seg_hw_on() || (self.m.segments > 0 && (!self.seen.running || self.stop.held)) {
+            return;
+        }
+        self.seg.n = 0;
+        if self.m.segments > 0 {
+            self.history.recs.clear();
+            self.history.pos = None;
+        }
+    }
+
     /// Trigger level changes, SINGLE arming, the channels of the platform and the sources that point at them.
     fn step_guards(&mut self) {
         if (self.m.trig_level, self.m.trig_level2) != self.seen.level {
@@ -676,19 +707,9 @@ impl Ui {
         self.mho_single_qualifiers_edited();
         // SINGLE armed: from here on only what comes after the press counts
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
-        if single && !self.single_armed {
-            self.m.hw_stamp += 1;
-            self.hw_avg_restart();
-            // on the MHO's own path a new SINGLE starts a new set of software segments, also one pressed while
-            // running or after a STOP this step did not see: no record of an older Single counts
-            #[cfg(oos_board = "mho")]
-            if self.src.mho_own() && !self.seg_hw_on() {
-                self.seg.n = 0;
-                if self.m.segments > 0 {
-                    self.history.recs.clear();
-                    self.history.pos = None;
-                }
-            }
+        let fresh = single && !self.single_armed;
+        if fresh {
+            self.start_single();
         }
         self.single_armed = single;
         #[cfg(oos_board = "mho")]
@@ -709,6 +730,15 @@ impl Ui {
         }
         #[cfg(oos_board = "mho")]
         {
+            // A changed limit can rearm a waiting Single in the hold above.
+            // Publish its new stamp and Average reset with the new record.
+            if single && (fresh || !self.single_armed) && self.m.run == RunState::Run && self.src.mho_own() {
+                if !fresh {
+                    self.start_single();
+                }
+                self.start_single_segments();
+                self.single_armed = true;
+            }
             self.ops.single_before_step = false;
             let own_single = self.single_armed && self.src.mho_own();
             self.ops.single_qualifiers = own_single.then(|| self.mho_single_qualifiers());
@@ -816,8 +846,14 @@ impl Ui {
         // stops arming; until it is here the records go on (docs/fork/stop-exact.md). A STOP with nothing shown on
         // the MHO's own path waits for the owner instead (`own_stop`)
         let ended = self.live_owner_ended();
+        #[cfg(oos_board = "mho")]
+        let accepted = self.stop.own_final.take();
         if !running && self.seen.running && !(self.stop.empty && !session) {
-            if self.stop_wants_final() && !ended {
+            #[cfg(oos_board = "mho")]
+            let wants_final = accepted.unwrap_or_else(|| self.stop_wants_final());
+            #[cfg(oos_board = "dho")]
+            let wants_final = self.stop_wants_final();
+            if wants_final && !ended {
                 self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);
             } else if !ended {
                 self.scpi_finish_operation(OperationToken::Stop(self.stop.final_req));

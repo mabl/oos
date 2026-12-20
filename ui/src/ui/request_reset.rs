@@ -51,6 +51,14 @@ impl Effective {
             model.trig_t2 = 0.;
         }
         model.mho_rate_held = false;
+        // The owner consumes the count and profile only in their respective modes.
+        if model.acq != AcqMode::Average {
+            model.avg_count = mho::OWN_AVERAGES[0];
+            model.avg_hw = false;
+        }
+        if model.acq != AcqMode::HiRes {
+            model.mho_hires_eight = false;
+        }
         model.trig_kept = Default::default();
         model.sweep_before_single = TrigMode::Auto;
         model.active = 0;

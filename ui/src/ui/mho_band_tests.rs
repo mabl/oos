@@ -44,6 +44,67 @@ pub(super) fn published_mhz(shared: &HwShared) -> u32 {
     shared.lock().unwrap().want.as_ref().unwrap().chans[0].vertical.bw_mhz
 }
 
+#[test]
+fn restored_segments_start_fresh_on_a_panel_single() {
+    use crate::board::mho::test_own_memory;
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    test_own_memory(Some([10_000; 3]));
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:TYPE AVER;:ACQ:SEGM 10");
+    ui.step(0.02);
+    assert_eq!((ui.m.acq, ui.m.segments), (AcqMode::Average, 0));
+    let entry = || super::records::HistoryEntry::new(Ui::blank_record(), None);
+    ui.history.recs.push_back(entry());
+    ui.seg.n = 1;
+    test_own_memory(None);
+    ui.panel_key(key::SINGLE);
+    let receipt = ui.scpi_operations();
+    let stamp = ui.m.hw_stamp;
+    let clear = ui.m.hw_avg_clear;
+    ui.step(0.02);
+    assert_eq!((ui.m.acq, ui.m.segments), (AcqMode::Normal, 10));
+    assert!(ui.history.recs.is_empty());
+    assert_eq!(ui.seg.n, 0);
+    let revision = shared.lock().unwrap().mho_raw.revision;
+    ui.history.recs.push_back(entry());
+    ui.seg.n = 1;
+    for _ in 0..2 {
+        assert_eq!(receipt.state(&ui), OperationState::Pending);
+        assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), (stamp + 1, clear + 1));
+        assert_eq!((ui.history.recs.len(), ui.seg.n), (1, 1));
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+        assert_eq!(shared.lock().unwrap().stamp, stamp + 1);
+        ui.step(0.02);
+    }
+}
+
+#[test]
+fn pending_depth_queries_share_the_mode_projection_without_publishing() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF;:ACQ:TYPE AVER");
+    ui.step(0.02);
+    assert_eq!((ui.m.acq, ui.m.segments, ui.m.avg_hw), (AcqMode::Normal, 10, false));
+    ui.select_option(Item::AcqDepth, "10k");
+    ui.results.rows.push(Default::default());
+    let before = ui.m.clone();
+    let requests = ui.requests.clone();
+    let publication = || {
+        let g = shared.lock().unwrap();
+        (g.stamp, g.mho_raw.revision, g.want.clone())
+    };
+    let old = publication();
+    let query = ":ACQ:TYPE?;:ACQ:SEGM?;:ACQ:AVER:HARD?;:ACQ:SRAT?";
+    for _ in 0..2 {
+        assert_eq!(testkit::q(&mut scpi, &mut ui, &cv, query), "AVER;0;1;5.000000E+06");
+        assert!(ui.m == before);
+        assert_eq!(ui.requests, requests);
+        assert_eq!(publication(), old);
+        assert_eq!(ui.results.rows.len(), 1);
+    }
+    ui.step(0.02);
+    assert_eq!(testkit::q(&mut scpi, &mut ui, &cv, query), "AVER;0;1;5.000000E+06");
+    assert_ne!(publication(), old);
+}
+
 // Break it catches: a pick of the 20 MHz the menu shows during the hold left as no change, so the request stays Auto
 // after it; a pick of another limit lost or applied during the hold.
 #[test]
@@ -252,7 +313,7 @@ fn autoset_owns_the_first_record_after_a_menu_edit_with_depth_held() {
     ui.select_option(Item::ChBw(0), "20 MHz");
     let before = ui.requests.clone();
     assert_eq!(pair(&ui.requested()), (50e-9, 1_000));
-    assert!(ui.m.mho_horizontal.is_some());
+    assert!(ui.m.mho_record.is_some());
     ui.auto_start();
     assert_eq!(ui.preview_rate_depth(), (5e6, 1_000_000));
     ui.step(0.02);
@@ -451,6 +512,35 @@ fn steps_beyond_the_level_limit_keep_statistics_until_the_effective_level_moves(
     assert_eq!(ui.results.rows.len(), 1);
     scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 0");
     assert!(ui.results.rows.is_empty());
+}
+
+#[test]
+fn a_ceiling_change_rearms_single_once_when_average_returns() {
+    use crate::board::mho::test_own_memory;
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:TYPE AVER;:SINGLE");
+    ui.step(0.02);
+    for (limit, mode) in [(Some([10_000; 3]), AcqMode::Average), (None, AcqMode::Normal)] {
+        let old = ui.scpi_operations();
+        let stamp = ui.m.hw_stamp;
+        let clear = ui.m.hw_avg_clear;
+        ui.results.rows.push(Default::default());
+        test_own_memory(limit);
+        ui.step(0.02);
+        assert_eq!(ui.m.acq, mode);
+        assert_eq!(old.state(&ui), OperationState::Cancelled);
+        assert!(ui.results.rows.is_empty());
+        assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), (stamp + 1, clear + 1));
+        assert_eq!(shared.lock().unwrap().stamp, stamp + 1);
+        let current = ui.scpi_operations();
+        let revision = shared.lock().unwrap().mho_raw.revision;
+        ui.results.rows.push(Default::default());
+        ui.step(0.02);
+        assert_eq!(current.state(&ui), OperationState::Pending);
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+        assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), (stamp + 1, clear + 1));
+        assert_eq!(ui.results.rows.len(), 1);
+    }
 }
 
 #[test]

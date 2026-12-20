@@ -855,16 +855,9 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
 
 #[test]
 fn legacy_depth_and_mode_witnesses_are_still_distinct() {
-    // Both depth orders now agree. A mode rejected at 10M still waits for stage 10.
-    use AcqMode::{Average, Normal};
-    type Answer = (f32, u32, AcqMode);
-    const KNOWN: &[(&str, Answer, Answer)] =
-        &[(":ACQ:TYPE AVER;:ACQ:MDEP 10K", (200e-6, 10_000, Normal), (200e-6, 10_000, Average))];
+    // Keep every original order and grouping. None needs an exception.
     mho::test_stray_ready(false);
-    let ts = tscales();
-    let answer = |m: Settings| (ts[m.time], m.depth, m.mode);
     for group in GROUPS {
-        let mut seen = Vec::new();
         for (mask, depth, line) in [
             (1, 10_000, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8"),
             (1, 10_000, ":TIM:SCAL 5e-8;:ACQ:MDEP 1K"),
@@ -892,7 +885,7 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
                     ":ACQ:MDEP 10K" => Edit::Depth(10_000),
                     ":ACQ:MDEP 100M" => Edit::Depth(100_000_000),
                     ":TIM:SCAL 5e-8" => Edit::Time(step(50e-9)),
-                    ":ACQ:TYPE AVER" => Edit::Mode(Average),
+                    ":ACQ:TYPE AVER" => Edit::Mode(AcqMode::Average),
                     _ => unreachable!(),
                 })
                 .collect();
@@ -900,22 +893,9 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
             accepted(&o, ctx, &expected);
             send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
             assert_eq!(s.ui.m.holdoff, 8e-9);
-            let mut observed = Settings::read(&s.ui.m, 8e-9);
-            let actual = answer(observed);
-            let desired = answer(expected.effective);
-            if actual != desired {
-                seen.push((line, actual, desired));
-                // The live screen still loses the mode. Its rejected Average
-                // leaves the FPGA preference at the original setting.
-                assert_eq!(observed.avg_hw, base.avg_hw);
-                observed.avg_hw = expected.effective.avg_hw;
-                observed.mode = expected.effective.mode;
-                observed.depth = expected.effective.depth;
-                observed.time = expected.effective.time;
-            }
+            let observed = Settings::read(&s.ui.m, 8e-9);
             assert_eq!(observed, expected.effective, "{line} {group:?}");
         }
-        assert_eq!(seen, KNOWN, "{group:?}");
     }
 }
 

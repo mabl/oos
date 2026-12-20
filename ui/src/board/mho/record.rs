@@ -4,7 +4,7 @@
 //! Time base, depth and processing on the own path (ADR 9002).
 
 use super::{nearest_timebase, selection::Start};
-use crate::model::{mdepths, tscales, AcqMode, Model, TrigType};
+use crate::model::{mdepths, tscales, AcqMode, MhoRecord, Model, TrigType};
 use oos_hal::mho::first_frame as ff;
 
 #[derive(Clone, Copy)]
@@ -34,19 +34,24 @@ pub(super) fn controls(mode: AcqMode, segments: usize, avg_hw: bool) -> (usize, 
 }
 
 impl Start {
-    pub(super) fn select(&self, m: &mut Model, pin: &mut impl FnMut(bool, &'static str) -> bool) -> Option<ff::View> {
+    pub(super) fn select(
+        &self,
+        m: &mut Model,
+        request: MhoRecord,
+        pin: &mut impl FnMut(bool, &'static str) -> bool,
+    ) -> Option<ff::View> {
         let ts = tscales();
         let depths = mdepths();
-        let (time, asked) = m.mho_horizontal.take().unwrap_or((m.tscale, m.mdepth));
+        let (time, asked) = (request.time, request.depth);
         let depth = depths[asked].1 as u32;
         let edge = m.trig_type == TrigType::Edge;
-        let direct = !m.mho_rate_held && m.acq == AcqMode::Normal && edge;
+        let direct = !m.mho_rate_held && request.mode == AcqMode::Normal && edge;
         let r = Record { time, depth, edge, direct };
-        let mode = super::own_processing(m);
+        let mode = processing(request.mode, m.avg_count, m.mho_hires_eight);
         let (step, view) = self.resolve(r, mode, &ts)?;
-        if pin(view.processing != mode, "the acquisition mode") {
-            m.acq = AcqMode::Normal;
-        }
+        let applied = if view.processing == mode { request.mode } else { AcqMode::Normal };
+        pin(applied != m.acq && applied != request.mode, "the acquisition mode");
+        m.acq = applied;
         let selected = depths.iter().position(|d| d.1 == u64::from(view.h.depth))?;
         m.mho_rate_held = !direct || selected != asked || step != time;
         pin(step != m.tscale && step != time, "the time base");

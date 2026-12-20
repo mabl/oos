@@ -1024,10 +1024,7 @@ fn type_depth_rate(answer: &str) -> (String, u64, f64) {
 // Auto replaced on entering Average (the stock application's 10k) or Average not applied with Auto where its record at
 // 500 MSa/s is covered, another hold named in one order than in the other, a time base (20 us, 200 us, 2 ms and
 // 20 ms/div), a starting depth (10k, 10M), a layout or a layout of three or four inputs left in Average. Held one
-// command at a time, Average sent first is held against the depth in force when it arrives: from 10M at 20 or 200
-// us/div, which Average does not cover, it is not applied, and the depth sent after it is Normal's (as that depth sent
-// alone gives, except where that would select 1 GSa/s); the holds at the step only end as the holds at the command
-// from 10k.
+// command at a time, Average at 10M and 200 us/div must return as soon as the depth allows it.
 #[test]
 fn an_explicit_depth_and_average_end_alike_in_either_order() {
     let bound = |shape: ff::AcquisitionShape| Some(u64::from(ff::average_depth_bound(shape.is_pair())));
@@ -1039,9 +1036,7 @@ fn an_explicit_depth_and_average_end_alike_in_either_order() {
 // it is set before High res, High res with Auto held to Normal where its record at 500 MSa/s is covered, a depth the
 // lanes do not cover ending otherwise in one order, another hold named in one order than in the other, a time base
 // (20 us, 200 us, 2 ms and 20 ms/div), a starting depth (10k, 10M) or a layout left out, a source left out at Auto or
-// 1M at 200 us/div, a layout of three or four inputs left in High res. Held one command at a time, High res sent first
-// is held against the depth in force when it arrives, as Average is
-// (`an_explicit_depth_and_average_end_alike_in_either_order`).
+// 1M at 200 us/div, a layout of three or four inputs left in High res.
 #[test]
 fn a_depth_and_high_res_end_alike_in_either_order() {
     a_depth_and_a_mode_end_alike_in_either_order("HRES", ff::Processing::HighRes(ff::HighRes::Six), |_| None, true);
@@ -1051,8 +1046,7 @@ fn a_depth_and_high_res_end_alike_in_either_order() {
 /// on every layout with its first input as the source (with `every_source` also each other input, for Auto and 1M at
 /// 200 us/div: the source sets trigger and delay words, not the depth rules): the mode applied where the own path
 /// covers it, at the depth asked within the lanes and the mode's `bound`, else Normal below 1 GSa/s; the same
-/// holds named; and the holds at the step only alike. Held one command at a time, the mode sent first from 10M
-/// is held against 10M where it does not cover it, and the depth sent after it is then Normal's.
+/// final holds. A mode sent first can also give a temporary notice at the starting depth.
 fn a_depth_and_a_mode_end_alike_in_either_order(
     mode: &str,
     processing: ff::Processing,
@@ -1086,18 +1080,16 @@ fn a_depth_and_a_mode_end_alike_in_either_order(
                     let at = (tdiv, start);
                     let (depth_first, depth_named) = sent(mask, source, at, &[&set, &set_mode]);
                     let (mode_first, mode_named) = sent(mask, source, at, &[&set_mode, &set]);
-                    if takes && mode_named[0].contains(&MODE) {
-                        // the mode held against the starting depth when it arrived: the depth is Normal's
-                        assert_eq!(start, 10_000_000, "{case}: the mode held at its arrival from 10k");
-                        if shape.lanes() == 1 && tdiv == 20e-6 && asked == "AUTO" {
-                            assert_eq!(type_depth_rate(&mode_first), ("NORM".into(), 100_000, 500e6), "{case}");
-                        } else {
-                            assert_eq!(mode_first, sent(mask, source, at, &[&set]).0, "{case}: the depth in Normal");
-                        }
-                        continue;
-                    }
                     assert_eq!(depth_first, mode_first, "{case}: both orders");
-                    assert_eq!(distinct(&depth_named), distinct(&mode_named), "{case}: the holds named");
+                    let mut expected = distinct(&depth_named);
+                    if takes && mode_named[0].contains(&MODE) {
+                        assert_eq!(start, 10_000_000, "{case}: the mode held at its arrival from 10k");
+                        if !expected.contains(&MODE) {
+                            expected.push(MODE);
+                            expected.sort_unstable();
+                        }
+                    }
+                    assert_eq!(expected, distinct(&mode_named), "{case}: the holds named");
                     if start == 10_000 {
                         let line = format!("{set};{set_mode}");
                         let stepped = after_line(mask, source, at, &line, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?", false);

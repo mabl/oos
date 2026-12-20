@@ -61,6 +61,56 @@ fn stop(s: &mut Screen, panel: bool) -> Fence {
 }
 
 #[test]
+fn restored_segments_wait_for_the_accepted_stop() {
+    use crate::board::mho::test_own_memory;
+    for panel in [false, true] {
+        for displayed in [true, false] {
+            test_own_memory(Some([10_000; 3]));
+            let out = HwShared::default();
+            let mut s = super::remote_holds::running(&out, FIXTURE_MASK, FIXTURE_CHANNEL, 200e-6, 10_000);
+            s.edit(":ACQ:MDEP 10M;:ACQ:TYPE AVER;:ACQ:SEGM 10");
+            let mut o = owner(Kind::Average);
+            let mut b = Board { ready: 1, ..Default::default() };
+            if displayed {
+                assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+                s.ui.step(0.02);
+                assert_eq!(s.ui.counts.records, 1);
+            }
+            assert_eq!((s.ui.m.acq, s.ui.m.segments), (crate::model::AcqMode::Average, 0));
+            let mut fence = stop(&mut s, panel);
+            let request = lock(&out).final_req;
+            let held = lock(&out).want.clone();
+            assert!(lock(&out).final_ack < request);
+            test_own_memory(None);
+            for other in [request - 1, request + 1] {
+                lock(&out).final_ack = other;
+                s.ui.step(0.02);
+                assert_eq!((s.ui.m.acq, s.ui.m.segments), (crate::model::AcqMode::Normal, 10));
+                assert_eq!(fence.state(&mut s), OperationState::Pending);
+                assert_eq!(lock(&out).final_req, request);
+                assert_eq!(lock(&out).want, held);
+                if displayed {
+                    assert_eq!(s.ui.shown_rate_depth(), (5e6, 10_000));
+                }
+            }
+            let from = b.log.len();
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+            assert!(!armed(&b, from));
+            assert_eq!(lock(&out).final_ack, request);
+            s.ui.step(0.02);
+            assert_eq!(fence.state(&mut s), OperationState::Complete);
+            assert!(lock(&out).want.is_none());
+            if displayed {
+                let query = ":ACQ:TYPE?;:ACQ:SEGM?;:ACQ:AVER:HARD?;:ACQ:SRAT?;:ACQ:MDEP?";
+                assert_eq!(s.scpi.exec_line(&mut s.ui, &s.cv, query), b"NORM;10;0;5.000000E+06;1.000000E+04");
+            }
+            s.edit(":RUN");
+            assert_eq!(lock(&out).want.as_ref().unwrap().processing, ff::Processing::Normal);
+        }
+    }
+}
+
+#[test]
 fn rate_permission_changes_leave_the_original_stop_fence_in_place() {
     use crate::board::mho::test_stray_ready;
     for panel in [false, true] {

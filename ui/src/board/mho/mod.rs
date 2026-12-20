@@ -597,6 +597,7 @@ pub(crate) fn record_changed(shared: &super::HwShared, m: &Model) -> bool {
         let Some(w) = g.want.as_ref().filter(|w| w.own_seeded && !g.hold && g.mho_raw.own) else { return false };
         let depth = crate::model::mdepths()[m.mdepth].1;
         if w.high_rate == m.bw_held
+            && w.processing == own_processing(m)
             && w.tdiv == f64::from(m.hw_time_per_div())
             && u64::from(w.depth.map_or(0, |d| d.1)) == depth
         {
@@ -979,7 +980,8 @@ fn target_with_offsets(
         m.trig_when = selected.condition;
     }
     let start = selection::Start { shape, ready: stray_ready, ceiling };
-    let view = start.select(m, &mut pin);
+    let asked = m.mho_record.take().unwrap_or_else(|| crate::model::MhoRecord::read(m));
+    let view = start.select(m, asked, &mut pin);
     // The effective band follows the time base; the offset and level limits follow the band.
     let high = view.is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
     hold_inputs(m, limits, active, high, offsets, &mut pin);
@@ -993,13 +995,10 @@ fn target_with_offsets(
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
     }
-    let (segments, avg_hw) = record::controls(m.acq, m.segments, m.avg_hw);
-    if pin(m.segments != segments, "segmented acquisition") {
-        m.segments = segments;
-    }
-    if pin(m.avg_hw != avg_hw, "disabling FPGA Average") {
-        m.avg_hw = avg_hw;
-    }
+    let (segments, avg_hw) = record::controls(m.acq, asked.segments, asked.avg_hw);
+    pin(m.segments != segments && asked.segments != segments, "segmented acquisition");
+    pin(m.avg_hw != avg_hw && asked.avg_hw != avg_hw, "disabling FPGA Average");
+    (m.segments, m.avg_hw) = (segments, avg_hw);
     back
 }
 
