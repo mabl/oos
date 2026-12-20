@@ -214,6 +214,7 @@ impl Default for Model {
             auto_fast: false,
             bw_held: false,
             mho_rate_held: false,
+            mho_horizontal: None,
             bode_addr: "192.168.1.100:5555".into(),
             bode_mode: oos_dsp::bode::Mode::Loop,
             bode_vv: false,

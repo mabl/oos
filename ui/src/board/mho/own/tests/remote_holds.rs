@@ -39,6 +39,72 @@ fn q(s: &mut Screen, line: &str) -> String {
 }
 
 #[test]
+fn time_priority_restores_the_selector_on_each_input_and_layout() {
+    use crate::board::mho::{test_own_memory, test_stray_ready};
+    for (mask, source) in layouts() {
+        for ready in [false, true] {
+            test_stray_ready(ready);
+            for selector in ["1K", "AUTO"] {
+                test_own_memory(None);
+                let out = HwShared::default();
+                let mut s = running(&out, mask, source, 200e-9, 10_000);
+                let set = format!(":ACQ:MDEP {selector}");
+                let time = ":TIM:SCAL 5e-8";
+                let query = ":TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?";
+                for (a, b) in [(time, &*set), (&*set, time)] {
+                    s.edit(":TIM:SCAL 2e-7;:ACQ:MDEP 10K");
+                    s.edit(a);
+                    let reply = q(&mut s, &format!("{b};{query}"));
+                    assert_eq!(reply, "5.000000E-08;1.000000E+04;5.000000E+08");
+                    s.ui.step(0.02);
+                    assert_eq!(q(&mut s, query), reply);
+                    let w = lock(&out).want.clone().unwrap();
+                    assert!(!w.high_rate);
+                    assert_eq!(w.depth.unwrap().1, 10_000);
+                    assert_eq!(w.trig.ch, source + 1);
+                    test_own_memory(Some([1_000; 3]));
+                    s.ui.step(0.02);
+                    let high = ready && mask.count_ones() == 1;
+                    assert_eq!(tscales()[s.ui.m.tscale], if high { 200e-9 } else { 100e-9 });
+                    assert_eq!(s.ui.shown_rate_depth(), (500e6, 1_000));
+                    test_own_memory(None);
+                    s.ui.step(0.02);
+                    assert_eq!(q(&mut s, query), reply);
+                    s.edit(":TIM:SCAL 1e-7");
+                    assert_eq!(s.ui.m.mdepth == 0, selector == "AUTO");
+                    assert_eq!(s.ui.shown_rate_depth(), (if high { 1e9 } else { 500e6 }, 1_000));
+                    assert_eq!(lock(&out).want.as_ref().unwrap().high_rate, high);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn time_priority_checks_peak_auto_before_testing_the_rate() {
+    use crate::board::mho::test_own_memory;
+    test_own_memory(Some([10_000; 3]));
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 2e-6, 10_000);
+    s.edit(":ACQ:MDEP AUTO;:ACQ:TYPE PEAK");
+    assert_eq!(q(&mut s, ":ACQ:TYPE?;:ACQ:MDEP?;:ACQ:SRAT?"), "PEAK;1.000000E+04;5.000000E+08");
+    assert_eq!(s.ui.requested().mdepth, 0);
+    assert_eq!(lock(&out).want.as_ref().unwrap().depth.unwrap().1, 10_000);
+    s.edit(":ACQ:TYPE NORM");
+    // At 1 GSa/s Normal's 20k also exceeds the limit. Pulse uses the standard cells.
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, 10_000);
+    s.edit(":TRIG:MODE PULS");
+    assert_eq!(s.ui.m.mdepth, 0);
+    assert!(lock(&out).want.as_ref().unwrap().depth.is_none());
+    s.edit(":TRIG:MODE EDGE");
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, 10_000);
+    crate::board::mho::test_stray_ready(false);
+    s.ui.step(0.02);
+    assert_eq!(s.ui.m.mdepth, 0);
+    assert_eq!(s.ui.shown_rate_depth(), (500e6, 10_000));
+}
+
+#[test]
 fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() {
     for (mask, source) in layouts() {
         for split in [false, true] {
@@ -236,13 +302,13 @@ fn held_time(limited: bool) {
     let out = HwShared::default();
     let mut s = running(&out, 1, 0, 200e-9, 1_000);
     s.edit(":TIM:SCAL 5e-8");
-    assert_eq!(tscales()[s.ui.m.tscale], 100e-9);
+    assert_eq!(tscales()[s.ui.m.tscale], if limited { 100e-9 } else { 50e-9 });
     test_stray_ready(true);
     assert!(crate::board::mho::own_preview(&s.ui.m).unwrap().rate <= ff::RATE_MAX as f64);
     s.ui.step(0.02);
     assert_eq!(tscales()[s.ui.requested().tscale], 50e-9);
     let record = (tscales()[s.ui.m.tscale], mdepths()[s.ui.m.mdepth].1);
-    assert_eq!(record, if limited { (200e-9, 1_000) } else { (100e-9, 10_000) });
+    assert_eq!(record, if limited { (200e-9, 1_000) } else { (50e-9, 10_000) });
     assert!(!s.ui.m.bw_held);
     s.edit(":TIM:SCAL 1e-7;:ACQ:MDEP 1K");
     assert!(s.ui.m.bw_held);
@@ -565,9 +631,8 @@ fn the_1_gsas_band_hold_is_answered_at_once() {
 
 // Break it catches: a line of two settings held as one (the step's view of both at once) instead of one command after
 // the other as separate lines are: from 2 us/div and 1k on one input, `:TIMebase:SCALe 2e-8;:ACQuire:MDEPth 10K`
-// takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read): held to the nearest time
-// base covered at 1k that is not the 1 GSa/s cell, 200 ns/div, then 10k there. The step's view of both at once took
-// 20 ns/div at 10k (500 MSa/s). `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps High res and Auto whether it is one
+// holds 1k to 10k at 20 ns/div, then replaces the held request with an explicit 10k.
+// `:ACQuire:TYPE HRES;:ACQuire:MDEPth AUTO` keeps High res and Auto whether it is one
 // line or two. Also the outcome depending on the line's split.
 #[test]
 fn a_line_of_settings_is_held_one_command_at_a_time() {
@@ -582,7 +647,7 @@ fn a_line_of_settings_is_held_one_command_at_a_time() {
             outcomes.push(q(&mut s, ":TIM:SCAL?;:ACQ:MDEP?"));
         }
         assert_eq!(outcomes[0], outcomes[1], "CH{}: one line as two", source + 1);
-        assert_eq!(outcomes[0], "2.000000E-07;1.000000E+04", "CH{}", source + 1);
+        assert_eq!(outcomes[0], "2.000000E-08;1.000000E+04", "CH{}", source + 1);
         // High res, then Auto: High res and Auto kept in either split
         let mut depths = Vec::new();
         for lines in [&[":ACQ:TYPE HRES;:ACQ:MDEP AUTO"][..], &[":ACQ:TYPE HRES", ":ACQ:MDEP AUTO"][..]] {
@@ -1041,7 +1106,7 @@ fn a_depth_and_a_mode_end_alike_in_either_order(
                     let (kind, got, rate) = type_depth_rate(&depth_first);
                     let named = distinct(&depth_named);
                     let d = depth(asked);
-                    let lanes = if d == 0 || shape.lane_mode().supported_depth(d as u32) { d } else { 10_000 };
+                    let lanes = d.min(100_000_000 / u64::from(shape.lanes()));
                     assert_eq!(named.contains(&LANES), lanes != d, "{case}: {named:?}");
                     match kind.as_str() {
                         k if takes && k == mode => {

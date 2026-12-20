@@ -40,11 +40,6 @@ macro_rules! fields {
         pub(crate) struct Requests {
             #[cfg(oos_board = "mho")]
             pub(super) own_wait: Option<crate::board::mho::Holdoff>,
-            // Only restore the selectors displaced by the high-rate guard.
-            #[cfg(oos_board = "mho")]
-            rate_time: Option<usize>,
-            #[cfg(oos_board = "mho")]
-            rate_depth: Option<usize>,
             $($name: Option<$ty>,)*
             $($input: [Option<$it>; NCH],)*
         }
@@ -163,8 +158,6 @@ impl Requests {
     #[cfg(all(oos_board = "mho", target_os = "linux"))]
     pub(crate) fn seed(&mut self, m: &mut Model) {
         use Field::*;
-        self.rate_time = None;
-        self.rate_depth = None;
         let active = m.ch.each_ref().map(|ch| ch.on);
         let grouped = active.iter().filter(|&&on| on).count() > 1;
         let mut merge = |field| {
@@ -215,12 +208,6 @@ impl Requests {
         for field in fields {
             self.put(field, m);
             #[cfg(oos_board = "mho")]
-            match field {
-                Field::Time => self.rate_time = None,
-                Field::Depth => self.rate_depth = None,
-                _ => {}
-            }
-            #[cfg(oos_board = "mho")]
             if field == Field::Wait {
                 self.own_wait = crate::board::mho::Holdoff::from_screen(m.holdoff);
             }
@@ -256,28 +243,25 @@ impl Ui {
         }
         let r = &mut self.requests;
         let m = &mut self.m;
-        m.tscale = r.rate_time.unwrap_or(m.tscale);
-        m.mdepth = r.rate_depth.unwrap_or(m.mdepth);
+        // Keep the displayed pair for notice and reset comparisons. The board consumes
+        // the original pair together, including on a mode or trigger change.
+        let asked = (r.tscale.unwrap_or(m.tscale), r.mdepth.unwrap_or(m.mdepth));
+        m.mho_horizontal = (asked != (m.tscale, m.mdepth)).then_some(asked);
         let source = (r.trig_ref.unwrap_or(m.trig_ref).is_none() && r.trig_la.unwrap_or(m.trig_la).is_none())
             .then_some(r.trig_src.unwrap_or(m.trig_src));
-        let (time, depth) = (m.tscale, m.mdepth);
         let trigger = r.trig_type.unwrap_or(m.trig_type);
         let when = r.trig_when.unwrap_or(m.trig_when);
         crate::board::mho::selection::restore(start, m, source, trigger, when, r.bw, r.coupling);
-        // A previous hold can already have replaced any of these three.
-        // Check the requests without reapplying a rejected mode or depth.
-        m.mho_rate_held |= r.acq.unwrap_or(m.acq) != AcqMode::Normal
-            || r.tscale.is_some_and(|asked| asked != time)
-            || r.mdepth.is_some_and(|asked| asked != depth);
-        if m.mho_rate_held {
-            crate::board::mho::selection::guard_high_rate(m, start.shape, start.ceiling, start.ready);
-        }
-        r.rate_time = (time != m.tscale).then_some(time);
-        r.rate_depth = (depth != m.mdepth).then_some(depth);
-        if r.rate_time.is_some() {
+        m.mho_rate_held |= r.acq.unwrap_or(m.acq) != AcqMode::Normal;
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(super) fn remember_horizontal(&mut self, (time, depth): (usize, usize)) {
+        let r = &mut self.requests;
+        if time != self.m.tscale {
             r.tscale.get_or_insert(time);
         }
-        if r.rate_depth.is_some() {
+        if depth != self.m.mdepth {
             r.mdepth.get_or_insert(depth);
         }
     }

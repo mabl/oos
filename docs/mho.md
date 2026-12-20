@@ -448,19 +448,19 @@ setting runs at 1 GSa/s.
 Where the stock rate is above the rates the own path takes (2 or 4 GSa/s, and 1 GSa/s with two or more inputs or
 outside its cell), the own path keeps the time base and depth and runs at 500 MSa/s: `:ACQuire:SRATe?`, the top bar
 and the system page say 500 MSa/s, the record is longer than the screen and the position may go further than the
-stock system allows (to the record's ends). Auto takes the screen at 500 MSa/s there (at least 1k). Host-tested only;
-the time base is held only at 1k (including Auto's minimum) from 50 ns/div down and from 50 ms/div up.
+stock system allows (to the record's ends). Auto takes the screen at 500 MSa/s there (at least 1k).
 
-When the screen moves the time base, it chooses a step at 500 MSa/s or less using the effective trigger and
-acquisition mode. For example, with one input, Stray ready, Normal and a fixed 1k record, 50 ns/div moves to
-200 ns/div at 500 MSa/s for Edge or a Slope trigger held to Edge. Pulse keeps its trigger and takes 100 ns/div
-at 500 MSa/s. Selecting 100 ns/div directly with Edge still gives 1 GSa/s.
+**Time base takes priority over depth.** On one input or a pair with room for 10k, in Normal,
+`:ACQ:MDEP 1K;:TIM:SCAL 5e-8;:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?` should return
+`5.000000E-08;1.000000E+04;5.000000E+08`. The same applies in reverse order and with Auto.
+At 100 ns/div the requested 1k returns at 500 MSa/s, or 1 GSa/s on one input with Stray ready
+and Edge on that input. Writing 10k while the screen shows 10k replaces the 1k request.
+These [bench expectations](../ui/src/board/mho/own/tests/remote_holds.rs) are host-tested only.
 
-The [ADR 9002 evaluator tests](../ui/src/board/mho/own/tests/evaluation.rs) reserve 1 GSa/s for a direct
-Normal request with Edge on the requested source, at the requested time base and depth. The live screen
-still uses the rules above. With one input, Stray ready and a 10k ceiling, a request for Average at
-1 us/div and 10k falls back to Normal. The evaluator keeps 1 us/div and selects 1k at 50 MSa/s:
-keeping 10k would let the owner select 1 GSa/s. For Peak with Auto depth at 2 us/div, the evaluator
+With room for only 1k, 50 ns/div moves to 100 ns/div at 500 MSa/s. If that would select
+1 GSa/s by fallback, the screen takes 200 ns/div at 500 MSa/s. With one input, Stray ready
+and a 10k ceiling, a request for Average at 1 us/div and 10k falls back to Normal. The screen
+keeps 1 us/div and selects 1k at 50 MSa/s. For Peak with Auto depth at 2 us/div, the screen
 checks the prepared 80k against the ceiling before testing its rate. The 10k selector fits at
 500 MSa/s, so Peak stays selected.
 

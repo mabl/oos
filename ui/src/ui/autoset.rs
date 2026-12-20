@@ -223,6 +223,11 @@ impl Ui {
         m.auto_fast = true;
         m.trig_src = first;
         m.trig_ref = None;
+        // A menu edit can leave a live pair queued for the next hold. Auto owns the search record.
+        #[cfg(oos_board = "mho")]
+        {
+            m.mho_horizontal = None;
+        }
         m.tscale = tscale_for(LEVELS_TBASE);
         // a fixed deep memory would make every step of the search take seconds, and an auto set-up has no use for it
         m.mdepth = 0;

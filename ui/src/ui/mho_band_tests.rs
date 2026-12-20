@@ -243,6 +243,83 @@ fn panel_source_and_type_steps_keep_the_started_inputs_in_either_order() {
 }
 
 #[test]
+fn autoset_owns_the_first_record_after_a_menu_edit_with_depth_held() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 5e-8;:ACQ:MDEP 1K");
+    ui.step(0.02);
+    let pair = |m: &Model| (tscales()[m.tscale], mdepths()[m.mdepth].1);
+    assert_eq!(pair(&ui.m), (50e-9, 10_000));
+    ui.select_option(Item::ChBw(0), "20 MHz");
+    let before = ui.requests.clone();
+    assert_eq!(pair(&ui.requested()), (50e-9, 1_000));
+    assert!(ui.m.mho_horizontal.is_some());
+    ui.auto_start();
+    assert_eq!(ui.preview_rate_depth(), (5e6, 1_000_000));
+    ui.step(0.02);
+    assert!(ui.auto_running());
+    assert_eq!(pair(&ui.m), (20e-3, 0));
+    let first = shared.lock().unwrap().want.clone().unwrap();
+    assert_eq!((first.tdiv, first.depth), (f64::from(20e-3f32), None));
+    assert_eq!(ui.shown_rate_depth(), (5e6, 1_000_000));
+
+    ui.auto_cancel("cancelled");
+    ui.step(0.02);
+    assert_eq!(ui.m.run, RunState::Stop);
+    assert_eq!(ui.requests, before);
+    assert_eq!(pair(&ui.requested()), (50e-9, 1_000));
+    assert_eq!(pair(&ui.m), (50e-9, 10_000));
+    assert_eq!(ui.m.ch[0].bw, BW_20M);
+    scpi.exec_line(&mut ui, &cv, ":RUN;:TIM:SCAL 1e-7");
+    ui.step(0.02);
+    assert_eq!(pair(&ui.m), (100e-9, 1_000));
+    assert_eq!(shared.lock().unwrap().want.as_ref().unwrap().depth.unwrap().1, 1_000);
+}
+
+#[test]
+fn time_priority_knob_walks_the_request_and_explicit_replacements_keep_single() {
+    use crate::board::mho::test_own_memory;
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    ui.m.fine_t = false;
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 1e-7;:ACQ:MDEP 1K");
+    crate::cmd::run(&mut ui, "knob hscale 1");
+    assert_eq!(ui.shown_rate_depth(), (500e6, 10_000));
+    ui.step(0.02);
+    assert_eq!(tscales()[ui.m.tscale], 50e-9);
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    let shot = ui.scpi_operations();
+    ui.results.rows.push(Default::default());
+    let revision = shared.lock().unwrap().mho_raw.revision;
+    for command in [":ACQ:MDEP 1K", ":TIM:SCAL 5e-8", ":ACQ:MDEP 10K"] {
+        scpi.exec_line(&mut ui, &cv, command);
+        ui.step(0.02);
+        assert_eq!(shot.state(&ui), OperationState::Pending);
+        assert_eq!(ui.results.rows.len(), 1);
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+    }
+    crate::cmd::run(&mut ui, "knob hscale -1");
+    ui.step(0.02);
+    assert_eq!(shot.state(&ui), OperationState::Cancelled);
+    assert_eq!((tscales()[ui.m.tscale], mdepths()[ui.m.mdepth].1), (100e-9, 10_000));
+    test_own_memory(Some([1_000; 3]));
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 5e-8");
+    ui.step(0.02);
+    assert_eq!(tscales()[ui.m.tscale], 200e-9);
+    let next = ui.scpi_operations();
+    crate::cmd::run(&mut ui, "knob hscale 1");
+    ui.step(0.02);
+    assert_eq!(tscales()[ui.requested().tscale], 20e-9);
+    assert_eq!(next.state(&ui), OperationState::Pending);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-7");
+    ui.step(0.02);
+    assert_eq!(next.state(&ui), OperationState::Pending);
+    test_own_memory(None);
+    ui.step(0.02);
+    assert_eq!((tscales()[ui.m.tscale], mdepths()[ui.m.mdepth].1), (200e-9, 10_000));
+    assert_eq!(next.state(&ui), OperationState::Cancelled);
+}
+
+#[test]
 fn rate_permission_change_without_an_edit_rearms_single_and_clears_statistics() {
     let (mut ui, shared, mut scpi, cv) = screen(0);
     crate::board::mho::test_stray_ready(false);

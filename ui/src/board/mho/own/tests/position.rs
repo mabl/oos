@@ -300,7 +300,6 @@ fn running_at_100m(out: &HwShared, mask: u32, source: usize) -> super::requests:
 // written for the step; the query moving the request or the position; one layout, source or sign only.
 #[test]
 fn the_offset_reply_before_the_step_states_the_held_position() {
-    let mut elsewhere = 0;
     for (mask, source, shape) in shapes() {
         let s0 = running_at_100m(&Default::default(), mask, source);
         // the record the screen's holds leave at 20 ms/div and 100M, the position aside, and the edge of it
@@ -310,10 +309,9 @@ fn the_offset_reply_before_the_step_states_the_held_position() {
         for delay in ["0.2", "-0.2"] {
             let delay_fs = (delay.parse::<f64>().unwrap() * 1e15) as i64;
             let reply = crate::words::e_exact(screen_delay(delay_fs, v.dt, v.delay_limit()));
-            if mask.count_ones() == 1 {
-                assert_eq!(reply.trim_start_matches('-'), "9.9999994E-02", "{mask:#06b}: one input alone");
-            }
-            elsewhere += usize::from(reply.trim_start_matches('-') != "9.9999994E-02");
+            // The lane ceiling reduces depth and rate together at 20 ms/div.
+            assert_eq!(v.depth, 100_000_000 / shape.lanes());
+            assert_eq!(reply.trim_start_matches('-'), "9.9999994E-02", "{mask:#06b}");
             for same_line in [true, false] {
                 let case = format!("{mask:#06b} CH{} {delay} same_line={same_line}", source + 1);
                 let out: HwShared = Default::default();
@@ -339,7 +337,6 @@ fn the_offset_reply_before_the_step_states_the_held_position() {
             }
         }
     }
-    assert!(elsewhere > 0, "a group whose depth ceiling puts the edge elsewhere");
 }
 
 // Break it catches (G-ACQ-73): a pending Single at the held edge (20 ms/div, 100M, CH4 alone), the position written

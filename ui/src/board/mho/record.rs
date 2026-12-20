@@ -4,6 +4,7 @@
 //! Time base and depth selection for one candidate mode (ADR 9002).
 
 use super::{nearest_timebase, selection::Start};
+use crate::model::{mdepths, tscales, AcqMode, Model, TrigType};
 use oos_hal::mho::first_frame as ff;
 
 #[derive(Clone, Copy)]
@@ -15,6 +16,47 @@ pub(super) struct Record {
 }
 
 impl Start {
+    pub(super) fn select(&self, m: &mut Model, pin: &mut impl FnMut(bool, &'static str) -> bool) -> Option<ff::View> {
+        let ts = tscales();
+        let depths = mdepths();
+        let (time, asked) = m.mho_horizontal.take().unwrap_or((m.tscale, m.mdepth));
+        let depth = depths[asked].1 as u32;
+        let edge = m.trig_type == TrigType::Edge;
+        let direct = !m.mho_rate_held && m.acq == AcqMode::Normal && edge;
+        let r = Record { time, depth, edge, direct };
+        let mode = super::own_processing(m);
+        let (step, view) = self.candidate(r, mode, &ts).or_else(|| {
+            if mode == ff::Processing::Normal {
+                return None;
+            }
+            pin(true, "the acquisition mode");
+            m.acq = AcqMode::Normal;
+            self.candidate(r, ff::Processing::Normal, &ts)
+        })?;
+        let selected = depths.iter().position(|d| d.1 == u64::from(view.h.depth))?;
+        m.mho_rate_held = !direct || selected != asked || step != time;
+        pin(step != m.tscale && step != time, "the time base");
+        if selected != m.mdepth && selected != asked {
+            let lanes = self.shape.lane_mode();
+            let above = depth > lanes.depth_max();
+            let covered = depth.min(lanes.depth_max());
+            let bound = m.acq == AcqMode::Average && covered > ff::average_depth_bound(self.shape.is_pair());
+            let memory = !self.ceiling.admits(covered);
+            pin(above, "the memory depth for the active channels");
+            pin(bound, super::AVERAGE_BOUND_HOLD);
+            pin(memory, super::DEPTH_CEILING_HOLD);
+            if !above && !bound && !memory {
+                let cells = ff::RateCells::when(self.ready, edge, super::own_processing(m));
+                let over = depth == ff::AUTO_DEPTH
+                    && ff::prepared_auto_depth(view.h.timebase_fs, lanes, super::own_processing(m), cells)
+                        > self.ceiling.points();
+                pin(true, if over { super::AUTO_CEILING_HOLD } else { "the memory depth at this time base" });
+            }
+        }
+        (m.tscale, m.mdepth) = (step, selected);
+        Some(view)
+    }
+
     /// Explore only Normal coverage here. An explicit selector stays explicit. For Auto, first
     /// judge the prepared record, then try the selectors nearest its size if the floor does not fit.
     pub(super) fn candidate(&self, r: Record, mode: ff::Processing, ts: &[f32]) -> Option<(usize, ff::View)> {

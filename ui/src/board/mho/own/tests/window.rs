@@ -108,9 +108,8 @@ fn gaps_take_the_nearest_time_base_by_ratio_and_the_faster_on_a_tie() {
 
 // Break it catches: the screen moving a time base that an admitted rate covers (stock's, or 500 MSa/s where stock's is
 // above those admitted), with or without the 1 GSa/s cell's Stray table, at any depth of the layout; a time base
-// kept that no view covers. Held: 1k from 50 ns/div down (a capture's frames beyond one read) and from 50 ms/div up
-// (the record and AUTO's timeout beyond the capture's limit). Different coverage with the high cell, a depth
-// changed to keep the time base, or 1 GSa/s by fallback. Every layout and input, Normal and an edge trigger.
+// kept that no view covers. At 50 ns/div and below, 10k replaces 1k and Auto's floor. Only the ends
+// outside 1 ns/div to 20 ms/div move. Every layout and input, Normal and an edge trigger.
 #[test]
 fn the_screen_keeps_every_time_base_but_the_held_ends() {
     use crate::board::mho::own_target_within;
@@ -137,22 +136,11 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
                     let slow = s >= 50_000_000_000_000;
                     assert_eq!(covered(cells), s >= ff::TIMEBASE_MIN_FS && !fast && !slow, "{case}");
                     assert_eq!(covered(cells), covered(ff::RateCells::STANDARD), "{case}");
-                    // Auto at 1 GSa/s grows to 1M at 100 us/div. At fixed 1k only 100 ns/div uses that cell.
-                    let high = stray_ready && mask.count_ones() == 1;
-                    let expected = if fast && high && d == 0 {
-                        200e-6
-                    } else if fast && high {
-                        200e-9
-                    } else if fast {
-                        100e-9
-                    } else if s < ff::TIMEBASE_MIN_FS {
-                        1e-9
-                    } else if slow {
-                        20e-3
-                    } else {
-                        t
-                    };
-                    assert_eq!((ts[m.tscale], m.mdepth, m.trig_src), (expected, k, source), "{case}");
+                    let actual = (ts[m.tscale], depths[m.mdepth].1, m.trig_src);
+                    assert_eq!(actual, (t.clamp(1e-9, 20e-3), if fast { 10_000 } else { d }, source), "{case}");
+                    if fast || slow || t < 1e-9 {
+                        assert!(!m.bw_held, "{case}");
+                    }
                     kept += usize::from(m.tscale == i);
                 }
             }
@@ -185,13 +173,13 @@ fn a_held_trigger_cannot_select_one_gsas_by_fallback() {
             let pulse = trig_type == TrigType::Pulse;
             assert_eq!(m.trig_type, if pulse { TrigType::Pulse } else { TrigType::Edge }, "{case}");
             assert_eq!(held.contains(&"the trigger type"), trig_type == TrigType::Slope, "{case}");
-            assert_eq!((m.trig_src, m.mdepth, m.acq), (source, k, AcqMode::Normal), "{case}");
+            let depth = crate::model::mdepths()[m.mdepth].1 as u32;
+            assert_eq!((m.trig_src, depth, m.acq), (source, 10_000, AcqMode::Normal), "{case}");
             let timebase_fs = ff::timebase_key(ts[m.tscale] as f64).unwrap();
-            let h = ff::Horizontal { timebase_fs, depth: 1000, delay_fs: 0 };
+            let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
             let cells = ff::RateCells::when(true, !pulse, ff::Processing::Normal);
             let v = shape.view(&h, ff::Processing::Normal, cells).unwrap();
-            let ns = if !pulse && shape.lanes() == 1 { 200 } else { 100 };
-            assert_eq!((timebase_fs, v.rate), (ns * 1_000_000, 500_000_000), "{case}");
+            assert_eq!((timebase_fs, v.rate), (50_000_000, 500_000_000), "{case}");
             let once = m.clone();
             assert!(own_target_within(&mut m, [None; 4], shape, true, ceiling).is_empty() && m == once, "{case}");
         }

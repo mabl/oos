@@ -86,6 +86,26 @@ fn rate_permission_changes_leave_the_original_stop_fence_in_place() {
 }
 
 #[test]
+fn time_priority_keeps_the_stop_receipt_when_depth_is_replaced() {
+    for panel in [false, true] {
+        let out = HwShared::default();
+        let mut s = super::remote_holds::running(&out, FIXTURE_MASK, FIXTURE_CHANNEL, 50e-9, 10_000);
+        let mut fence = stop(&mut s, panel);
+        let request = lock(&out).final_req;
+        for edit in [":ACQ:MDEP 1K", ":ACQ:MDEP AUTO", ":ACQ:MDEP 10K"] {
+            s.edit(edit);
+            assert_eq!(lock(&out).final_req, request);
+            assert_eq!(fence.state(&mut s), OperationState::Pending);
+        }
+        let mut b = Board::default();
+        assert_eq!(owner(Kind::Edge).pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        s.ui.step(0.02);
+        assert_eq!(fence.state(&mut s), OperationState::Complete);
+        assert!(!armed(&b, 0));
+    }
+}
+
+#[test]
 fn a_held_edit_waits_for_the_original_stop_acknowledgement() {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let out: HwShared = Default::default();
@@ -802,6 +822,8 @@ fn a_request_without_a_record_states_the_owners_record() {
                             m.mdepth = mdepths().iter().position(|d| d.1 == depth).unwrap();
                             m.tscale = tscales().iter().position(|&t| t == tdiv).unwrap();
                             (m.delay, m.trig_src) = (0.0, channel);
+                            // Each point is a new request, independent of the preceding hold.
+                            s.ui.requests = Default::default();
                             let unheld = (stated_rate_depth(&mut s), s.ui.alias_above());
                             s.ui.step(0.02);
                             let case = format!("mask {mask:#x} CH{} {acq:?} {depth} {tdiv} {memory:?}", channel + 1);
@@ -944,8 +966,9 @@ fn a_query_in_the_editing_line_states_the_held_request() {
     for (mask, edit, want) in [
         (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (500e6, 1_000_000)),
         (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e6, 1_000_000)),
-        (PAIR, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 1000)),
-        (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (50e3, 10_000)),
+        (1, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
+        (PAIR, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
+        (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (250e6, 50_000_000)),
     ] {
         crate::board::mho::test_own_hold(mask, 0);
         let shape = crate::board::mho::own_shape(mask, 0);

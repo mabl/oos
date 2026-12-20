@@ -16,7 +16,6 @@ pub(crate) mod evaluate;
 mod frames;
 #[cfg(target_os = "linux")]
 mod own;
-#[cfg(test)]
 mod record;
 pub(crate) mod retained;
 pub(crate) mod selection;
@@ -624,7 +623,7 @@ pub(crate) fn held_view(m: &Model) -> Option<oos_hal::mho::first_frame::View> {
 /// Compare against the publication with its own cell, even if Stray has since changed.
 #[cfg(target_os = "linux")]
 pub(crate) fn record_changed(shared: &super::HwShared, m: &Model) -> bool {
-    let Some(start) = selection::Start::current().filter(|s| s.shape.lanes() == 1) else { return false };
+    let Some(start) = selection::Start::current() else { return false };
     let old = {
         let g = super::lock(shared);
         let Some(w) = g.want.as_ref().filter(|w| w.own_seeded && !g.hold && g.mho_raw.own) else { return false };
@@ -637,7 +636,9 @@ pub(crate) fn record_changed(shared: &super::HwShared, m: &Model) -> bool {
         }
         w.clone()
     };
-    let plan = |w: &Want| own::preview(start.shape, w, start.ceiling, w.high_rate);
+    // The old record may have been published under a wider memory limit.
+    let ceiling = oos_hal::mho::first_frame::DepthCeiling::new(start.shape.lane_mode(), u64::MAX);
+    let plan = |w: &Want| own::preview(start.shape, w, ceiling, w.high_rate);
     plan(&old) != plan(&Mho.want(m))
 }
 
@@ -893,8 +894,8 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// (`first_frame::level_limits`); the logic analyser off. Sets every unsupported setting
 /// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; an unsupported depth
-/// to 10k, a depth above the unit's memory limit to the deepest within it (`own_target_within`); a time base not
-/// covered to the nearest covered one at the depth (`nearest_timebase`); a position
+/// to the closest covered record at the requested time base; a time base with no record
+/// to the nearest covered one (`nearest_timebase`); a position
 /// beyond its limit to the
 /// limit) and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and STOP and what only the screen does (display,
 /// measurements, cursors) stay the screen's.
@@ -945,24 +946,6 @@ fn own_ceiling(shape: oos_hal::mho::first_frame::AcquisitionShape) -> oos_hal::m
     shape.depth_ceiling(&oos_hal::model::platform().limits)
 }
 
-/// The depth requested at `timebase_fs`: Auto (`AUTO_DEPTH`) whose record there (`first_frame::auto_depth`, before
-/// the view's admission) is above `ceiling` gives the selector within it; any other depth is itself.
-fn auto_within(
-    depth: u32,
-    timebase_fs: i64,
-    shape: oos_hal::mho::first_frame::AcquisitionShape,
-    cells: oos_hal::mho::first_frame::RateCells,
-    ceiling: oos_hal::mho::first_frame::DepthCeiling,
-) -> u32 {
-    use oos_hal::mho::first_frame as ff;
-    let over = depth == ff::AUTO_DEPTH && !ceiling.admits(ff::auto_depth(timebase_fs, shape.lane_mode(), cells));
-    if over {
-        ceiling.selector()
-    } else {
-        depth
-    }
-}
-
 /// Nearest fallback to an uncovered step on the increasing screen grid (ADR 9002). Only the first candidate
 /// on either side can win. Compare the ratios asked/fast and slow/asked exactly in fs, faster on a tie.
 /// Screen steps below the hardware grid have candidates only on the slow side.
@@ -974,10 +957,7 @@ fn nearest_timebase(ts: &[f32], asked: usize, admits: impl Fn(usize) -> bool) ->
     Some(if fs(asked)?.pow(2) <= fs(a)? * fs(b)? { a } else { b })
 }
 
-/// The screen held to what the own path covers (`own_target`), the depth also within `ceiling`: an explicit depth
-/// above it, and Auto where its prepared record at the time base is above it, take the deepest selector within it
-/// (`DepthCeiling::selector`), named; the time base, the 1 GSa/s band hold, the offsets, the level and the position
-/// are then judged at that depth.
+/// The screen held to what the own path covers (`own_target`), with selection limited to `ceiling`.
 #[cfg(test)]
 fn own_target_within(
     m: &mut Model,
@@ -997,20 +977,6 @@ fn target_with_offsets(
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
     offsets: [Option<f32>; 4],
 ) -> Vec<&'static str> {
-    let direct = !m.mho_rate_held && selection(shape, m).direct_edge && m.acq == AcqMode::Normal;
-    resolve_target(m, limits, shape, stray_ready, ceiling, offsets, direct)
-}
-
-fn resolve_target(
-    m: &mut Model,
-    limits: [Option<&OffsetLimits>; 4],
-    shape: oos_hal::mho::first_frame::AcquisitionShape,
-    stray_ready: bool,
-    ceiling: oos_hal::mho::first_frame::DepthCeiling,
-    offsets: [Option<f32>; 4],
-    direct: bool,
-) -> Vec<&'static str> {
-    use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
     let mut pin = |differs: bool, what: &'static str| {
@@ -1037,86 +1003,15 @@ fn resolve_target(
             k.on = selected;
         }
     }
-    if pin(!shape.supports_processing(own_processing(m)), "the acquisition mode") {
-        m.acq = AcqMode::Normal;
-    }
+    m.mho_rate_held |= !selected.direct_edge;
     if pin(m.trig_type != selected.trigger, "the trigger type") {
         m.trig_type = selected.trigger;
     }
     if pin(m.trig_when != selected.condition, "the pulse width condition") {
         m.trig_when = selected.condition;
     }
-    let depths = crate::model::mdepths();
-    let requested_depth = m.mdepth;
-    let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
-    // a depth the lanes do not cover falls back to 10k in every mode before Average's limit is judged, so that a depth
-    // set before Average is entered and one set in it end alike (a pair's 100M: 10k either way)
-    if pin(
-        m.mdepth != 0 && !shape.lane_mode().supported_depth(points(m.mdepth) as u32),
-        "the memory depth for the active channels",
-    ) {
-        m.mdepth = depths.iter().position(|d| d.1 == ff::DEPTH as u64).unwrap_or(0);
-    }
-    let before_bound = m.mdepth;
-    if m.acq == AcqMode::Average {
-        let max = ff::average_depth_bound(shape.is_pair()) as u64;
-        if pin(points(m.mdepth) > max, AVERAGE_BOUND_HOLD) {
-            m.mdepth = depths.iter().position(|d| d.1 == max).unwrap_or(m.mdepth);
-        }
-    }
-    let selector = depths.iter().position(|d| d.1 == u64::from(ceiling.selector()));
-    if pin(points(m.mdepth) > u64::from(ceiling.points()), DEPTH_CEILING_HOLD) {
-        m.mdepth = selector.unwrap_or(m.mdepth);
-    }
-    let ts = tscales();
-    let cells = ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m));
-    let replaced_auto = m.mdepth == 0
-        && ff::timebase_key(ts[m.tscale].into())
-            .is_some_and(|fs| auto_within(ff::AUTO_DEPTH, fs, shape, cells, ceiling) != ff::AUTO_DEPTH);
-    // Keep the decision for previews made before the next request merge.
-    m.mho_rate_held = !direct || m.mdepth != requested_depth || replaced_auto;
-    if m.mho_rate_held {
-        pin(
-            selection::guard_high_rate(m, shape, ceiling, stray_ready),
-            "1 GSa/s requires a direct Normal Edge request",
-        );
-    }
-    let depth = points(m.mdepth) as u32;
-    // Auto keeps its record where it fits; above the ceiling the selector within it stands in, judged on its own.
-    let at = |i: usize| {
-        let timebase_fs = ff::timebase_key(ts[i] as f64)?;
-        let depth = auto_within(depth, timebase_fs, shape, cells, ceiling);
-        shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal, cells).ok()
-    };
-    let mut step = m.tscale;
-    let mut view = at(step);
-    if view.is_none() {
-        // An unsupported setting must not select the unqualified high-rate cell by fallback.
-        let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
-        if let Some(i) = nearest_timebase(&ts, m.tscale, fallback) {
-            step = i;
-            view = at(i);
-        }
-    }
-    // A rejected mode can change the rate cells and the depth bound. Judge Normal from the original step
-    // and depth: a provisional fallback must never become a direct request for 1 GSa/s.
-    let processing = own_processing(m);
-    let covered =
-        processing != ff::Processing::Normal && view.is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
-    if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
-        m.acq = AcqMode::Normal;
-        m.mdepth = before_bound;
-        back.retain(|&w| w != AVERAGE_BOUND_HOLD && w != DEPTH_CEILING_HOLD);
-        back.extend(resolve_target(m, limits, shape, stray_ready, ceiling, offsets, false));
-        return back;
-    }
-    if pin(step != m.tscale, "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
-        m.mho_rate_held = true;
-        m.tscale = step;
-    }
-    if pin(view.is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
-        m.mdepth = selector.unwrap_or(m.mdepth);
-    }
+    let start = selection::Start { shape, ready: stray_ready, ceiling };
+    let view = start.select(m, &mut pin);
     // The effective band follows the time base; the offset and level limits follow the band.
     let high = view.is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
     hold_inputs(m, limits, active, high, offsets, &mut pin);
@@ -1652,8 +1547,7 @@ mod tests {
     }
 
     // Break it catches: a covered time base, depth or position put back, one not covered left at the screen's value or
-    // put elsewhere than at the nearest covered time base of the depth or the position's limit, Auto or a depth beyond
-    // 1M kept, the position's limit not the time base's and depth's, a clamped position that the next look moves again.
+    // moved in the wrong order, a position limit taken from the previous depth, a clamped position moved again.
     #[test]
     fn the_time_base_depth_and_position_are_the_screens_where_covered() {
         let ts = crate::model::tscales();
@@ -1685,10 +1579,10 @@ mod tests {
         (m.tscale, m.mdepth) = (step(200e-6), depth(10_000_000));
         m.mdepth = 0;
         assert!(own_target(&mut m, None).is_empty(), "Auto");
-        let time_base = ["the time base (1k and Auto from 100 ns/div, up to 20 ms/div)"];
+        let time_base = ["the time base"];
         (m.tscale, m.mdepth) = (step(50e-9), depth(1000));
-        assert_eq!(own_target(&mut m, None), time_base);
-        assert_eq!(ts[m.tscale], 100e-9, "1k: a capture's frames beyond one read at 50 ns/div");
+        assert_eq!(own_target(&mut m, None), ["the memory depth at this time base"]);
+        assert_eq!((ts[m.tscale], m.mdepth), (50e-9, depth(10_000)));
         (m.tscale, m.mdepth) = (step(50e-3), depth(10_000));
         assert_eq!(own_target(&mut m, None), time_base);
         assert_eq!(ts[m.tscale], 20e-3, "beyond 20 ms/div");
@@ -1720,8 +1614,8 @@ mod tests {
         DepthCeiling::new(layout, points)
     }
 
-    // Break it catches: a depth above a lowered memory limit kept (explicit, Auto's prepared record, the 10k
-    // fallback of a depth the lanes do not cover), not named, or put on a depth off the ladder or other than the
+    // Break it catches: a depth above a lowered memory limit kept (explicit, Auto's prepared record, the
+    // lane ceiling), not named, or put on a depth off the ladder or other than the
     // deepest within the limit; Auto given up where its record fits; anything changed at the standard limits.
     #[test]
     fn the_depth_is_held_within_the_units_memory_limit_for_every_layout() {
@@ -1742,16 +1636,13 @@ mod tests {
                         (m.tscale, m.mdepth) = (step(200e-6), at(choice));
                         m
                     };
-                    let covered = if choice != 0 && !shape.lane_mode().supported_depth(choice as u32) {
-                        ff::DEPTH as u64
-                    } else {
-                        choice
-                    };
+                    let covered = choice.min(100_000_000 / u64::from(lanes));
                     // the standard limits: what the lanes cover, as before
                     let mut m = fresh();
                     let before = own_target_with_stray(&mut m.clone(), [None; 4], shape, false);
                     let held = own_target_within(&mut m, [None; 4], shape, false, shape.depth_ceiling(&standard));
                     assert_eq!(held, before);
+                    assert_eq!(depths[m.mdepth].1, covered);
                     assert!(!held.contains(&DEPTH_CEILING_HOLD) && !held.contains(&AUTO_CEILING_HOLD));
                     for points in [1000, 2500, 10_000, 99_999, 100_000, 1_000_000] {
                         let limit = ceiling(lanes, points);
@@ -1822,9 +1713,9 @@ mod tests {
         let held = own_target_within(&mut m, [None; 4], single, false, ceiling(1, 1000));
         assert_eq!((ts[m.tscale], depths[m.mdepth].1), (2e-6, 1000));
         assert!(held.contains(&AUTO_CEILING_HOLD) && !held.iter().any(|h| h.starts_with("the time base")), "{held:?}");
-        // a depth the pair does not cover falls back to 10k, then to the limit
+        // A pair takes the nearest depth within both limits.
         let pair = own_shape(9, 0);
-        for (points, depth) in [(50_000_000, 10_000), (1000, 1000)] {
+        for (points, depth) in [(50_000_000, 50_000_000), (1000, 1000)] {
             let mut m = Model { tscale: step(20e-3), mdepth: at(100_000_000), ..Model::default() };
             own_target_within(&mut m, [None; 4], pair, false, ceiling(2, points));
             assert_eq!(depths[m.mdepth].1, depth);
@@ -1842,7 +1733,7 @@ mod tests {
             );
         }
         // Average's entry keeps an explicit depth; one above the provisional bound is then held at it and named, one
-        // the pair's lanes do not cover falls back to 10k first
+        // the pair's lanes do not cover takes both limits into account
         const BOUND: &str = "the Average depth (provisional bound)";
         const LANES: &str = "the memory depth for the active channels";
         for (shape, lanes, asked, depth, why) in [
@@ -1851,7 +1742,7 @@ mod tests {
             (pair, 2, 1_000_000, 1_000_000, None),
             (pair, 2, 10_000_000, 10_000_000, None),
             (pair, 2, 50_000_000, 25_000_000, Some(BOUND)),
-            (pair, 2, 100_000_000, 10_000, Some(LANES)),
+            (pair, 2, 100_000_000, 25_000_000, Some(LANES)),
         ] {
             let mut m = Model { tscale: step(20e-3), mdepth: at(asked), acq: AcqMode::Average, ..Model::default() };
             for (c, k) in m.ch.iter_mut().enumerate() {

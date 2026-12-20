@@ -626,11 +626,16 @@ impl Ui {
             }
             let offsets = self.requested_offsets();
             #[cfg(oos_board = "mho")]
+            let horizontal = (self.m.tscale, self.m.mdepth);
+            #[cfg(oos_board = "mho")]
             let notice = board().hold_to(&mut self.m, offsets, start);
             #[cfg(oos_board = "dho")]
             let notice = board().hold_to(&mut self.m, offsets);
             #[cfg(oos_board = "mho")]
             let reset = {
+                if start.is_some() && self.own_holdoff_active() && !self.auto_running() {
+                    self.remember_horizontal(horizontal);
+                }
                 self.apply_own_holdoff();
                 self.hold_needs_reset(notice.is_some())
             };

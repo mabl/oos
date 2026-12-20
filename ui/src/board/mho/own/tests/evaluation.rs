@@ -444,6 +444,7 @@ fn snapshot_matches_owner_calibration() {
 #[test]
 fn all_layouts_match_the_ranked_grid_and_owner() {
     use Edit::*;
+    mho::test_own_seeded();
     let ts = tscales();
     for (mask, source, start) in window::layouts() {
         let seed = SEED ^ u64::from(mask) << 16 ^ source as u64;
@@ -521,11 +522,39 @@ fn all_layouts_match_the_ranked_grid_and_owner() {
                             }
                         }
                         verify(&o, ctx, asked, &got);
+                        check_live_record(asked, ctx, &got);
                     });
                 }
             }
         }
     }
+}
+
+// The evaluator also takes off-ladder point counts for midpoint tests.
+// Compare the live hold and its publication for every actual menu selector.
+fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
+    let Some(mdepth) = crate::model::mdepths().iter().position(|d| d.1 == u64::from(r.depth)) else { return };
+    let mut m = Model {
+        tscale: r.time,
+        mdepth,
+        trig_src: r.source.unwrap_or(0),
+        trig_la: r.source.is_none().then_some(0),
+        trig_type: r.trigger,
+        acq: r.mode,
+        avg_count: r.count,
+        mho_hires_eight: r.eight,
+        ..Model::default()
+    };
+    let limit = ff::DepthCeiling::new(ctx.start.lane_mode(), ctx.memory);
+    mho::own_target_within(&mut m, [None; 4], ctx.start, ctx.stray, limit);
+    let want = mho::Mho.want(&m);
+    let view = got.plan.view;
+    assert_eq!(m.tscale, got.effective.time);
+    assert_eq!(m.acq, got.effective.mode);
+    assert_eq!(want.high_rate, view.rate == ff::SINGLE_HIGH_RATE);
+    assert_eq!(crate::model::mdepths()[m.mdepth].1, u64::from(view.h.depth));
+    let actual = preview(ctx.start, &want, limit, ctx.stray).unwrap();
+    assert_eq!((actual.rate, actual.depth, actual.processing), (view.rate, view.depth, view.processing));
 }
 
 #[test]
@@ -823,16 +852,11 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
 
 #[test]
 fn legacy_depth_and_mode_witnesses_are_still_distinct() {
-    // The old path moves time at fixed depth, discards a mode rejected at 10M, and replaces
-    // a pair's 100M by 10k. Each exception names the full program and the exact two outcomes.
+    // Both depth orders now agree. A mode rejected at 10M still waits for stage 10.
     use AcqMode::{Average, Normal};
     type Answer = (f32, u32, AcqMode);
-    const KNOWN: &[(&str, Answer, Answer)] = &[
-        (":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (100e-9, 1000, Normal), (50e-9, 10_000, Normal)),
-        (":TIM:SCAL 5e-8;:ACQ:MDEP 1K", (100e-9, 1000, Normal), (50e-9, 10_000, Normal)),
-        (":ACQ:TYPE AVER;:ACQ:MDEP 10K", (200e-6, 10_000, Normal), (200e-6, 10_000, Average)),
-        (":ACQ:MDEP 100M", (200e-6, 10_000, Normal), (200e-6, 50_000_000, Normal)),
-    ];
+    const KNOWN: &[(&str, Answer, Answer)] =
+        &[(":ACQ:TYPE AVER;:ACQ:MDEP 10K", (200e-6, 10_000, Normal), (200e-6, 10_000, Average))];
     mho::test_stray_ready(false);
     let ts = tscales();
     let answer = |m: Settings| (ts[m.time], m.depth, m.mode);

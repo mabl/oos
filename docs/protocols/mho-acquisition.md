@@ -638,9 +638,8 @@ For level and position, send the limiting setting first. On one input alone at 5
 `:TRIG:EDGE:LEV 3;:CHAN1:SCAL 1` holds the level to 0.225 V (3 V with the scale first); from
 2 us/div and 10k, `:TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M` holds the position to 9.998 us, the edge of the 2 us/div
 record (`9.9999994E-02` before, and with the position last); from 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
-takes 20 ns/div at 1k first, which is not covered (a capture's frames beyond one read), so the time base goes to the
-nearest one covered at 1k below 1 GSa/s, 200 ns/div, then 10k there, where the step's view took 20 ns/div at 10k
-(500 MSa/s). A time base and a depth no longer depend on their order elsewhere: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and
+holds 1k to 10k at 20 ns/div and 500 MSa/s, then makes 10k explicit. Time base and depth can arrive in either
+order: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and
 `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both take 1 us/div at 1k and 50 MSa/s, as the stock system does, and from CH1+CH4
 at 10M and 5 ms/div `:TIM:MAIN:SCAL 0.0002` keeps 200 us/div at 500 MSa/s, where the stock system runs 2 GSa/s (on an
 MHO984 on 2026-12-18 the first gave 2 us/div and the second 2 ms/div);
@@ -784,32 +783,38 @@ one is covered by host tests with synthetic starts only. `:TIMebase:OFFSet?` ans
 that read back as it (`9.9999994E-02`, where the usual seven, `9.999999E-02`, are 99999.986 us), so its answer written
 back is the same request and keeps a pending Single and its `*OPC?` (the build's gap G-ACQ-71). Host tests only.
 
+**Time base and depth.** The [screen](../../ui/src/board/mho/record.rs) tries the requested selector at
+the requested time base first. Auto uses its prepared size, including the 1k floor. If the record does
+not fit, the screen tries both shorter and longer selectors within the lane and unit limits. It uses
+Normal coverage with the candidate mode's rate cells and picks the closest depth in points, smaller
+on a tie. At 50 ns/div, 1k and Auto both take 10k at 500 MSa/s where 10k fits. Only when no depth
+fits does the screen move to the nearest covered time base by ratio, faster on a tie, and select
+depth there. A substitute cannot select 1 GSa/s. The screen keeps both requests for the next edit
+or change of limits. An explicit write replaces that request even if it matches the displayed value.
+
 **The unit's memory limit.** Below those caps a unit's profile can lower the deepest record per input: `mem.1ch`,
 `mem.2ch` and `mem.4ch` of [models.md](../models.md) section 4 (the logic analyser's keys play no part: the own path
 runs with it off), taken for the layout's wire lanes, so that three inputs take the four-lane limit
 (`DepthCeiling`). A higher value adds no depth. The record compared is the prepared one: an explicit depth, or Auto's
-record at the time base, after its rate substitution, before its rate and screen are judged (Auto's 80k at 4 GSa/s
-at 2 us/div is above a 1k limit, so 1k at 50 MSa/s is judged there). The start (`--check` too) and `bringup --until
+record at the time base, after its rate substitution, before its rate and screen are judged (Peak's Auto on
+one input at 2 us/div prepares 80k at 4 GSa/s; a 10k limit gives 10k at 500 MSa/s). The start (`--check` too) and `bringup --until
 first-frame` (one input, 10k) refuse a record above the limit before they take the board, the start's default 10k
 included; the owner refuses such a hand-over and every such request, a
 Single's too, as not applied. A depth edit during a Single that the limit resolves to the depth the Single has keeps
-it (above). The screen holds it before it is published: an explicit depth above the limit, Auto
-whose record is above it and the 10k fallback of a depth the lanes do not cover take the
-deepest selector within the limit (`2.5k` gives 1k, `5M` gives 1M), named in the line of settings not applied; the
-time base, the 1 GSa/s band hold, the offsets, the level and the position are then judged at that depth. Auto stays
-where its record fits. Average keeps its own depth rules (Average's depth, below). The standard limits are the caps
-above, so nothing changes without a lowered profile (the build's gap G-ACQ-65). Host tests only.
+it (above). For an overlong record the screen takes the deepest safe selector within the limit
+(`2.5k` gives 1k, `5M` gives at most 1M). Auto stays where its record fits. The standard limits are
+the caps above (the build's gap G-ACQ-65). Host tests only.
 
-**Average's depth.** Entering Average keeps the depth as it is, and an explicit depth stays. Auto takes Auto's own
+**Average's depth.** Entering Average keeps the depth request. Where it fits, Auto takes Auto's own
 record at the time base, by the rule Normal's Auto follows (stock's rate where it is admitted, else 500 MSa/s, never the
 1 GSa/s cell; the time base stays): at 2 us/div 10k at 500 MSa/s, at 20 us/div 100k at 500 MSa/s, at 200 us/div 1M at
 500 MSa/s, at 2 ms/div 1M at 50 MSa/s, on one input and on a pair (before, Average with Auto below 200 us/div took the
 stock rate, which the own path does not take, and was held to Normal). Average's provisional bound is 50M on one input
 and 25M on a pair (`average_depth_bound`; three or four inputs keep Normal). While Average is applied, a deeper explicit
-depth takes the bound, named in the line of settings not applied; where Average is then not covered at the time base and
-is held to Normal, the bound does not apply. Normal takes the depth asked unless it would select 1 GSa/s
-by fallback (one input at 2 ms/div: 25M becomes 10M at 500 MSa/s). A depth
-the lanes do not cover (a pair's 100M) falls back to 10k first in every mode. So a depth and Average end alike in either
+depth takes the bound if the unit allows it; where Average is then not covered at the time base and
+is held to Normal, the bound does not apply. Normal selects within the lane and unit limits and excludes
+1 GSa/s by fallback (one input at 2 ms/div: 25M becomes 10M at 500 MSa/s). On a pair at 20 ms/div
+with standard limits, 100M gives 50M in Normal and 25M in Average. A depth and Average end alike in either
 order, Auto included. One exception remains while remote commands are held one at a time: Average sent first is held
 against the depth in force when it arrives, so from a depth Average does not cover at the time base (10M at 200 us/div)
 it is not applied, and the depth sent after it is Normal's. The stock application has two entry rules here that OOS
@@ -824,9 +829,9 @@ limit of the FPGA's averaging: it is provisional, and is not raised until the av
 layout, a counted Average at the deeper depth agreeing with the integer model on the bench (the build's gap G-ACQ-78).
 Host tests only.
 
-**High res's depth.** Entering High res keeps the depth as it is: Auto takes Auto's own record at the time base by the
+**High res's depth.** Entering High res keeps the depth request. Where it fits, Auto takes its record by the
 rule Normal's and Average's Auto follow (stock's rate where it is admitted, else 500 MSa/s; at 200 us/div 1M at 500
-MSa/s), and an explicit depth stays; High res has no depth bound of its own. The stock application takes 1k on entering
+MSa/s). High res has no depth bound of its own. The stock application takes 1k on entering
 High res from Auto, an entry default where Auto set in High res keeps Auto, so its result depends on the order of the
 depth and the mode and High res at 200 us/div ran at 500 kSa/s; OOS does not copy it. The profile alone selects the
 filter's taps; no rate or depth selects another design. Where High res does not cover a setting (three or four inputs,
