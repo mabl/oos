@@ -130,7 +130,7 @@ print(scope.query('*IDN?'))
 | Command | Values |
 |---|---|
 | `:CHANnel<n>:DISPlay[?]` | on/off |
-| `:CHANnel<n>:SCALe[?]` | V/div; the nearest scale the scope has; the probe factor applies |
+| `:CHANnel<n>:SCALe[?]` | V/div at the probe tip. With `:VERN ON` the MHO900 own path accepts values between gain steps. The query gives the display scale. |
 | `:CHANnel<n>:OFFSet[?]` | volts at the probe tip. The query gives the offset in use. The requested volts return when the scale or probe allows them. Write the displayed value to keep it. |
 | `:CHANnel<n>:POSition[?]` | divisions |
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |

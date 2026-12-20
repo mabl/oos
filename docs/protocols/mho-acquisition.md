@@ -447,8 +447,31 @@ A frame is a 16-byte prefix (kept, not decoded) and 10,000 unsigned words; volts
 increment` with the ground `32768 + offset x 7500 / scale` and the binary32 increment of 50 mV/div, 0x36dfb23b
 (the calibration took effect through the front end's and the waveform gain's words; no second gain on the host).
 
+#### Fine scale and capture gain
+
+The MHO900 own path draws each input at its display scale. The hardware takes the first gain on the
+ladder that covers that scale at the connector. The comparison uses the screen's binary32 precision:
+one representable step above a gain selects the next row. Only values outside 1 mV/div to 10 V/div
+reach a display limit. The gain and the effective bandwidth select the offset calibration. The trigger
+span is 4.5 divisions of the capture gain on either side of the trigger centre. A missing calibration
+still leaves the owner unable to apply the setting.
+
+Within one gain row, a fine adjustment changes the display magnification. The capture conversion
+uses 7500 output codes per division at the row's scale. Using the display scale there would move
+the DAC for a fixed offset, change the comparator code for a fixed level and assign different
+voltages to the same samples.
+OOS therefore programs the DAC and trigger exactly as for an explicit choice of that row. It converts
+the captured codes to volts at that scale and applies the probe factor once. NORM describes the
+screen encoding, so its increment follows the display.
+
+At 50.65 mV/div with a 1x probe the expected gain is 51 mV/div. The frame conversion uses that gain
+once. A saved reference keeps its samples in volts and the display scale at save time. For BYTE data
+the expected `:WAV:PRE?` Y increment is 0.0016208 V per code in NORM and 0.001632 V per code in RAW.
+RAW keeps the capture's gain, offset and probe factor across STOP edits. These are bench expectations
+pending verification.
+
 **Another vertical setting of CH4 on the configured board** (`Scope::change`; `set_offset` and `set_level` for the
-offset or level alone). The scale is a key of the 1 MOhm grid (`board::scale_ladder`: the 1-2-5 decades with their
+offset or level alone). The hardware gain is a key of the 1 MOhm grid (`board::scale_ladder`: the 1-2-5 decades with their
 fine steps, 1 mV/div to 10 V/div at the input, the Programming Guide's range with probe 1; a probe is the screen's
 factor). Its record is the first key at or above it in the bank of the bandwidth class (section 1.1's selection;
 selector 2 and bank 0 for the 20 MHz limit), read from the unit's files once (`first_frame::Book`) and checked before

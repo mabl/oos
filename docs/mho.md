@@ -455,6 +455,12 @@ level. A longer record can release a held position. Turning the knob adjusts the
 writing the displayed limit keeps that value when the range widens. See the
 [host-tested SCPI examples](protocols/mho-acquisition.md) for the next unit check.
 
+**Fine scale.** With CH1 active and a 1x probe, the next unit check is
+`:CHAN1:PROB 1;:CHAN1:VERN ON;:CHAN1:SCAL 0.05065;:CHAN1:SCAL?`. Expect `5.065000E-02`
+and 50.65 mV/div on the card. From that setting one fine step down should give 50 mV/div
+and one step up should give 51 mV/div. See [fine scale and capture gain](protocols/mho-acquisition.md#fine-scale-and-capture-gain)
+for the waveform checks. The electrical accuracy between gain steps still needs a unit check.
+
 **Time base takes priority over depth.** On one input or a pair with room for 10k, in Normal,
 `:ACQ:MDEP 1K;:TIM:SCAL 5e-8;:TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?` should return
 `5.000000E-08;1.000000E+04;5.000000E+08`. The same applies in reverse order and with Auto.

@@ -184,8 +184,13 @@ A number is typed on the number pad: tap the value itself (not - or +) of a chan
 or its position, or the trigger level. The pad opens large in the middle of the screen; its field shows the value
 now until you type, then what you type. Type the digits, a point and a leading minus, then tap the key with the unit
 you mean (`mV`, `V`, `µs`, `ns` ...), which sets the value and closes the pad. The value lands where a remote command
-would put it: the scale on the nearest step (with Fine on, on the next calibrated step above it). Cancel leaves it as
-it was.
+would put it: the scale on the nearest step, or with Fine on, the first calibrated step that covers it
+on the DHO. Cancel leaves it as it was.
+
+On the MHO900 own path, turn on **Fine scale** and tap the channel scale to enter a value between
+knob steps. For example, with a 1x probe, entering 50.65 mV/div draws the trace at that scale.
+Acquisition uses the 51 mV/div gain. Changing the probe factor to 10x changes the readout to
+506.5 mV/div. The gain stays the same.
 
 ## Mouse and keyboard
 
