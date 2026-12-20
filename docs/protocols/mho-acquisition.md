@@ -1792,7 +1792,7 @@ checks for transients and contact opening before use on a unit.
 [carrier model](../../hal/src/mho/afg_sine.rs) takes a single continuous sine on G1 or G2. Its provisional
 frequency intervals are 0.02 Hz to 50 MHz and 0.002 Hz to 100 MHz. The caller supplies the tier. A positive
 request outside its interval stays stored with the nearest endpoint as the effective frequency. Neither
-interval qualifies a unit. The model calculates no output or relay controls.
+interval qualifies a unit. The model sends nothing to the board.
 
 Divide the effective frequency in microhertz by a million and then by 250 million in binary64 before
 multiplying by 2^51 - 1 and truncating. Phase uses 16384 codes per turn, truncated from millidegrees.
@@ -1825,15 +1825,28 @@ lookup. Results require inclusion equal to 1. An invalid selected value ends the
 
 Invert the line between the measured endpoints, then map the nominal interval linearly to 33000 through
 95000. Multiply by the interpolated frequency factor and truncate before scaling to 65535.
-The nominal interval excludes its
-lower endpoint. The measured interval includes both endpoints. Check coverage before inversion so a
-rounding error in the inverse cannot decide whether the measurement covers the request. As a numerical
+The nominal interval excludes its lower endpoint. The measured interval includes both endpoints.
+Check coverage before inversion so rounding cannot move an endpoint outside the interval. As a numerical
 precaution, the model requires each span to be at least 2^-20 of its upper endpoint. This limits the
 ratio of endpoint to span to about a million when subtracting nearly equal values in binary64.
 
 The model rejects coefficients above 100000 and offsets that would hold the PWM high continuously.
 It assumes the counter visits 0 through 4096 inclusive and the signal is high while the count is at
 or below the offset code. Code 4095 leaves one low tick. These checks establish no voltage accuracy.
+
+**Fixed range (host tests only, not yet verified on hardware).** For zero offset and high impedance the
+model distinguishes eight ranges. For ranges 0 through 7, the upper limits in mVpp are
+20000, 6000, 2000, 600, 180, 55, 16.5 and 5. Equality belongs to the range with that upper limit.
+The low-frequency sine model stops at 2 mVpp on the low side. Calibration categories combine the four
+smallest ranges into category 0, with categories 1 through 4 for ranges 3 through 0 respectively.
+
+Only 200 mVpp has a combined range and level calculation here: range 3, category 1, zone 0, THS off and
+only relay 1 among the four range relays selected. Two synthetic snapshots must agree on the offset zone
+and range of each channel. The requested channel must already be in zone 0, range 3. The peer can stay
+in zone 0 (ranges 0 through 7) or zone 1 (ranges 0 through 6). A zone change can change the relay
+selection even at the same range number. Both gates and both output relay drives must be low and IQ
+disabled. These are assumptions. The comparison cannot detect changes between snapshots. It excludes
+range changes, peer repair, other loads and nonzero offsets.
 
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, a multiplier of the full scale: the unit's
   AC calibration coefficient for the amplitude, offset and frequency (`cal_ac_chan*.hex`), times its low- and

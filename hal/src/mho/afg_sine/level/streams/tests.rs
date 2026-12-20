@@ -38,6 +38,117 @@ fn inputs(channel: Channel, bytes: &[Vec<u8>; 3]) -> [Stream<'_>; 3] {
 }
 
 #[test]
+fn each_low_frequency_boundary_belongs_to_the_smaller_range() {
+    for (limit, index, group) in [
+        (5_000_000, 7, 0),
+        (16_500_000, 6, 0),
+        (55_000_000, 5, 0),
+        (180_000_000, 4, 0),
+        (600_000_000, 3, 1),
+        (2_000_000_000, 2, 2),
+        (6_000_000_000, 1, 3),
+        (20_000_000_000, 0, 4),
+    ] {
+        assert_eq!(range(limit - 1), Some(index));
+        assert_eq!(range(limit), Some(index));
+        assert_eq!(category(index), group);
+        assert_eq!(range(limit + 1), index.checked_sub(1));
+    }
+    assert_eq!(range(2_000_000), Some(7));
+    for bad in [i64::MIN, 0, 1_999_999, i64::MAX] {
+        assert_eq!(range(bad), None);
+    }
+}
+
+fn off(zone_range: [Option<(u8, u8)>; 2]) -> Snapshot {
+    Snapshot { gate_low: [true; 2], relay_zero_low: [true; 2], iq_disabled: true, zone_range }
+}
+
+#[test]
+fn fixed_selection_rejects_high_selected_zone_and_changed_peer_zone() {
+    let bytes = fixture().map(|r| stream(&[r]));
+    for (channel, selected) in [(G1, 0), (G2, 1)] {
+        let c = carrier(channel);
+        let select = |a, b| c.fixed_range(200_000_000, 0, true, a, b, inputs(channel, &bytes));
+        let low = off([Some((0, 3)); 2]);
+        let mut high = low;
+        high.zone_range[selected] = Some((1, 3));
+        assert_eq!(select(high, high), None);
+        let mut peer_high = low;
+        peer_high.zone_range[1 - selected] = Some((1, 3));
+        assert_eq!(select(low, peer_high), None);
+        assert_eq!(select(peer_high, low), None);
+        assert_eq!(select(peer_high, peer_high).unwrap().zone_range, (0, 3));
+    }
+}
+
+#[test]
+fn fixed_selection_requires_both_outputs_off_and_an_unchanged_peer() {
+    let bytes = fixture().map(|r| stream(&[r]));
+    for (channel, selected) in [(G1, 0), (G2, 1)] {
+        let c = carrier(channel);
+        let data = inputs(channel, &bytes);
+        let select = |a, b| c.fixed_range(200_000_000, 0, true, a, b, data);
+        let mut known = off([Some((0, 6)); 2]);
+        known.zone_range[selected] = Some((0, 3));
+        let wanted = Selection {
+            channel,
+            zone_range: (0, 3),
+            ths: false,
+            range_relays: [true, false, false, false],
+            level: Level { multiplier: 0xa3d6, offset: 0x0488_1000 },
+        };
+        assert_eq!(select(known, known), Some(wanted));
+        let reject = |bad| {
+            assert_eq!(select(bad, known), None);
+            assert_eq!(select(known, bad), None);
+            assert_eq!(select(bad, bad), None);
+        };
+        reject(Snapshot { iq_disabled: false, ..known });
+        for i in 0..2 {
+            let mut gate = known;
+            gate.gate_low[i] = false;
+            reject(gate);
+            let mut relay = known;
+            relay.relay_zero_low[i] = false;
+            reject(relay);
+            for invalid in [None, Some((0, 8)), Some((1, 7)), Some((2, 3))] {
+                let mut missing = known;
+                missing.zone_range[i] = invalid;
+                reject(missing);
+            }
+        }
+        let mut changed = known;
+        changed.zone_range[1 - selected] = Some((0, 7));
+        assert_eq!(select(known, changed), None);
+        assert_eq!(select(changed, known), None);
+        assert!(select(changed, changed).is_some());
+        reject(off([Some((0, 6)); 2]));
+    }
+}
+
+#[test]
+fn a_range_match_alone_cannot_supply_a_selection() {
+    let bytes = fixture().map(|r| stream(&[r]));
+    let known = off([Some((0, 3)); 2]);
+    for channel in [G1, G2] {
+        let c = carrier(channel);
+        let mut data = inputs(channel, &bytes);
+        for (amplitude, offset, high_z) in [
+            (199_999_999, 0, true),
+            (200_000_001, 0, true),
+            (200_000_000, 0, false),
+            (200_000_000, -1, true),
+            (200_000_000, 1, true),
+        ] {
+            assert_eq!(c.fixed_range(amplitude, offset, high_z, known, known, data), None);
+        }
+        data[2].bytes = &[];
+        assert_eq!(c.fixed_range(200_000_000, 0, true, known, known, data), None);
+    }
+}
+
+#[test]
 fn each_required_stream_has_an_exact_enabled_envelope() {
     for kind in [Ac, Flatness, Offset] {
         let valid = |bytes: &[u8]| Stream { channel: G1, kind, bytes }.records(G1, kind).is_some();
