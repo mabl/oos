@@ -26,7 +26,7 @@ fn counter_identity_is_exact() {
     }
 }
 
-fn counting(mode: usize) -> (Own, HwShared, Board) {
+pub(super) fn counting(mode: usize) -> (Own, HwShared, Board) {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let out = shared(want(false, false));
     enable(&out, FIXTURE_CHANNEL);
