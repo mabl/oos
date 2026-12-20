@@ -281,6 +281,34 @@ fn time_priority_checks_peak_auto_before_testing_the_rate() {
 }
 
 #[test]
+fn held_query_is_ordered_unique_and_reads_the_next_selector() {
+    for (mask, source) in layouts() {
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000);
+        let n = source + 1;
+        let offset = format!(":CHAN{n}:OFFS 5");
+        for commands in [[offset.as_str(), ":TRIG:HOLD 5"], [":TRIG:HOLD 5", offset.as_str()]] {
+            s.edit(&format!(":CHAN{n}:OFFS 0;:TRIG:HOLD 0;:TRIG:COUP AC;:TRIG:EDGE:LEV 0"));
+            assert_eq!(q(&mut s, ":SYST:HELD?"), "\"\"");
+            let line = format!("{};:SYSTem:HELD?;:SYST:ERR?", commands.join(";"));
+            let rows = format!("\":CHAN{n}:OFFS,5,1;:TRIG:HOLD,5,0.99\"");
+            assert_eq!(q(&mut s, &line), format!("{rows};0,\"No error\""));
+            s.ui.step(0.02);
+            assert_eq!(q(&mut s, ":SYST:HELD?"), rows);
+        }
+        s.edit(&format!(":CHAN{n}:OFFS 0;:TRIG:HOLD 0;:ACQ:MDEP AUTO;:TIM:SCAL 5e-8"));
+        assert_eq!(q(&mut s, ":SYST:HELD?"), "\":ACQ:MDEP,AUTO,10000\"");
+        s.edit(":ACQ:MDEP 10K;:TIM:SCAL 2e-4;:ACQ:MDEP 10M;:ACQ:TYPE HRES");
+        if mask.count_ones() > 2 {
+            assert_eq!(
+                q(&mut s, &format!("{offset};:SYST:HELD?")),
+                format!("\":ACQ:TYPE,HRES,NORM;:CHAN{n}:OFFS,5,1\"")
+            );
+        }
+    }
+}
+
+#[test]
 fn setup_rechecks_the_requested_record_at_the_new_memory_limit() {
     use crate::board::mho::test_own_memory;
     for (mask, source) in layouts() {

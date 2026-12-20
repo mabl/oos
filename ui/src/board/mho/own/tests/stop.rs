@@ -778,6 +778,28 @@ enum NotTaken {
     Counted,
 }
 
+#[test]
+fn held_query_in_stop_distinguishes_three_depths_without_a_step() {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+    let out = HwShared::default();
+    let s = screen(&out, Kind::Edge, false);
+    let mut o = owner(Kind::Edge);
+    let mut b = Board { ready: 1, ..Default::default() };
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    s.borrow_mut().ui.step(0.02);
+    s.borrow_mut().edit(":STOP");
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+    let mut screen = s.borrow_mut();
+    screen.ui.step(0.02);
+    screen.edit(":ACQ:MDEP 100M");
+    crate::board::mho::test_own_memory(Some([1_000_000; 3]));
+    let Screen { ui, scpi, cv } = &mut *screen;
+    let reply = scpi.exec_line(ui, cv, ":ACQ:MDEP?;:SYST:HELD?;:ACQ:MDEP?");
+    assert_eq!(reply, b"1.000000E+04;\":ACQ:MDEP,100000000,1000000\";1.000000E+04");
+    assert_eq!(ui.m.run, RunState::Stop);
+    crate::board::mho::test_own_memory(None);
+}
+
 // Break it catches (G-ACQ-69): in STOP a frame published in the current generation that the screen never accepted (one
 // queued at the STOP, a zone miss, a counted result left out) stated as the record held: 50 MSa/s and 100k from
 // `:ACQuire:SRATe?`, `:ACQuire:MDEPth?` and the top bar, and the depth menu showing 100k as applied, over the record of

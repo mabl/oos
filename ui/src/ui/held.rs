@@ -369,3 +369,196 @@ impl Holds {
         self.add(Item::ZDelay, ":TIM:DEL:OFFS", a.zdelay, m.zdelay, "Zoom must fit the main window");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::testkit::{q, scpi_session};
+
+    #[test]
+    fn held_offsets_are_sorted_and_an_explicit_limit_releases_the_mark() {
+        let (mut scpi, mut ui, cv) = scpi_session();
+        let limit = if cfg!(oos_board = "dho") { 2 } else { 1 };
+        assert_eq!(q(&mut scpi, &mut ui, &cv, ":SYSTem:HELD?"), "\"\"");
+        for c in (0..n_ch()).rev() {
+            let ch = format!(":CHAN{}", c + 1);
+            let set = format!("{ch}:PROB 1;{ch}:SCAL 0.05;{ch}:OFFS 5");
+            q(&mut scpi, &mut ui, &cv, &set);
+            assert!(ui.held_item(Item::ChOffset(c)));
+        }
+        let rows: Vec<_> = (1..=n_ch()).map(|n| format!(":CHAN{n}:OFFS,5,{limit}")).collect();
+        assert_eq!(q(&mut scpi, &mut ui, &cv, ":SYST:HELD?"), format!("\"{}\"", rows.join(";")));
+        for c in 0..n_ch() {
+            q(&mut scpi, &mut ui, &cv, &format!(":CHAN{}:OFFS {limit}", c + 1));
+            assert!(!ui.held_item(Item::ChOffset(c)));
+        }
+        assert_eq!(ui.held_reply(), "\"\"");
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn main_menu_renders_both_notices_alongside_the_owner_error() {
+        let (mut ui, _, mut scpi, mut cv) = crate::ui::mho_band_tests::screen(0);
+        assert_eq!((cv.w, cv.h), (1024, 600));
+        ui.open_menu(crate::ui::MenuId::Main);
+        ui.take_toast();
+        q(&mut scpi, &mut ui, &cv, ":TRIG:HOLD 5;:TRIG:EDGE:LEV 100");
+        ui.toast("Owner refused capture");
+        let mut frame = |ui: &mut Ui| {
+            ui.render(&mut cv);
+            cv.px.clone()
+        };
+        let both = frame(&mut ui);
+        assert!(frame(&mut ui) == both);
+        for item in [Item::TrigHoldoff, Item::TrigLevel] {
+            let i = ui.holds.rows.iter().position(|r| r.item == item).unwrap();
+            let deadline = ui.holds.rows[i].notice_until;
+            assert!(deadline > ui.now);
+            ui.holds.rows[i].notice_until = 0.;
+            let single = frame(&mut ui);
+            assert!(both.iter().zip(single).filter(|(a, b)| **a != *b).count() > 100, "missing {item:?}");
+            ui.holds.rows[i].notice_until = deadline;
+        }
+        ui.toast = None;
+        let no_error = frame(&mut ui);
+        assert!(both.iter().zip(no_error).filter(|(a, b)| **a != *b).count() > 100);
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn changing_the_band_limit_keeps_the_original_deadline() {
+        let (mut ui, _, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
+        let item = Item::ChBw(0);
+        q(&mut scpi, &mut ui, &cv, ":CHAN1:BWL 100M");
+        let first = ui.holds.row(item).unwrap();
+        assert_eq!(first.effective, "20M");
+        let deadline = first.notice_until;
+        let reason = first.reason.clone();
+        ui.now = deadline + 1.;
+        q(&mut scpi, &mut ui, &cv, ":TIM:SCAL 2e-4");
+        let next = ui.holds.row(item).unwrap();
+        assert_eq!(next.effective, "AUTO");
+        assert_ne!(next.reason, reason);
+        assert_eq!(next.notice_until, deadline);
+        assert!(ui.take_toast().is_none());
+        q(&mut scpi, &mut ui, &cv, ":CHAN1:BWL AUTO");
+        assert!(!ui.held_item(item));
+        q(&mut scpi, &mut ui, &cv, ":CHAN1:BWL 100M");
+        assert_eq!(ui.take_toast().as_deref(), Some("not applied: :CHAN1:BWL"));
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn time_detail_names_the_unit_limit_that_excludes_the_fitting_record() {
+        use crate::board::mho::test_own_memory;
+        let (mut ui, _, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
+        test_own_memory(Some([1000; 3]));
+        q(&mut scpi, &mut ui, &cv, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8");
+        let reason = ui.holds.row(Item::HScale).unwrap().reason.clone();
+        test_own_memory(None);
+        ui.step(0.02);
+        assert!(!ui.held_item(Item::HScale));
+        assert_eq!(mdepths()[ui.m.mdepth].1, 10_000);
+        assert!(reason.contains("unit") && reason.contains("memory"), "{reason}");
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn grouped_level_detail_distinguishes_saved_volts_from_a_clamp() {
+        let (mut ui, _, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
+        crate::board::mho::test_own_hold(3, 0);
+        ui.step(0.02);
+        q(
+            &mut scpi,
+            &mut ui,
+            &cv,
+            ":CHAN1:PROB 1;:CHAN1:SCAL 1;:CHAN1:OFFS 0;:TRIG:EDGE:LEV 0.05;:TRIG:SOUR CHAN3;:TRIG:EDGE:LEV 0.15",
+        );
+        let row = ui.holds.row(Item::TrigLevel).unwrap();
+        assert_eq!((&*row.request, &*row.effective), ("0.15", "0.05"));
+        assert!(row.reason.contains("saved") && row.reason.contains("CH1"), "{}", row.reason);
+        q(&mut scpi, &mut ui, &cv, ":TRIG:SOUR CHAN1;:TRIG:EDGE:LEV 100");
+        assert!(ui.holds.row(Item::TrigLevel).unwrap().reason.contains("comparator"));
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn held_notices_expire_independently_and_release_removes_the_line() {
+        let (mut ui, shared, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
+        ui.take_toast();
+        let refusal = "not applied: owner, \"input\"; calibration failed";
+        shared.lock().unwrap().status = refusal.into();
+        ui.m.ch_label[0] = "a,\";Ω".into();
+        let line = ":TRIG:HOLD 5;:TRIG:EDGE:LEV 100;:SYST:HELD?;:SYST:ERR?";
+        let reply = q(&mut scpi, &mut ui, &cv, line);
+        let body = reply.strip_prefix('"').unwrap().strip_suffix("\";0,\"No error\"").unwrap();
+        let headers: Vec<_> = body
+            .split(';')
+            .map(|r| {
+                let fields: Vec<_> = r.split(',').collect();
+                assert_eq!(fields.len(), 3);
+                assert!(fields.iter().all(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_graphic() && b != b'"')));
+                fields[0]
+            })
+            .collect();
+        assert!(headers.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(headers.contains(&":TRIG:HOLD") && headers.contains(&":TRIG:EDGE:LEV"));
+        assert_eq!(shared.lock().unwrap().status, refusal);
+        let notices = ui.take_toast().unwrap();
+        assert!(notices.contains("holdoff") && notices.contains(":TRIG:EDGE:LEV"), "{notices}");
+        q(&mut scpi, &mut ui, &cv, ":TRIG:HOLD 0;:TRIG:HOLD 5");
+        ui.now += 1.5;
+        q(&mut scpi, &mut ui, &cv, ":TRIG:HOLD 6");
+        ui.now += 1.1;
+        assert!(ui.take_toast().is_none());
+        assert!(ui.held_item(Item::TrigHoldoff));
+        q(&mut scpi, &mut ui, &cv, ":TRIG:HOLD 0;:TRIG:HOLD 5;:TRIG:HOLD 0");
+        assert!(ui.take_toast().is_none());
+        assert!(!ui.held_item(Item::TrigHoldoff));
+        assert!(ui.held_item(Item::TrigLevel));
+    }
+
+    #[cfg(oos_board = "mho")]
+    #[test]
+    fn held_modes_and_band_marks_outlive_the_transition_line() {
+        let (mut ui, _, mut scpi, mut cv) = crate::ui::mho_band_tests::screen(0);
+        let bands: Vec<_> = (1..=4).map(|n| format!(":CHAN{n}:BWL,AUTO,20M")).collect();
+        assert_eq!(ui.held_reply(), format!("\"{}\"", bands.join(";")));
+        ui.toast("Owner refused capture");
+        assert!(ui.take_toast().unwrap().starts_with("not applied: "));
+        assert_eq!(crate::ui::testkit::toast_text(&ui), Some("Owner refused capture"));
+        ui.step(0.02);
+        assert!(ui.take_toast().is_none());
+        for c in 0..4 {
+            assert!(ui.held_item(Item::ChBw(c)));
+        }
+        crate::board::mho::test_own_hold(7, 0);
+        ui.step(0.02);
+        q(&mut scpi, &mut ui, &cv, ":ACQ:TYPE HRES");
+        assert_eq!(ui.held_mode(Item::AcqMode).as_deref(), Some("High res (held: Normal)"));
+        assert!(ui.holds.row(Item::AcqMode).unwrap().reason.contains("layout"));
+        assert!(ui.take_toast().unwrap().contains("the acquisition mode"));
+        ui.now += 3.;
+        q(&mut scpi, &mut ui, &cv, ":ACQ:TYPE HRES");
+        assert!(ui.take_toast().is_none());
+        ui.open_menu(crate::ui::MenuId::Acquire);
+        let dlg = ui.dlg_layout().unwrap();
+        ui.focus = dlg.rows.iter().position(|r| r.it == Item::AcqMode).unwrap();
+        let row = &dlg.rows[ui.focus];
+        let x = if row.label.w > 0 { row.label.x } else { row.ctrl.x };
+        let y = row.ctrl.y + row.ctrl.h / 2;
+        cv.px.fill(0);
+        assert!(ui.draw_holds(&mut cv).is_none());
+        assert!(cv.px.iter().any(|&p| p != 0));
+        ui.draw_menu(&mut cv);
+        let mark = (y * cv.w + x - 6) as usize;
+        assert_eq!(cv.px[mark] & 0xffffff, AMBER & 0xffffff);
+        assert!(ui.held_item(Item::AcqMode));
+        q(&mut scpi, &mut ui, &cv, ":ACQ:TYPE NORM");
+        assert!(!ui.held_item(Item::AcqMode));
+        ui.draw_menu(&mut cv);
+        assert_ne!(cv.px[mark] & 0xffffff, AMBER & 0xffffff);
+        q(&mut scpi, &mut ui, &cv, ":ACQ:TYPE HRES");
+        assert!(ui.take_toast().is_some());
+    }
+}

@@ -102,6 +102,14 @@ where
     C: Context,
     C::Plan: std::fmt::Debug + PartialEq,
 {
+    ordered_request(base, c, ctx, edits).1
+}
+
+pub(crate) fn ordered_request<C>(base: Settings, c: usize, ctx: &C, edits: &[Edit]) -> (Settings, Evaluation<C::Plan>)
+where
+    C: Context,
+    C::Plan: std::fmt::Debug + PartialEq,
+{
     use Edit::*;
     let mut by_key = BTreeMap::<_, Vec<_>>::new();
     for &edit in edits {
@@ -164,7 +172,7 @@ where
         assert_eq!(request, oracle);
         assert_eq!(evaluate(&request, ctx).unwrap(), expected);
     }
-    expected
+    (oracle, expected)
 }
 
 #[test]
@@ -370,6 +378,7 @@ fn legacy_dho_loses_only_the_listed_offset() {
             assert_eq!(observed, expected.effective, "{group:?} {name}");
             assert_eq!(wanted, 3.);
             assert_eq!(actual, wanted);
+            assert_eq!(ui.held_reply(), "\"\"", "{group:?} {name}");
         }
     }
 }

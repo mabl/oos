@@ -4,7 +4,7 @@
 //! Compare the stage 3 evaluator with the HAL's complete set of views and the simulated owner.
 
 use super::{effective, ff, native_record, preview, valid_stray, window, Own};
-use crate::board::evaluate::tests::{checked, orders, programs, replay, send, Edit, GROUPS, SEED};
+use crate::board::evaluate::tests::{checked, ordered_request, orders, programs, replay, send, Edit, GROUPS, SEED};
 use crate::board::evaluate::{evaluate, Evaluation, Settings};
 use crate::board::mho::evaluate::{Plan, Snapshot};
 use crate::board::mho::{self, OffsetLimits};
@@ -875,6 +875,41 @@ fn display_values_with_the_same_gain_sample_and_timer_share_a_plan() {
     assert_eq!(a.plan.ticks, 2);
 }
 
+fn check_reported_holds(ui: &crate::ui::Ui, asked: Settings, expected: &Evaluation<Plan>) {
+    use crate::board::evaluate::Field;
+    let mut rows: Vec<_> = expected
+        .holds
+        .iter()
+        .map(|(field, _)| {
+            let token = |s: &Settings| match *field {
+                Field::Offset(c) => (format!(":CHAN{}:OFFS", c + 1), s.inputs[c].offset.to_string()),
+                Field::Level => (":TRIG:EDGE:LEV".into(), s.level.to_string()),
+                Field::Depth => (":ACQ:MDEP".into(), if s.depth == 0 { "AUTO".into() } else { s.depth.to_string() }),
+                Field::Mode => (
+                    ":ACQ:TYPE".into(),
+                    match s.mode {
+                        AcqMode::Normal => "NORM",
+                        AcqMode::HiRes => "HRES",
+                        AcqMode::Peak => "PEAK",
+                        AcqMode::Average => "AVER",
+                    }
+                    .into(),
+                ),
+                Field::Average => (":ACQ:AVER:HARD".into(), u8::from(s.avg_hw).to_string()),
+                Field::Segments => (":ACQ:SEGM".into(), s.segments.to_string()),
+                Field::Time => (":TIM:SCAL".into(), tscales()[s.time].to_string()),
+                Field::Position => (":TIM:OFFS".into(), s.delay.to_string()),
+                other => panic!("unexpected hold in the original command sequences: {other:?}"),
+            };
+            let (header, request) = token(&asked);
+            let (_, effective) = token(&expected.effective);
+            format!("{header},{request},{effective}")
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(ui.held_reply(), format!("\"{}\"", rows.join(";")));
+}
+
 #[test]
 fn legacy_commands_have_exactly_the_recorded_losses() {
     use Edit::*;
@@ -903,11 +938,12 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
                 let base = Settings::read(&s.ui.m, 0.);
                 let seq: Vec<_> = indices.iter().map(|&i| edits[i]).collect();
                 let lines: Vec<_> = indices.iter().map(|&i| commands[i].clone()).collect();
-                let expected = orders(base, source, &ctx, &seq);
+                let (asked, expected) = ordered_request(base, source, &ctx, &seq);
                 accepted(&o, ctx, &expected);
                 send(&mut s.ui, &mut s.scpi, &s.cv, group, &lines);
                 assert_eq!(s.ui.m.holdoff, 8e-9);
                 assert_eq!(Settings::read(&s.ui.m, 8e-9), expected.effective);
+                check_reported_holds(&s.ui, asked, &expected);
             });
         });
         for group in GROUPS {
@@ -915,12 +951,13 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
             let mut s = super::remote_holds::running(&out, mask, source, 200e-6, 10_000);
             s.scpi_line(":TRIG:EDGE:LEV 0.225");
             let base = Settings::read(&s.ui.m, 0.);
-            let expected = orders(base, source, &ctx, &[Offset(0.05), Scale(0.1)]);
+            let (asked, expected) = ordered_request(base, source, &ctx, &[Offset(0.05), Scale(0.1)]);
             accepted(&o, ctx, &expected);
             let commands = [format!(":CHAN{n}:OFFS 0.05"), format!(":CHAN{n}:SCAL 0.1")];
             send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
             assert_eq!(s.ui.m.holdoff, 8e-9);
             assert_eq!(Settings::read(&s.ui.m, 8e-9), expected.effective);
+            check_reported_holds(&s.ui, asked, &expected);
             for (first, cmd) in [(Offset(5.), format!(":CHAN{n}:OFFS 5")), (Level(3.), ":TRIG:EDGE:LEV 3".into())] {
                 for reverse in [false, true] {
                     let mut edits = [first, Scale(1.)];
@@ -934,7 +971,7 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
                     s.scpi_line(":TRIG:EDGE:LEV 0");
                     assert_eq!(s.ui.m.trig_level, 0.);
                     let base = Settings::read(&s.ui.m, 0.);
-                    let expected = orders(base, source, &ctx, &edits);
+                    let (asked, expected) = ordered_request(base, source, &ctx, &edits);
                     accepted(&o, ctx, &expected);
                     send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
                     assert_eq!(s.ui.m.holdoff, 8e-9);
@@ -945,6 +982,7 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
                     let request = effective(o.scope().shape, &want, 0, false).unwrap();
                     o.check_request(&request).unwrap();
                     assert_eq!(actual, desired, "{mask} {source} {commands:?} {group:?}");
+                    check_reported_holds(&s.ui, asked, &expected);
                 }
             }
         }
@@ -974,7 +1012,9 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
                 stray: false,
                 limits: books.each_ref().map(Option::as_ref),
             };
-            let base = Settings::read(&s.ui.m, 0.);
+            // Switching away from the fixture input can restore a level
+            // outside the comparator range. Include that request in the oracle.
+            let base = Settings::read(&s.ui.requested(), 0.);
             let commands: Vec<_> = line.split(';').map(String::from).collect();
             let edits: Vec<_> = commands
                 .iter()
@@ -987,12 +1027,13 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
                     _ => unreachable!(),
                 })
                 .collect();
-            let expected = orders(base, 0, &ctx, &edits);
+            let (asked, expected) = ordered_request(base, 0, &ctx, &edits);
             accepted(&o, ctx, &expected);
             send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
             assert_eq!(s.ui.m.holdoff, 8e-9);
             let observed = Settings::read(&s.ui.m, 8e-9);
             assert_eq!(observed, expected.effective, "{line} {group:?}");
+            check_reported_holds(&s.ui, asked, &expected);
         }
     }
 }
