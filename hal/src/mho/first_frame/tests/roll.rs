@@ -6,6 +6,8 @@
 use super::super::{decode_lanes, AcquisitionShape, AnalogChannel, HighRes, Processing};
 use std::ops::Range;
 
+mod owner;
+
 const MS: i64 = 1_000_000_000_000;
 const BODY_WORDS: u32 = 100;
 const BLOCK_BYTES: usize = 16 + 2 * BODY_WORDS as usize;

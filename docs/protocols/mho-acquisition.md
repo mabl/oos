@@ -1656,6 +1656,11 @@ none of it.
   time model assigns one hundredth of a division to each block and puts zero one increment past the last point.
   Physical sample timing and channel alignment remain unverified. Neither the counts nor the prefixes establish
   freshness, continuity or trigger time.
+  The [host simulation](../../hal/src/mho/first_frame/tests/roll/owner.rs) starts with Roll already running.
+  It requests a snapshot with bit 28 of `0x1010` low, high, then low. A missed pulse can leave both counts
+  unchanged. Each complete read yields at most one independent batch. STOP withdraws any pending result.
+  A short or failed transfer ends the session even if STOP intervenes. The simulated return to ordinary
+  capture checks the arm sequence only. A stop request gives no assurance that DMA has finished.
 - Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s; the CPU also changes
   the acquisition delay code in 0x1328 bits 15:4 from 13 (Normal) to 15 (Peak), as the own path does (G-ACQ-31).
   Average: 0x1004 bit 3, 0x10b0 = the number of averages - 1 (16: 0xf, 256: 0xff); program
