@@ -18,6 +18,7 @@ mod analysers;
 mod analysis;
 mod autoset;
 mod bars;
+mod held;
 #[cfg(test)]
 mod batch1_tests;
 #[cfg(test)]
@@ -843,6 +844,7 @@ pub struct Ui {
     /// the start-up screen and the last start-up's result for About (startup.rs)
     start_up: startup::StartUp,
     pub(crate) requests: requests::Requests,
+    holds: held::Holds,
     greeting: greeting::Greeting,
     /// signed updates (update.rs): running oos-update job, watcher notice
     upd: update::UpdateUi,

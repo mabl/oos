@@ -69,6 +69,7 @@ impl Ui {
             hdmi: windows::Hdmi::default(),
             start_up: Default::default(),
             requests: Default::default(),
+            holds: Default::default(),
             greeting: Default::default(),
             bode: Default::default(),
             workspace: workspace::Workspace::default(),

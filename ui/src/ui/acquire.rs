@@ -626,6 +626,8 @@ impl Ui {
 
     /// A board that applies only some settings puts the others back and says which (`Board::hold_to`).
     pub(super) fn hold_to_board(&mut self) {
+        #[cfg(oos_board = "mho")]
+        let mut layout = None;
         if self.src.is_hw() {
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
@@ -633,6 +635,7 @@ impl Ui {
             let start = crate::board::mho::selection::Start::current();
             #[cfg(oos_board = "mho")]
             if let Some(start) = start {
+                layout = Some(start);
                 self.restore_selection(start);
             }
             #[cfg(oos_board = "dho")]
@@ -661,10 +664,16 @@ impl Ui {
             if reset {
                 self.mark_changed();
             }
+            #[cfg(oos_board = "mho")]
+            let notice = notice.filter(|_| !self.own_holdoff_active() || !crate::board::mho::own_seeded());
             if let Some(why) = notice {
                 self.toast(&why);
             }
         }
+        self.refresh_holds(
+            #[cfg(oos_board = "mho")]
+            layout,
+        );
     }
 
     /// On the MHO's own path, after a remote SCPI command that was taken (no error queued, not a query): the screen's

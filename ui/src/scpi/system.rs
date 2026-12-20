@@ -109,6 +109,9 @@ impl Scpi {
                 self.set_setup_key(ui, arg);
                 return None;
             }
+            if kw(nodes[1], "HELD") && query {
+                return t(&ui.held_reply());
+            }
             if kw(nodes[1], "GET") && query {
                 let text = ui.setup_text();
                 let v = text.lines().find_map(|l| {

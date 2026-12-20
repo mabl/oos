@@ -263,6 +263,7 @@ scpi $S/scpi-answers.txt :LA:POD1:THReshold?
 scpi $S/scpi-answers.txt :IDENtify?
 scpi $S/scpi-answers.txt :CALibrate:STATus?
 scpi $S/scpi-answers.txt :SYSTem:GET? tdiv
+scpi $S/scpi-answers.txt :SYSTem:HELD?
 scpi $S/scpi-answers.txt :SYST:GET? holdoff;:TRIGger:HOLDoff?
 scpi $S/scpi-answers.txt :CURSor:MEASure:INDicator?
 scpi $S/scpi-answers.txt :CURSor:TRACk:SOURce1?
@@ -361,3 +362,5 @@ scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:LEVel 0.15;:TRIGger:PULSe:LEVel?;:
 scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WHEN GREater;:TRIGger:PULSe:WIDTh 0.0004;:TRIGger:PULSe:WIDTh?
 scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WHEN GLESs;:TRIGger:PULSe:WHEN?;:TRIGger:PULSe:WLOWer 0.00045;:TRIGger:PULSe:WUPPer 0.00055
 scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WLOWer?;:TRIGger:PULSe:WUPPer?;:SYSTem:ERRor?
+# Both families limit the offset. Restore the earlier 0.25 V request before leaving.
+scpi $S/scpi-answers.txt :CHAN1:OFFS 1000;:SYST:HELD?;:CHAN1:OFFS 0.25;:SYST:HELD?

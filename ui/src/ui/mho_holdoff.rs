@@ -16,15 +16,12 @@ impl Ui {
     /// An explicit write of the displayed limit releases a larger request. Only an effective change
     /// restarts measurements or an armed Single.
     pub(crate) fn set_own_holdoff(&mut self, request: Holdoff) {
-        let previous = self.requests.own_wait;
         self.wrote([Field::OwnWait(request)]);
         if self.m.holdoff != request.effective() {
             self.m.holdoff = request.effective();
             self.settings_changed();
         }
-        if request.held() && !previous.is_some_and(Holdoff::held) {
-            self.toast(&format!("MHO900: not applied: {}", Holdoff::BUDGET));
-        }
+        self.refresh_holds(crate::board::mho::selection::Start::current());
     }
 
     pub(super) fn step_own_holdoff(&mut self, ladder: fn(f32, i32) -> f32, d: i32) {

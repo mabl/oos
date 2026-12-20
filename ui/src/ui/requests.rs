@@ -439,6 +439,10 @@ impl Ui {
         }
         let offsets = self.requested_offsets();
         resolve(&mut self.m, offsets, changed);
+        self.refresh_holds(
+            #[cfg(oos_board = "mho")]
+            None,
+        );
     }
 
     /// Pointer motion reads these values on every move. Read the sparse slots

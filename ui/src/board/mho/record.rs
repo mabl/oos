@@ -56,24 +56,62 @@ impl Start {
         m.mho_rate_held = !direct || selected != asked || step != time;
         pin(step != m.tscale && step != time, "the time base");
         if selected != m.mdepth && selected != asked {
-            let lanes = self.shape.lane_mode();
-            let above = depth > lanes.depth_max();
-            let covered = depth.min(lanes.depth_max());
-            let bound = m.acq == AcqMode::Average && covered > ff::average_depth_bound(self.shape.is_pair());
-            let memory = !self.ceiling.admits(covered);
-            pin(above, "the memory depth for the active channels");
-            pin(bound, super::AVERAGE_BOUND_HOLD);
-            pin(memory, super::DEPTH_CEILING_HOLD);
-            if !above && !bound && !memory {
-                let cells = ff::RateCells::when(self.ready, edge, view.processing);
-                let over = depth == ff::AUTO_DEPTH
-                    && ff::prepared_auto_depth(view.h.timebase_fs, lanes, view.processing, cells)
-                        > self.ceiling.points();
-                pin(true, if over { super::AUTO_CEILING_HOLD } else { "the memory depth at this time base" });
+            for why in self.depth_reasons(depth, m, view.h.timebase_fs) {
+                pin(true, why);
             }
         }
         (m.tscale, m.mdepth) = (step, selected);
         Some(view)
+    }
+
+    pub(crate) fn time_detail(&self, a: &Model, m: &Model) -> &'static str {
+        // The requested selector can itself fit in memory while the only
+        // selector that covers this time base exceeds the unit's limit.
+        let lanes = self.shape.lane_mode();
+        if self.ceiling.points() < lanes.depth_max() {
+            let layout = Self { ceiling: ff::DepthCeiling::new(lanes, lanes.depth_max().into()), ..*self };
+            let r = Record {
+                time: a.tscale,
+                depth: mdepths()[a.mdepth].1 as u32,
+                edge: m.trig_type == TrigType::Edge,
+                direct: false,
+            };
+            let mode = processing(a.acq, m.avg_count, m.mho_hires_eight);
+            if layout.resolve(r, mode, &tscales()).is_some_and(|(i, _)| i == r.time) {
+                return "This time base needs more memory than the unit allows";
+            }
+        }
+        "No record fits this time base"
+    }
+
+    pub(crate) fn depth_detail(&self, asked: usize, m: &Model) -> String {
+        let Some(fs) = ff::timebase_key(tscales()[m.tscale].into()) else {
+            return "No covered time base".into();
+        };
+        self.depth_reasons(mdepths()[asked].1 as u32, m, fs).join(", ")
+    }
+
+    fn depth_reasons(&self, depth: u32, m: &Model, time_fs: i64) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        let lanes = self.shape.lane_mode();
+        let covered = depth.min(lanes.depth_max());
+        if depth > covered {
+            reasons.push("the memory depth for the active channels");
+        }
+        if m.acq == AcqMode::Average && covered > ff::average_depth_bound(self.shape.is_pair()) {
+            reasons.push(super::AVERAGE_BOUND_HOLD);
+        }
+        if !self.ceiling.admits(covered) {
+            reasons.push(super::DEPTH_CEILING_HOLD);
+        }
+        if reasons.is_empty() {
+            let mode = processing(m.acq, m.avg_count, m.mho_hires_eight);
+            let cells = ff::RateCells::when(self.ready, m.trig_type == TrigType::Edge, mode);
+            let over =
+                depth == ff::AUTO_DEPTH && ff::prepared_auto_depth(time_fs, lanes, mode, cells) > self.ceiling.points();
+            reasons.push(if over { super::AUTO_CEILING_HOLD } else { "the memory depth at this time base" });
+        }
+        reasons
     }
 
     /// A rejected candidate leaves no cuts behind. Start Normal once from the same
