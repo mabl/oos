@@ -616,6 +616,8 @@ impl Ui {
     /// A board that applies only some settings puts the others back and says which (`Board::hold_to`).
     pub(super) fn hold_to_board(&mut self) {
         if self.src.is_hw() {
+            #[cfg(all(oos_board = "mho", target_os = "linux"))]
+            crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
             if let Some(why) = board().hold_to(&mut self.m) {
                 self.mark_changed();
                 self.toast(&why);

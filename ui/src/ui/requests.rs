@@ -104,6 +104,34 @@ fields! {
 }
 
 impl Requests {
+    /// `own::seed` has converted the start into screen units. Merge only the fields
+    /// it supplies. Take the active set before restoring any requested switches.
+    /// The precise holdoff remains in the session and is applied by `apply_own_holdoff`.
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    pub(crate) fn seed(&mut self, m: &mut Model) {
+        use Field::*;
+        let active = m.ch.each_ref().map(|ch| ch.on);
+        let grouped = active.iter().filter(|&&on| on).count() > 1;
+        let mut merge = |field| {
+            self.apply(field, m);
+            self.edit(m, [field]);
+        };
+        for (c, on) in active.into_iter().enumerate() {
+            merge(Enabled(c));
+            if on {
+                for field in [Coupling(c), Scale(c), Fine(c), Offset(c)] {
+                    merge(field);
+                }
+                if grouped {
+                    merge(Band(c));
+                }
+            }
+        }
+        for field in [Source, Trigger, Level, Edge, Filter, Reject, Time, Depth, Delay] {
+            merge(field);
+        }
+    }
+
     pub(super) fn setup_line(&mut self, m: &mut Model, key: &str, value: &str) -> Result<(), String> {
         crate::store::set(m, key, value)?;
         self.edit(m, Field::key(key));
@@ -317,6 +345,28 @@ mod tests {
         ui.live_setup("delay = 0\n");
         assert_eq!(ui.requests.offset, [None; NCH]);
         assert_eq!(ui.requests.delay, Some(0.0));
+    }
+
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    #[test]
+    fn grouped_seed_respects_legacy_bandwidth_and_last_valid_line() {
+        for (text, expected) in [
+            ("ch1.bw20=true", BW_20M),
+            ("ch1.bw=Auto\nch1.bw20=true\nch1.bw20=bad", BW_20M),
+            ("ch1.bw20=false\nch1.bw=20 MHz", BW_20M),
+            ("ch1.bw=20 MHz\nch1.bw20=false", BW_FULL),
+        ] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            let (mut m, bad) = ui.live_setup(text);
+            assert_eq!((m.clone(), bad), crate::store::parse_setup_lenient(text));
+            assert_eq!(m.ch[0].bw, expected);
+            for ch in &mut m.ch {
+                ch.on = true;
+                ch.bw = BW_AUTO;
+            }
+            ui.requests.seed(&mut m);
+            assert_eq!(m.ch[0].bw, expected, "{text}");
+        }
     }
 
     #[test]

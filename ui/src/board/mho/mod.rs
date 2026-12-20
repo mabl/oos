@@ -233,16 +233,8 @@ impl Board for Mho {
         out
     }
 
-    /// While the own start's thread acquires (`own::ACTIVE`): first the start's scale, offset and trigger level into
-    /// the screen, once (`own::seed`); then every setting the own start does not cover back at the first target's
-    /// value, CH4's scale onto the grid, its offset and the level into their limits (`own::LIMITS`), and which were
-    /// put back, for the screen to say (`own_hold`); the held mode kept for the next look.
+    /// Apply the own path's limits after the screen has merged the hand-over with its requests.
     fn hold_to(&self, m: &mut Model) -> Option<String> {
-        #[cfg(target_os = "linux")]
-        if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
-            held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
-            own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         let (back, shape, channel) = own_hold(m)?;
         held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
@@ -463,6 +455,16 @@ impl Board for Mho {
         #[cfg(all(target_os = "linux", not(test)))]
         log_panel(&pieces);
         panel::keys(&pieces)
+    }
+}
+
+/// Only the screen consumes START. Finish merging before a Want can say it is seeded.
+#[cfg(target_os = "linux")]
+pub(crate) fn seed_screen(m: &mut Model, merge: impl FnOnce(&mut Model)) {
+    if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
+        merge(m);
+        held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
+        own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

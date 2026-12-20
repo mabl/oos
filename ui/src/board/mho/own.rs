@@ -1719,6 +1719,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hand_over_only_supplies_missing_requests_on_every_layout() {
+        use crate::ui::requests::{Field, Requests};
+        for (mask, source, shape) in window::layouts() {
+            let start = || {
+                Mutex::new(Some(Start {
+                    channel: shape.trigger(),
+                    mask,
+                    scale_nv: ff::SCALE_NV,
+                    offset_nv: 500_000_000,
+                    level_nv: 250_000_000,
+                    horizontal: ff::FIRST_HORIZONTAL,
+                }))
+            };
+            let mut legacy = Model::default();
+            assert!(seed(&start(), &mut legacy));
+            let mut first = legacy.clone();
+            Requests::default().seed(&mut first);
+            assert_eq!(first, legacy);
+
+            let mut m = Model::default();
+            m.ch[source].on = false;
+            m.ch[source].offset = 0.0;
+            m.trig_level = 0.0;
+            m.mdepth = 0;
+            let mut requests = Requests::default();
+            requests.edit(&m, [Field::Enabled(source), Field::Offset(source), Field::Level, Field::Depth]);
+            for _ in 0..2 {
+                assert!(seed(&start(), &mut m));
+                requests.seed(&mut m);
+                assert!(!m.ch[source].on);
+                assert_eq!((m.ch[source].offset, m.trig_level, m.mdepth), (0.0, 0.0, 0));
+                assert_eq!((m.trig_src, m.tscale), (legacy.trig_src, legacy.tscale));
+                assert_eq!(m.ch[source].vscale, legacy.ch[source].vscale);
+                super::super::own_target_shape(&mut m, [None; 4], shape);
+                assert!(m.ch[source].on);
+            }
+        }
+    }
+
+    #[test]
     fn no_input_keeps_a_termination_request_through_the_hand_over() {
         use crate::model::Coupling;
         for (mask, source, shape) in window::layouts() {
