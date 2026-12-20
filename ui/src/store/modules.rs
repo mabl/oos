@@ -79,15 +79,20 @@ pub fn parse_setup_lenient(text: &str) -> (Model, Vec<String>) {
 
 #[cfg(oos_board = "dho")]
 pub fn setup_text(m: &Model) -> String {
-    oos_store::setup_text(m, false)
+    oos_store::setup_text(m, false, None)
 }
 
 /// No saved MHO setup can authorize low impedance, even for an input that is off.
 #[cfg(oos_board = "mho")]
 pub fn setup_text(m: &Model) -> String {
+    setup_seconds(m, None)
+}
+
+#[cfg(oos_board = "mho")]
+pub fn setup_seconds(m: &Model, seconds: Option<f64>) -> String {
     use crate::model::Coupling;
     if !m.ch.iter().any(|k| k.coupling == Coupling::Dc50) {
-        return oos_store::setup_text(m, true);
+        return oos_store::setup_text(m, true, seconds);
     }
     let mut safe = m.clone();
     for k in &mut safe.ch {
@@ -95,7 +100,7 @@ pub fn setup_text(m: &Model) -> String {
             k.coupling = Coupling::Dc;
         }
     }
-    oos_store::setup_text(&safe, true)
+    oos_store::setup_text(&safe, true, seconds)
 }
 
 fn setup_lines(

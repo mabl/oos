@@ -878,6 +878,17 @@ fn covering_gain(display: f32) -> i64 {
 /// a new full-precision quotient must keep its side of the boundary.
 pub(crate) fn setup_factor(step: usize, factor: f64) -> f64 {
     let base = crate::model::VSCALES[step];
+    // Outside the step ladder, set_connector_scale stores the full request
+    // as a ratio to the first or last step. Only extend the legacy interval
+    // for a ratio the writer can produce for a positive finite display.
+    let endpoint = (step == 0 && factor < 1.) || (step + 1 == crate::model::VSCALES.len() && factor > 2.5);
+    if endpoint {
+        let value = (f64::from(base) * factor) as f32;
+        if value.is_finite() && value > 0. && f64::from(value) / f64::from(base) == factor {
+            return factor;
+        }
+    }
+    let factor = factor.clamp(1., 2.5);
     let display = (f64::from(base) * factor) as f32;
     let rows = gain_rows();
     let i = rows.partition_point(|&nv| display_scale(nv) < display);
@@ -1135,6 +1146,10 @@ impl Holdoff {
 
     pub(crate) fn held(self) -> bool {
         self.0 > Self::LIVE
+    }
+
+    pub(crate) fn seconds(self) -> f64 {
+        self.0
     }
 
     pub(crate) fn effective(self) -> f32 {

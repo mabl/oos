@@ -63,7 +63,7 @@ fn setting_names(setup: &str, conf: Option<&str>, ui: &Ui) -> Vec<String> {
 /// The report of `ui` now, with the screenshot `png`; the system's files are read below `root` (`/` on the unit).
 pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
     let p = oos_hal::model::platform();
-    let setup = crate::store::setup_text(&ui.m);
+    let setup = ui.setup_text();
     let conf = ui.sys_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
     let redact = Redact::new(ui.private_words()).settings(setting_names(&setup, conf.as_deref(), ui));
     let mut r = Report::new(redact, env!("CARGO_PKG_VERSION"), crate::clock::unix_now() as i64);

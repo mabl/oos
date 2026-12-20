@@ -110,7 +110,7 @@ impl Scpi {
                 return None;
             }
             if kw(nodes[1], "GET") && query {
-                let text = crate::store::setup_text(&ui.m);
+                let text = ui.setup_text();
                 let v = text.lines().find_map(|l| {
                     l.split_once('=').filter(|(k, _)| k.trim() == arg.trim()).map(|x| x.1.trim().to_string())
                 });

@@ -1196,7 +1196,7 @@ impl Ui {
                 let p = self.setup_path();
                 let r = crate::store::write_durable(
                     &p,
-                    format!("{}{}", crate::store::setup_text(&self.m), self.ref_setup_text()).as_bytes(),
+                    format!("{}{}", self.setup_text(), self.ref_setup_text()).as_bytes(),
                 );
                 self.toast_saved(&p, r);
             }

@@ -48,7 +48,7 @@ fn startup_and_slot_recall_discard_dc50_even_before_a_step() {
     for k in &mut ui.m.ch {
         k.coupling = Coupling::Dc50;
     }
-    let legacy = oos_store::setup_text(&ui.m, false);
+    let legacy = oos_store::setup_text(&ui.m, false, None);
     assert!(!crate::startup_text(&ui).contains("Dc50"));
     ui.activate(Item::StoreSaveSetup);
     assert!(!std::fs::read_to_string(ui.setup_path()).unwrap().contains("Dc50"));

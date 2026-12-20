@@ -17,7 +17,7 @@ fn termination_in_a_setup_follows_the_board() {
     for k in &mut m.ch {
         k.coupling = Coupling::Dc50;
     }
-    let legacy = oos_store::setup_text(&m, false);
+    let legacy = oos_store::setup_text(&m, false, None);
     let saved = setup_text(&m);
     #[cfg(oos_board = "dho")]
     {
@@ -30,7 +30,7 @@ fn termination_in_a_setup_follows_the_board() {
         for k in &mut m.ch {
             k.coupling = Coupling::Dc;
         }
-        assert_eq!(saved, oos_store::setup_text(&m, false));
+        assert_eq!(saved, oos_store::setup_text(&m, false, None));
         for text in [legacy.clone(), legacy.replace("Dc50", "DC50"), saved] {
             assert_eq!(parse_setup(&text).unwrap(), m);
             assert_eq!(parse_setup_keyed(&text), (m.clone(), Vec::new()));

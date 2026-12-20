@@ -530,12 +530,17 @@ fn zone_mask_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
 /// Enums by variant name, indices into the value ladders as numbers, floats in Rust's shortest exact form.
 /// With `wide`, keep the full fine factor even if it fits in binary32.
 /// Its short binary32 decimal may denote another gain in an older setup.
-pub fn setup_text(m: &Model, wide: bool) -> String {
+/// `holdoff` supplies requested seconds when the screen holds a rounded or limited value.
+pub fn setup_text(m: &Model, wide: bool, holdoff: Option<f64>) -> String {
     let mut s = String::from("# OOS setup v1: key = value (oos-ui)\n");
     let mut kv = |k: &str, v: String| {
         s.push_str(k);
         s.push_str(" = ");
-        s.push_str(&v);
+        if let Some(seconds) = holdoff.filter(|_| k == "holdoff") {
+            s.push_str(&seconds.to_string());
+        } else {
+            s.push_str(&v);
+        }
         s.push('\n');
     };
     deskew_lines(m, &mut kv);

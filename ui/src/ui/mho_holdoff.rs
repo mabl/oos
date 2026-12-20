@@ -123,10 +123,10 @@ mod tests {
         assert_eq!(ui.requests.own_wait, Holdoff::new(0.1));
         assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYST:GET? holdoff"), b"0.1");
         scpi.exec_line(&mut ui, &cv, ":SYSTem:SET holdoff=5");
-        assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYSTem:GET? holdoff"), b"0.99");
+        assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYSTem:GET? holdoff"), b"5");
         assert_eq!(ui.requests.own_wait, Holdoff::new(5.0));
         let line = ":SYST:SET hold=0;:SYST:GET? hold;:SYST:GET? holdoff;:SYST:ERR?";
-        assert_eq!(scpi.exec_line(&mut ui, &cv, line), b"0;0.99;0,\"No error\"");
+        assert_eq!(scpi.exec_line(&mut ui, &cv, line), b"0;5;0,\"No error\"");
         for key in ["HOLDoff", "trig.holdoff"] {
             let line = format!(":SYST:SET {key}=0;:SYST:ERR?");
             assert!(scpi.exec_line(&mut ui, &cv, &line).starts_with(b"-224,"));

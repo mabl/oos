@@ -281,6 +281,30 @@ fn time_priority_checks_peak_auto_before_testing_the_rate() {
 }
 
 #[test]
+fn setup_rechecks_the_requested_record_at_the_new_memory_limit() {
+    use crate::board::mho::test_own_memory;
+    for (mask, source) in layouts() {
+        test_own_memory(None);
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000_000);
+        s.edit(":ACQ:TYPE AVER;:ACQ:AVER 64;:ACQ:HRES:PROF 8;:ACQ:SEGM 10;:ACQ:AVER:HARD OFF");
+        assert_eq!(q(&mut s, ":ACQ:TYPE?;:SYST:GET? acq"), "NORM;Average");
+        let text = s.ui.setup_text();
+        test_own_memory(Some([10_000; 3]));
+        let (m, bad) = s.ui.live_setup(&text);
+        assert!(bad.is_empty(), "{bad:?}");
+        s.ui.m = m;
+        s.ui.step(0.02);
+        let r = s.ui.requested();
+        assert_eq!((mdepths()[r.mdepth].1, r.avg_count, r.segments), (10_000_000, 64, 10));
+        assert!(!r.avg_hw && !r.mho_hires_eight);
+        assert_eq!(mdepths()[s.ui.m.mdepth].1, 10_000);
+        let mode = if mask.count_ones() > 2 { "NORM" } else { "AVER" };
+        assert_eq!(q(&mut s, ":ACQ:TYPE?"), mode);
+    }
+}
+
+#[test]
 fn mode_recovery_follows_the_ceiling_on_every_layout_and_source() {
     use crate::board::mho::{test_own_memory, test_stray_ready};
     use crate::model::AcqMode;
@@ -485,6 +509,11 @@ fn a_substituted_source_uses_the_active_inputs_level_and_keeps_its_own() {
             let query = ":TRIG:EDGE:SOUR?;:TRIG:EDGE:LEV?";
             let expected = format!("CHAN{n};5.000000E-02");
             assert_eq!(q(&mut s, &format!("{setup};{select};{query}")), expected);
+            let get = ":SYST:GET? trig_src;:SYST:GET? trig_level";
+            assert_eq!(q(&mut s, get), format!("{other};0.15"));
+            let saved = crate::store::parse_setup(&s.ui.setup_text()).unwrap();
+            assert_eq!((saved.trig_src, saved.trig_level), (other, 0.15));
+            assert_eq!(saved.kept_trigger_level(source), None);
             s.edit(&format!(":TRIG:EDGE:SOUR CHAN{n};:SINGLE"));
             let shot = s.ui.scpi_operations();
             let stamp = s.ui.m.hw_stamp;

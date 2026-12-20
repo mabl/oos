@@ -202,6 +202,49 @@ fn fine_scale_write_back_keeps_the_waiting_shot_and_the_published_gain() {
     }
 }
 
+#[test]
+fn held_fine_scale_survives_the_slot() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    let dir = std::env::temp_dir().join(format!("oos-fine-slot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ui.files.dir = dir.clone();
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:PROB 1;:CHAN1:VERN ON;:CHAN1:SCAL 100");
+    assert_eq!(ui.requested().ch[0].connector_scale(), 100.);
+    ui.activate(Item::StoreSaveSetup);
+    ui.recall_setup();
+    ui.step(0.02);
+    assert_eq!(ui.m.ch[0].connector_scale(), 10.);
+    assert_eq!(ui.requested().ch[0].connector_scale(), 100.);
+    assert_eq!(scpi.exec_line(&mut ui, &cv, ":SYST:GET? ch1.vfine;:CHAN1:SCAL?"), b"10;1.000000E+01");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn setup_slot_keeps_precise_requests_and_leaves_stop_in_force() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    let dir = std::env::temp_dir().join(format!("oos-request-slot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ui.files.dir = dir.clone();
+    let set = ":STOP;:CHAN1:PROB 10;:CHAN1:VERN ON;:CHAN1:SCAL 0.5065;:TRIG:HOLD 5.0000000001";
+    scpi.exec_line(&mut ui, &cv, set);
+    let scale = ui.requested().ch[0].vfine;
+    let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear);
+    let revision = shared.lock().unwrap().mho_raw.revision;
+    ui.activate(Item::StoreSaveSetup);
+    let get = ":SYST:GET? holdoff;:TRIG:HOLD?;:SYST:GET? ch1.vfine;:SYST:ERR?";
+    let expected = format!("5.0000000001;9.900000E-01;{scale};0,\"No error\"");
+    assert_eq!(scpi.exec_line(&mut ui, &cv, get), expected.as_bytes());
+    assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), stamp);
+    assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:PROB 1;:CHAN1:SCAL 1;:TRIG:HOLD 0");
+    ui.recall_setup();
+    assert_eq!(ui.m.run, RunState::Stop);
+    assert_eq!(ui.m.ch[0].probe, 10.);
+    assert_eq!(ui.m.ch[0].connector_scale(), 0.05065);
+    assert_eq!(scpi.exec_line(&mut ui, &cv, get), expected.as_bytes());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Break it catches: a recall of the set-up the screen has, at 1 GSa/s during a Single, taken as a new hold whose
 // name counts as a change: the Single armed again, its `*OPC?` cancelled, the request published anew.
 #[test]

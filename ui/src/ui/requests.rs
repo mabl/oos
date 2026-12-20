@@ -12,11 +12,6 @@ pub(crate) use crate::board::evaluate::{offsets as resolve, valid_probe};
 pub(crate) use crate::board::mho::{demo_offsets as resolve, valid_probe};
 use crate::model::*;
 
-// The generic reader still owns validation and the limits.
-fn precise_factor(value: &str) -> Option<f64> {
-    crate::words::num64(value).map(|v| v.clamp(1.0, 2.5))
-}
-
 /// Validate live setup inputs before the reader or the request store
 /// commits them. A rejected probe must leave the previous range intact.
 pub(crate) fn set_live(m: &mut Model, key: &str, value: &str, own: bool) -> Result<(), String> {
@@ -26,7 +21,9 @@ pub(crate) fn set_live(m: &mut Model, key: &str, value: &str, own: bool) -> Resu
     crate::store::set(m, key, value)?;
     if own {
         let Some(Field::Fine(c)) = Field::key(key) else { return Ok(()) };
-        if let Some(v) = precise_factor(value) {
+        // The step can follow the factor. Check their product in setup_factor
+        // once both are known. The generic reader already checked finiteness.
+        if let Some(v) = crate::words::num64(value) {
             m.ch[c].vfine = v;
         }
     }
@@ -225,7 +222,7 @@ impl Requests {
         self.edit(m, Field::key(key));
         #[cfg(all(oos_board = "mho", target_os = "linux"))]
         if let Some(Field::Fine(c)) = Field::key(key) {
-            self.pending_fine[c] = precise_factor(value);
+            self.pending_fine[c] = crate::words::num64(value);
         }
         Ok(())
     }
@@ -263,9 +260,33 @@ impl Requests {
         }
         old
     }
+
+    /// Only offsets have a board range on the DHO and demo paths.
+    /// Keep their other setup fields as the screen wrote them.
+    pub(super) fn setup(&self, m: &Model, own: bool) -> String {
+        #[cfg(oos_board = "mho")]
+        if own {
+            let seconds = self.own_wait.map(crate::board::mho::Holdoff::seconds);
+            return crate::store::setup_seconds(&self.requested(m), seconds);
+        }
+        #[cfg(oos_board = "dho")]
+        let _ = own;
+        let mut saved = m.clone();
+        for c in 0..NCH {
+            self.apply(Field::Offset(c), &mut saved);
+        }
+        crate::store::setup_text(&saved)
+    }
 }
 
 impl Ui {
+    pub(crate) fn setup_text(&self) -> String {
+        if self.record_mode() {
+            return crate::store::setup_text(&self.m);
+        }
+        self.requests.setup(&self.m, self.own_scale_editor())
+    }
+
     /// Reconsider the inputs after hand-over and before comparing an edit.
     /// Auto's search and reference sessions own their temporary selections.
     #[cfg(oos_board = "mho")]
@@ -687,6 +708,15 @@ mod tests {
             let limit = if cfg!(oos_board = "dho") { 2.0 } else { 1.0 };
             assert_eq!(String::from_utf8(reply).unwrap().trim().parse::<f32>().unwrap(), limit);
             assert_eq!(ui.requests.offset[c], Some(5.0));
+            let key = format!("ch{}.offset", c + 1);
+            assert_eq!(scpi.exec_line(&mut ui, &cv, &format!(":SYST:GET? {key}")), b"5");
+            let mut recalled = crate::ui::testkit::demo_ui();
+            let (m, bad) = recalled.live_setup(&ui.setup_text());
+            assert!(bad.is_empty());
+            assert_eq!(m.ch[c].offset, limit);
+            recalled.m = m;
+            scpi.exec_line(&mut recalled, &cv, &format!("{ch}:PROB 10"));
+            assert_eq!(recalled.m.ch[c].offset, 5.);
             let before = ui.requests.clone();
             scpi.exec_line(&mut ui, &cv, &format!("{ch}:OFFS bad;:SYST:ERR?"));
             assert_eq!(ui.requests, before);
