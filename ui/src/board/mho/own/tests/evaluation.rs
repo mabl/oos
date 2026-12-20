@@ -3,6 +3,8 @@
 
 //! Compare the stage 3 evaluator with the HAL's complete set of views and the simulated owner.
 
+mod five_million;
+
 use super::{effective, ff, native_record, preview, valid_stray, window, Own};
 use crate::board::evaluate::tests::{checked, ordered_request, orders, programs, replay, send, Edit, GROUPS, SEED};
 use crate::board::evaluate::{evaluate, Evaluation, Settings};
