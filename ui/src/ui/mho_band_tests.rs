@@ -152,6 +152,56 @@ fn fine_factor_storage_alone_keeps_statistics_and_the_waiting_shot() {
     assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
 }
 
+#[test]
+fn fine_scale_write_back_keeps_the_waiting_shot_and_the_published_gain() {
+    use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel};
+    for c in 0..NCH {
+        let (mut ui, shared, mut scpi, cv) = screen(c);
+        shared.lock().unwrap().mho_raw.shape = Some(AcquisitionShape::Single(AnalogChannel::from_index(c).unwrap()));
+        let ch = format!(":CHAN{}", c + 1);
+        let line = format!("{ch}:VERN ON;{ch}:SCAL 0.05065;{ch}:PROB 10;:SINGLE");
+        scpi.exec_line(&mut ui, &cv, &line);
+        ui.step(0.02);
+        let shot = ui.scpi_operations();
+        let published = || {
+            let g = shared.lock().unwrap();
+            (g.want.clone(), g.mho_raw.revision)
+        };
+        let before = published();
+        let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear);
+        let text = crate::store::setup_text(&ui.requested());
+        let (mut recalled, ..) = screen(c);
+        let (m, bad) = recalled.live_setup(&text);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(m.ch[c].vfine, ui.m.ch[c].vfine);
+        let mut fence = Program::new("*OPC?");
+        ui.results.rows.push(Default::default());
+        // Moving the trace within the same gain row changes the display
+        // and clears statistics once. The original acquisition still waits.
+        scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL 0.508"));
+        ui.step(0.02);
+        assert_eq!(ui.m.ch[c].volts_per_div(), 0.508);
+        assert!(ui.results.rows.is_empty());
+        assert_eq!(published(), before);
+        assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), stamp);
+        assert_eq!(shot.state(&ui), OperationState::Pending);
+        assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+        ui.results.rows.push(Default::default());
+        for _ in 0..2 {
+            let reply = scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL?"));
+            let value = std::str::from_utf8(&reply).unwrap().trim();
+            scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL {value}"));
+            ui.step(0.02);
+            assert_eq!(ui.m.ch[c].volts_per_div(), 0.508);
+            assert_eq!(shot.state(&ui), OperationState::Pending);
+            assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            assert_eq!(published(), before);
+            assert_eq!((ui.m.hw_stamp, ui.m.hw_avg_clear), stamp);
+            assert_eq!(ui.results.rows.len(), 1);
+        }
+    }
+}
+
 // Break it catches: a recall of the set-up the screen has, at 1 GSa/s during a Single, taken as a new hold whose
 // name counts as a change: the Single armed again, its `*OPC?` cancelled, the request published anew.
 #[test]

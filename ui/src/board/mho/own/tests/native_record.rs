@@ -575,6 +575,39 @@ fn consecutive_pages_follow_each_other_at_once() {
     b.page(FIXTURE_CHANNEL, 1, 8);
 }
 
+#[test]
+fn fine_display_and_saved_reference_keep_volts_while_raw_keeps_the_capture_gain() {
+    for c in 0..4 {
+        let mask = 1 << c;
+        crate::board::mho::test_own_hold(mask, c);
+        let mut b = Bench::new(mask, 10e-6, 10_000, AcqMode::Normal, |_| {});
+        let ch = format!(":CHAN{}", c + 1);
+        b.q(&format!("{ch}:VERN ON;{ch}:SCAL 0.05065;{ch}:PROB 10"));
+        b.arm();
+        b.take(Board { mask: Some(mask), ready: 1, ..Default::default() });
+        b.q(":WAV:STAR 1;:WAV:STOP 10000");
+        let raw = b.preamble(c, "RAW");
+        assert!(close(raw[7], 0.51 * 8. / 250.));
+        assert!(close(b.preamble(c, "NORM")[7], 0.5065 * 8. / 250.));
+        b.page(c, 4000, 4100);
+        assert!(b.ui.ref_source_set(0, c));
+        b.ui.ref_save_slot().unwrap();
+        let saved = b.ui.ref_page(0, 1, 32).unwrap();
+        assert!(close(saved.3, 0.5065));
+        let (native, dt, origin) = b.ui.channel_page(c, true, 1, 0).unwrap();
+        let start = ((saved.2 - origin) / dt).round() as usize;
+        assert_eq!(saved.1, dt);
+        assert_eq!(saved.0, native[start..start + saved.0.len()]);
+        b.q(&format!("{ch}:PROB 1;{ch}:SCAL 0.00101;{ch}:OFFS 0.002"));
+        b.ui.step(0.02);
+        assert_eq!(b.ui.m.run, RunState::Stop);
+        assert_eq!(b.ui.ref_page(0, 1, 32).unwrap(), saved);
+        b.q(":WAV:STAR 1;:WAV:STOP 10000");
+        assert_eq!(b.preamble(c, "RAW"), raw);
+        b.page(c, 4000, 4100);
+    }
+}
+
 // Break it catches: page metadata or volts taken from the screen's settings after a STOP edit instead of the
 // capture's, and a record that no longer backs the picture (dropped, of another frame, the owner stopped, RUN)
 // answered with the screen.

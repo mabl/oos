@@ -52,7 +52,7 @@ pub fn e_exact(v: f32) -> String {
     (6..8).map(|d| e_digits(v as f64, d)).find(|s| num(s) == Some(v)).unwrap_or_else(|| e_digits(v as f64, 8))
 }
 
-fn e_digits(v: f64, decimals: usize) -> String {
+pub fn e_digits(v: f64, decimals: usize) -> String {
     if !v.is_finite() {
         return "9.9E37".into();
     }

@@ -180,11 +180,14 @@ fn a_claimed_counted_single_survives_only_an_unchanged_effective_request() {
     }
 }
 
-// A held edit after the first counted read must let the original shot finish.
+// A held edit or a display change within the 50 mV/div gain row
+// after the first counted read must let the original shot finish.
 #[test]
 fn a_held_edit_keeps_the_counted_claim_and_the_original_fence() {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     for line in [
+        ":CHAN4:VERN ON;:CHAN4:SCAL 0.04965",
+        ":SYST:SET ch4.vfine=1.00000000001",
         ":CHAN4:DISP OFF",
         ":ACQ:SEGM 2",
         ":ACQ:AVER:HARD OFF",
@@ -216,6 +219,9 @@ fn a_held_edit_keeps_the_counted_claim_and_the_original_fence() {
                 assert_eq!(before.2, Some(before.0));
                 let clears = screen.ui.m.hw_avg_clear;
                 screen.edit(line);
+                if line.contains(":SCAL") {
+                    assert_eq!(screen.ui.m.ch[FIXTURE_CHANNEL].connector_scale(), 0.04965);
+                }
                 assert_eq!(claim(), before, "{line}");
                 assert_eq!(screen.ui.m.hw_avg_clear, clears);
             })),

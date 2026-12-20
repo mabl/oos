@@ -472,16 +472,36 @@ impl Ui {
         false
     }
 
-    pub(crate) fn set_vertical_scale(&mut self, c: usize, volts: f32) {
+    pub(crate) fn set_vertical_scale(&mut self, c: usize, volts: f64) {
+        let own = self.own_scale_editor();
         self.edit_scale(c, |m| {
             let ch = &mut m.ch[c];
-            let old = ch.volts_per_div();
-            let (step, factor) = Self::vscale_for(volts / ch.probe, m.fine_v);
-            (ch.vscale, ch.vfine) = (step, f64::from(factor));
+            let fine = own && m.fine_v;
+            let old = if fine { ch.connector_scale() } else { ch.volts_per_div() };
+            if fine {
+                // Round once at the connector, including on an explicit
+                // write of a displayed limit that replaces a held request.
+                let display = (volts / f64::from(ch.probe)) as f32;
+                ch.set_connector_scale(display.clamp(f32::from_bits(1), f32::MAX));
+            } else {
+                let (step, factor) = Self::vscale_for(volts as f32 / ch.probe, m.fine_v);
+                (ch.vscale, ch.vfine) = (step, f64::from(factor));
+            }
             if m.v_expand_gnd && old > 0.0 {
-                ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
+                Self::expand_offset(ch, old, fine);
             }
         });
+    }
+
+    pub(super) fn expand_offset(ch: &mut Channel, old: f32, fine: bool) {
+        if fine {
+            // Both the previous and next request can exceed the display
+            // range. Avoid an overflowing binary32 ratio even at zero offset.
+            let volts = f64::from(ch.offset) * f64::from(ch.connector_scale()) / f64::from(old);
+            ch.offset = (volts as f32).clamp(f32::MIN, f32::MAX);
+        } else {
+            ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
+        }
     }
 
     pub(crate) fn edit_scale(&mut self, c: usize, change: impl FnOnce(&mut Model)) {
@@ -733,6 +753,38 @@ mod tests {
             for scale in [row.next_down(), row, row.next_up()] {
                 saved.ch[0].set_connector_scale(scale);
                 recall(&crate::store::setup_text(&saved), scale);
+            }
+        }
+    }
+
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    #[test]
+    fn setup_before_hand_over_keeps_the_side_of_the_gain_boundary() {
+        use crate::board::Board;
+        let mut ui = crate::ui::testkit::demo_ui();
+        for c in 0..NCH {
+            for (row, next) in [(0.051, 0.052), (0.065, 0.066), (0.1, 0.102)] {
+                let key = row as f32;
+                for scale in [key.next_down(), key, key.next_up()] {
+                    for probe in [0.5, 10.] {
+                        let mut saved = Model::default();
+                        let ch = &mut saved.ch[c];
+                        ch.on = true;
+                        ch.offset = 0.;
+                        ch.probe = probe;
+                        ch.set_connector_scale(scale);
+                        let text = format!("{}\nch{}.vfine=bad\n", crate::store::setup_text(&saved), c + 1);
+                        let (mut m, bad) = ui.live_setup(&text);
+                        assert_eq!((m.clone(), bad), crate::store::parse_setup_lenient(&text));
+                        m.ch[c].set_connector_scale(0.2);
+                        ui.requests.seed(&mut m);
+                        assert_eq!(m.ch[c].connector_scale(), scale);
+                        assert_eq!(m.ch[c].volts_per_div(), scale * probe);
+                        let want = crate::board::board().want(&m);
+                        let input = want.chans.iter().find(|k| k.ch == c + 1).unwrap();
+                        assert_eq!(input.scale, if scale > key { next } else { row });
+                    }
+                }
             }
         }
     }

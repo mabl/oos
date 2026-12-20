@@ -20,6 +20,36 @@ use crate::model::*;
 use crate::ui::requests::Field;
 use crate::ui::Ui;
 
+fn scale_input(ui: &Ui, arg: &str) -> Option<f64> {
+    let v = num(arg).filter(|&v| v > 0.0)?;
+    if ui.own_scale_editor() && ui.m.fine_v {
+        num64(arg)
+    } else {
+        Some(f64::from(v))
+    }
+}
+
+#[cfg(oos_board = "mho")]
+fn scale_reply(ch: &Channel) -> String {
+    let tip = ch.volts_per_div();
+    let scale = ch.connector_scale();
+    let probe = f64::from(ch.probe);
+    let reply = crate::words::e_exact(tip);
+    if num64(&reply).is_some_and(|v| (v / probe) as f32 == scale) {
+        return reply;
+    }
+    // Two connector values can round to the same tip voltage. Choose
+    // the middle of the interval that rounds correctly in both units.
+    // Nine significant digits suffice even at a binary exponent change.
+    let bounds = |v: f32, unit: f64| {
+        let mid = |other: f32| (f64::from(v) + f64::from(other)) * 0.5 * unit;
+        (mid(v.next_down()), mid(v.next_up()))
+    };
+    let (a, b) = bounds(tip, 1.);
+    let (c, d) = bounds(scale, probe);
+    crate::words::e_digits((a.max(c) + b.min(d)) * 0.5, 8)
+}
+
 /// The fourth field of `*IDN?` (ADR 0099): `oos-ui <version> build <build>` with the build of the running image
 /// (`oos_system::system::running_build`: the first word of `/etc/oos-build`, letters, digits and `-._`, read once), so
 /// the answer keeps four fields; `oos-ui <version>` without a build (a computer, a test).
@@ -876,12 +906,17 @@ impl Scpi {
             let ch = &mut m.ch[c];
             if kw(n1, "SCALe") {
                 if query {
-                    return Some(t(&e(ch.volts_per_div() as f64)));
+                    #[cfg(oos_board = "mho")]
+                    if ui.own_holdoff_active() {
+                        return Some(t(&ui.capture_value(|m| scale_reply(&m.ch[c]))));
+                    }
+                    let scale = ui.capture_value(|m| m.ch[c].volts_per_div());
+                    return Some(t(&e(scale as f64)));
                 }
-                let Some(v) = num(arg).filter(|&v| v > 0.0) else {
+                let Some(tip) = scale_input(ui, arg) else {
                     return self.refused(arg);
                 };
-                ui.set_vertical_scale(c, v);
+                ui.set_vertical_scale(c, tip);
             } else if kw(n1, "OFFSet") || kw(n1, "POSition") {
                 if query {
                     return Some(t(&e(ui.capture_value(|m| m.ch[c].offset) as f64)));
@@ -1416,6 +1451,24 @@ impl Scpi {
 
 #[cfg(test)]
 mod vernier_tests {
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn fine_replies_round_trip_in_both_units_at_each_gain_boundary() {
+        let mut ch = crate::model::Model::default().ch[0].clone();
+        for nv in oos_hal::mho::board::scale_ladder() {
+            let row = (nv as f64 / 1e9) as f32;
+            for scale in [row.next_down(), row, row.next_up()] {
+                ch.set_connector_scale(scale);
+                for probe in [1e-9, 0.81, 1., 7.63, 10., 1e30] {
+                    ch.probe = probe;
+                    let reply = super::scale_reply(&ch);
+                    assert_eq!(super::num(&reply), Some(ch.volts_per_div()));
+                    assert_eq!((super::num64(&reply).unwrap() / f64::from(probe)) as f32, scale);
+                }
+            }
+        }
+    }
+
     #[test]
     #[cfg(oos_board = "dho")]
     fn vernier_takes_any_scale_at_or_above_a_calibrated_row() {

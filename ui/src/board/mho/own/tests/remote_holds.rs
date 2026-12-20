@@ -39,6 +39,118 @@ fn q(s: &mut Screen, line: &str) -> String {
 }
 
 #[test]
+fn fine_tip_writes_choose_the_same_gain_from_either_previous_scale() {
+    for c in 0..4 {
+        let out = HwShared::default();
+        let mut s = running(&out, 1 << c, c, 2e-6, 10_000);
+        let ch = format!(":CHAN{}", c + 1);
+        let mut apply = |start: &str| {
+            s.edit(&format!("{ch}:VERN ON;{ch}:OFFS 0;{ch}:PROB 1;{ch}:SCAL {start};{ch}:PROB 7.63"));
+            s.edit(&format!("{ch}:SCAL 0.50358003"));
+            let scale = s.ui.m.ch[c].connector_scale();
+            let gain = lock(&out).want.as_ref().unwrap().chans[0].scale;
+            let reply = q(&mut s, &format!("{ch}:SCAL?"));
+            assert_eq!(reply.parse::<f32>().unwrap(), s.ui.m.ch[c].volts_per_div());
+            s.edit(&format!("{ch}:SCAL {reply}"));
+            assert_eq!(s.ui.m.ch[c].connector_scale(), scale);
+            (scale, gain, reply)
+        };
+        assert_eq!(apply("0.066"), apply("0.05"));
+    }
+}
+
+#[test]
+fn fine_tip_write_back_replaces_the_held_connector_request() {
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 2e-6, 10_000);
+    s.edit(":CHAN1:VERN ON;:CHAN1:SCAL 10.000001;:CHAN1:PROB 0.81");
+    assert!(s.ui.requested().ch[0].connector_scale() > 10.);
+    let reply = q(&mut s, ":CHAN1:SCAL?");
+    s.edit(&format!(":CHAN1:SCAL {reply}"));
+    assert_eq!(s.ui.requested().ch[0].connector_scale(), 10.);
+}
+
+#[test]
+fn fine_display_limits_apply_without_enabling_the_input() {
+    for c in 0..4 {
+        let source = (c + 1) % 4;
+        let out = HwShared::default();
+        let mut s = running(&out, 1 << source, source, 2e-6, 10_000);
+        let ch = format!(":CHAN{}", c + 1);
+        let before = lock(&out).want.clone();
+        for (request, display) in [(100., 10.), (0.0005, 0.001)] {
+            let line = format!("{ch}:VERN ON;{ch}:SCAL {request};{ch}:SCAL?");
+            assert_eq!(q(&mut s, &line).parse::<f32>().unwrap(), display);
+            s.ui.step(0.02);
+            assert!(!s.ui.m.ch[c].on);
+            assert_eq!(s.ui.m.ch[c].connector_scale(), display);
+            assert_eq!(s.ui.requested().ch[c].connector_scale(), request);
+            assert_eq!(lock(&out).want, before);
+        }
+    }
+}
+
+#[test]
+fn fine_scales_use_the_covering_offset_and_level_limits_in_either_order() {
+    for (mask, source) in layouts() {
+        let ch = format!(":CHAN{}", source + 1);
+        for reverse in [false, true] {
+            let out = HwShared::default();
+            let mut s = running(&out, mask, source, 2e-6, 10_000);
+            let mut edits = [format!("{ch}:SCAL 0.0655"), format!("{ch}:OFFS 5;:TRIG:EDGE:LEV -4.704")];
+            if reverse {
+                edits.reverse();
+            }
+            let query = format!("{ch}:SCAL?;{ch}:OFFS?;:TRIG:EDGE:LEV?");
+            let line = format!("{ch}:VERN ON;{};{query}", edits.join(";"));
+            // 296 mV fits 4.5 divisions at 66 mV/div, but not at 65.5.
+            let expected = "6.550000E-02;5.000000E+00;-4.704000E+00";
+            assert_eq!(q(&mut s, &line), expected);
+            for _ in 0..2 {
+                s.ui.step(0.02);
+                assert_eq!(q(&mut s, &query), expected);
+                let want = lock(&out).want.clone().unwrap();
+                let input = want.chans.iter().find(|k| k.ch == source + 1).unwrap();
+                assert_eq!((input.scale, input.vertical.offset), (0.066, 5.));
+                assert_eq!(want.trig.level, f64::from(-4.704_f32));
+            }
+            s.edit(&format!("{ch}:SCAL 0.065"));
+            assert_eq!(s.ui.m.ch[source].offset, 1.);
+            assert_eq!(s.ui.requested().ch[source].offset, 5.);
+            s.edit(&format!("{ch}:SCAL 0.0655"));
+            assert_eq!(q(&mut s, &query), expected);
+        }
+    }
+}
+
+#[test]
+fn fine_scale_queries_survive_write_back_at_adjacent_keys_and_both_limits() {
+    for c in 0..4 {
+        let out = HwShared::default();
+        let mut s = running(&out, 1 << c, c, 2e-6, 10_000);
+        let ch = format!(":CHAN{}", c + 1);
+        s.edit(&format!("{ch}:VERN ON;:TRIG:EDGE:LEV 0"));
+        for key in [0.001_f32, 0.051, 0.065, 0.1, 0.275, 2.8, 10.] {
+            for asked in [key.next_down(), key, key.next_up()] {
+                let scale = asked.clamp(0.001, 10.);
+                let reply = q(&mut s, &format!("{ch}:SCAL {asked};{ch}:SCAL?"));
+                assert_eq!(reply.parse::<f32>().unwrap(), scale);
+                s.edit(":SINGLE");
+                assert_eq!(s.ui.requested().ch[c].connector_scale(), asked);
+                let shot = s.ui.scpi_operations();
+                let stamp = (s.ui.m.hw_stamp, s.ui.m.hw_avg_clear);
+                let published = lock(&out).want.clone();
+                s.edit(&format!("{ch}:SCAL {reply}"));
+                assert_eq!(s.ui.requested().ch[c].connector_scale(), scale);
+                assert_eq!(shot.state(&s.ui), crate::ui::OperationState::Pending);
+                assert_eq!((s.ui.m.hw_stamp, s.ui.m.hw_avg_clear), stamp);
+                assert_eq!(lock(&out).want, published);
+            }
+        }
+    }
+}
+
+#[test]
 fn level_and_position_recover_in_the_line_before_publication_and_after_it() {
     for (mask, source) in layouts() {
         let n = source + 1;

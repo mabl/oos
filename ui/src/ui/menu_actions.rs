@@ -460,6 +460,7 @@ impl Ui {
     /// `adjust` of the channels, the time base, the logger and the trigger. True when `it` is one of them.
     fn adjust_scope(&mut self, it: Item, d: i32) -> bool {
         use super::requests::Field;
+        let own_fine = self.m.fine_v && self.own_scale_editor();
         let m = &mut self.m;
         match it {
             Item::ChCoupling(c) => self.edit_fields(&[Field::Coupling(c)], |m| {
@@ -473,8 +474,11 @@ impl Ui {
                 m.ch[c].probe = all[cycle(i, 3, d)];
             }),
             Item::ChScale(c) => self.edit_scale(c, |m| {
-                let old = m.ch[c].volts_per_div();
-                if m.fine_v {
+                let old = if own_fine { m.ch[c].connector_scale() } else { m.ch[c].volts_per_div() };
+                if own_fine {
+                    #[cfg(oos_board = "mho")]
+                    crate::board::mho::step_display(&mut m.ch[c], d);
+                } else if m.fine_v {
                     // row by row through the calibration table: each scale has its own record
                     let rows = board().vscale_steps_nv();
                     let now = VSCALES[m.ch[c].vscale] as f64 * m.ch[c].vfine * 1e9 * 0.999999;
@@ -489,8 +493,7 @@ impl Ui {
                 }
                 // around ground: the zero line keeps its place on the screen
                 if m.v_expand_gnd {
-                    let ch = &mut m.ch[c];
-                    ch.offset = (ch.offset * (ch.volts_per_div() / old)).clamp(f32::MIN, f32::MAX);
+                    Self::expand_offset(&mut m.ch[c], old, own_fine);
                 }
             }),
             Item::ChBias(c) => m.ch[c].bias += 0.01 * m.ch[c].volts_per_div() * d as f32,

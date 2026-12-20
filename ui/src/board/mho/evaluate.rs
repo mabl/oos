@@ -53,19 +53,14 @@ fn layout(m: &mut Settings, start: ff::AcquisitionShape, holds: &mut Holds) -> u
 }
 
 fn gains(m: &mut Settings, holds: &mut Holds) -> [i64; 4] {
-    let ladder = oos_hal::mho::board::scale_ladder();
     std::array::from_fn(|i| {
         let k = &mut m.inputs[i];
-        if !k.on {
-            return 0;
-        }
         let display = k.scale.clamp(0.001, 10.0);
         if k.scale != display {
             k.scale = display;
             holds.push((Field::Scale(i), "1 MOhm gain range"));
         }
-        // Compare in display precision: one ULP above a key needs the next covering gain.
-        ladder.iter().copied().find(|&nv| (nv as f64 / 1e9) as f32 >= display).unwrap_or(ff::SCALE_MAX_NV)
+        super::covering_gain(display)
     })
 }
 

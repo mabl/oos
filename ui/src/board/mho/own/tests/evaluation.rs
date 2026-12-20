@@ -240,14 +240,14 @@ fn verify(o: &Own, ctx: Snapshot<'_>, r: Settings, got: &Evaluation<Plan>) {
         } else {
             assert_eq!(k.band, if k.on && original.band == 5 { BW_AUTO } else { original.band });
         }
+        assert_eq!(k.scale, original.scale.clamp(0.001, 10.));
         if !k.on {
-            assert_eq!((k.scale, k.offset), (original.scale, original.offset));
+            assert_eq!(k.offset, original.offset);
             continue;
         }
         let input = got.plan.want.chans.iter().find(|k| k.ch == i + 1).unwrap();
         let gain = ff::grid_key(input.scale).unwrap();
         let ladder = oos_hal::mho::board::scale_ladder();
-        assert_eq!(k.scale, r.inputs[i].scale.clamp(0.001, 10.));
         let index = ladder.partition_point(|&g| ((g as f64 / 1e9) as f32) < k.scale);
         assert_eq!(gain, ladder[index]);
         let limit = ctx.limits[i].unwrap()[usize::from(k.band == BW_20M)][index].1.unwrap();
@@ -387,6 +387,9 @@ fn refused_calibration_skips_the_trigger_interval_for_extreme_offsets() {
         assert_eq!(s.ui.m.ch[0].bw, BW_20M);
         let gain = ff::Vertical { scale_nv: 200_000_000, coupling: ff::Coupling::Dc, band: ff::Band::Limit20 };
         let refusal = o.book.cal(&gain).unwrap_err();
+        assert_eq!(check(&s.ui.m), Err(refusal.clone()));
+        s.scpi_line(":CHAN1:VERN ON;:CHAN1:SCAL 0.199");
+        assert_eq!(s.ui.m.ch[0].connector_scale(), 0.199);
         assert_eq!(check(&s.ui.m), Err(refusal.clone()));
         let level = s.ui.m.trig_level;
         s.scpi.exec_line(&mut s.ui, &s.cv, &format!(":CHAN1:OFFS {volts:e}"));
@@ -557,14 +560,14 @@ fn check_live_record(o: &Own, r: Settings, ctx: Snapshot<'_>, got: &Evaluation<P
     for (i, k) in m.ch.iter_mut().enumerate() {
         let input = r.inputs[i];
         (k.bw, k.coupling, k.offset, k.probe) = (input.band, input.coupling, input.offset, input.probe);
-        // The live screen still displays the hardware gain.
-        if let Some(ch) = got.plan.want.chans.iter().find(|c| c.ch == i + 1) {
-            mho::set_scale(k, ff::grid_key(ch.scale).unwrap());
-        }
+        k.set_connector_scale(input.scale);
     }
     let limit = ff::DepthCeiling::new(ctx.start.lane_mode(), ctx.memory);
     mho::own_target_within(&mut m, ctx.limits, ctx.start, ctx.stray, limit);
     let want = mho::Mho.want(&m);
+    for (actual, planned) in want.chans.iter().zip(&got.plan.want.chans) {
+        assert_eq!((actual.ch, actual.scale), (planned.ch, planned.scale));
+    }
     let view = got.plan.view;
     assert_eq!(m.tscale, got.effective.time);
     assert_eq!(m.acq, got.effective.mode);
@@ -575,6 +578,7 @@ fn check_live_record(o: &Own, r: Settings, ctx: Snapshot<'_>, got: &Evaluation<P
     assert_eq!(actual, view);
     assert_eq!((m.trig_level, m.delay), (got.effective.level, got.effective.delay));
     for (i, input) in got.effective.inputs.iter().enumerate() {
+        assert_eq!(m.ch[i].connector_scale(), input.scale);
         assert_eq!((m.effective_bw(i), m.ch[i].offset), (input.band, input.offset));
     }
     o.check_request(&effective(o.scope().shape, &want, 0, false).unwrap()).unwrap();
@@ -848,10 +852,19 @@ fn display_values_with_the_same_gain_sample_and_timer_share_a_plan() {
     };
     let mut r = initial(0);
     r.inputs[0].scale = 0.05065;
+    r.inputs[0].probe = 10.;
+    r.inputs[0].offset = -0.51;
+    r.level = 1.02;
     r.holdoff = 9e-9;
     r.delay = 1e-9;
     let a = checked(r, &ctx);
     verify(&o, ctx, r, &a);
+    let request = effective(ctx.start, &a.plan.want, 0, false).unwrap();
+    o.check_request(&request).unwrap();
+    let (settings, cal, _) = o.target(&request.vertical.unwrap()).unwrap();
+    assert_eq!((settings.vertical.scale_nv, cal.record.key), (51_000_000, 51_000_000));
+    assert_eq!((settings.offset_nv, settings.level_nv), (-51_000_000, 102_000_000));
+    assert_eq!(ff::ground(settings.offset_nv, settings.vertical.scale_nv), 32768 - 7500);
     r.inputs[0].scale = 0.051;
     r.holdoff = 8e-9;
     r.delay = 0.;

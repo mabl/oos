@@ -126,7 +126,7 @@ impl Board for Mho {
                 let probe = (k.probe as f64).max(1e-9);
                 Chan {
                     ch: c + 1,
-                    scale: f64::from(k.connector_scale()),
+                    scale: covering_gain(k.connector_scale()) as f64 / 1e9,
                     probe,
                     vertical: oos_hal::mho::vertical::Vertical {
                         offset: k.offset as f64 / probe,
@@ -864,6 +864,14 @@ fn display_scale(nv: i64) -> f32 {
     (nv as f64 / 1e9) as f32
 }
 
+/// Compare in display precision. One binary32 step above a key needs
+/// the next gain even when the owner's grid tolerance spans both.
+fn covering_gain(display: f32) -> i64 {
+    let rows = gain_rows();
+    let i = rows.partition_point(|&nv| display_scale(nv) < display);
+    rows[i.min(rows.len() - 1)]
+}
+
 /// Older setups stored the shortest decimal of a binary32 quotient.
 /// Multiplying it back can miss the original row by one display step.
 /// Match the old writer's numeric result at either neighbouring row;
@@ -883,18 +891,29 @@ pub(crate) fn setup_factor(step: usize, factor: f64) -> f64 {
     factor
 }
 
-/// The screen's CH4 at the scale `nv` (nV/div at the input): the 1-2-5 step at or below it and the fine factor to it,
-/// as the screen's fine steps through the grid set them.
+/// From between two rows the first click goes to the nearer row in
+/// the direction of travel. An exact row still takes a whole step.
+pub(crate) fn step_display(k: &mut crate::model::Channel, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let rows = gain_rows();
+    let now = k.connector_scale();
+    let next = if delta > 0 {
+        rows.partition_point(|&nv| display_scale(nv) <= now) as i64 - 1
+    } else {
+        rows.partition_point(|&nv| display_scale(nv) < now) as i64
+    };
+    let i = (next + i64::from(delta)).clamp(0, rows.len() as i64 - 1);
+    set_scale(k, rows[i as usize]);
+}
+
 pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
-    use crate::model::VSCALES;
-    let want = (nv as f64 * 1e-9) as f32;
-    let i = VSCALES.iter().rposition(|&s| s <= want * 1.000001).unwrap_or(0);
-    let f = want / VSCALES[i];
-    (k.vscale, k.vfine) = (i, if (f - 1.0).abs() < 1e-6 { 1.0 } else { f64::from(f) });
+    k.set_connector_scale(display_scale(nv));
 }
 
 /// What OOS's own start covers in the screen's terms (`oos_hal::mho::first_frame`): CH4 alone at 1 MOhm, its scale a
-/// key of the grid from 1 mV/div to 10 V/div at the input (the probe ratio the screen's factor), DC, AC or GND, full
+/// display value from 1 mV/div to 10 V/div at the input (the probe ratio the screen's factor), DC, AC or GND, full
 /// bandwidth or the 20 MHz limit, its offset within the limit of its scale and bandwidth (`limits`: the offset limits
 /// the thread read, `Book::offset_limits`; without them the data sheet's ranges, `nominal_offset_limit_nv`; a scale
 /// whose record the thread refuses keeps the screen's offset, and the thread says it does not apply it); Auto or a
@@ -902,7 +921,7 @@ pub(super) fn set_scale(k: &mut crate::model::Channel, nv: i64) {
 /// (`View::delay_limit`; the thread takes the position in whole sample periods),
 /// Normal acquisition; an edge trigger on an acquired channel, its level within 4.5 divisions of the screen's centre
 /// (`first_frame::level_limits`); the logic analyser off. Sets every unsupported setting
-/// of `m` that differs back (a scale off the grid to the first key at or above it, within the grid's ends; 50 Ohm to
+/// of `m` that differs back (a scale outside the ladder to its nearer endpoint; 50 Ohm to
 /// DC; another bandwidth limit to full; an offset or level beyond its limit to the limit; an unsupported depth
 /// to the closest covered record at the requested time base; a time base with no record
 /// to the nearest covered one (`nearest_timebase`); a position
@@ -1166,12 +1185,9 @@ fn resolve_inputs(
         if pin(k.coupling != coupling, "50 Ohm") {
             k.coupling = coupling;
         }
-        if !k.on {
-            continue;
-        }
         let Some((offset, scale, probe)) = resolve_vertical(k, limits[c], high, asked.offsets[c], pin) else {
-            // Until the owner accepts the gain and band there is no
-            // bounded offset from which to derive a trigger interval.
+            // Only an acquired input with a usable calibration supplies
+            // a bounded offset from which to derive a trigger interval.
             continue;
         };
         if c == m.trig_src {
@@ -1195,23 +1211,17 @@ fn resolve_vertical(
     asked: f32,
     pin: &mut impl FnMut(bool, &'static str) -> bool,
 ) -> Option<(i64, i64, f64)> {
-    use crate::model::VSCALES;
     use oos_hal::mho::first_frame as ff;
-    let v = VSCALES[k.vscale] as f64 * k.vfine;
-    let scale = ff::grid_key(v).unwrap_or_else(|| {
-        let ladder = oos_hal::mho::board::scale_ladder();
-        let nv = ladder.iter().copied().find(|&s| s as f64 >= v * 1e9).unwrap_or(ff::SCALE_MAX_NV);
-        pin(
-            true,
-            if v * 1e9 < ff::SCALE_MIN_NV as f64 {
-                "the scale below 1 mV/div"
-            } else {
-                "the scale off the 1 MOhm grid"
-            },
-        );
-        set_scale(k, nv);
-        nv
-    });
+    let display = k.connector_scale();
+    let scale = covering_gain(display);
+    if pin(display < display_scale(ff::SCALE_MIN_NV), "the scale below 1 mV/div")
+        || pin(display > display_scale(ff::SCALE_MAX_NV), "the scale above 10 V/div")
+    {
+        set_scale(k, scale);
+    }
+    if !k.on {
+        return None;
+    }
     let supported = Selection::band(true, k.bw);
     if pin(k.bw != supported, "the bandwidth limit (20 MHz only)") {
         k.bw = supported;
@@ -1404,8 +1414,7 @@ mod tests {
     }
 
     // Break it catches: a setting the own start does not cover left at the screen's value, one put back but not named,
-    // a covered one (a scale of the grid, the probe ratio, AC, GND, the 20 MHz limit, the sweep) put back, a scale off
-    // the grid or below 1 mV/div kept, 50 Ohm or another bandwidth limit kept.
+    // a covered fine scale changed, or a scale below 1 mV/div, 50 Ohm or another bandwidth limit kept.
     #[test]
     fn the_own_target_holds_what_the_start_does_not_cover_and_names_it() {
         let mut m = Model::default();
@@ -1433,9 +1442,9 @@ mod tests {
         assert_eq!(own_target(&mut m, None), ["the scale below 1 mV/div"]);
         assert_eq!(m.ch[3].connector_scale(), 1e-3);
         (m.ch[3].vscale, m.ch[3].vfine) = (at(0.05), 1.013);
-        assert_eq!(own_target(&mut m, None), ["the scale off the 1 MOhm grid"]);
-        let v = crate::model::VSCALES[m.ch[3].vscale] as f64 * m.ch[3].vfine;
-        assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(51_000_000), "the first key above 50.65 mV/div");
+        assert!(own_target(&mut m, None).is_empty());
+        assert_eq!(m.ch[3].connector_scale(), 0.05065);
+        assert_eq!(Mho.want(&m).chans[0].scale, 0.051);
         m.ch[1].on = true;
         m.mdepth = crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap();
         m.tscale = crate::model::tscales().iter().position(|&t| t == 1e-6).unwrap();
@@ -1794,10 +1803,29 @@ mod tests {
     #[test]
     fn every_scale_of_the_grid_is_a_screen_scale() {
         let mut k = Model::default().ch[3].clone();
-        for nv in oos_hal::mho::board::scale_ladder() {
+        k.on = true;
+        let rows = oos_hal::mho::board::scale_ladder();
+        for (i, &nv) in rows.iter().enumerate() {
             set_scale(&mut k, nv);
-            let v = crate::model::VSCALES[k.vscale] as f64 * k.vfine;
-            assert_eq!(oos_hal::mho::first_frame::grid_key(v), Some(nv));
+            let key = (nv as f64 / 1e9) as f32;
+            assert_eq!(k.connector_scale(), key);
+            let next = rows.get(i + 1).copied().unwrap_or(nv);
+            for (v, gain) in [(key.next_down(), nv), (key, nv), (key.next_up(), next)] {
+                k.set_connector_scale(v);
+                assert_eq!(k.connector_scale(), v);
+                assert_eq!(covering_gain(k.connector_scale()), gain);
+                let mut holds = Vec::new();
+                let mut pin = |changed, reason| {
+                    if changed {
+                        holds.push(reason);
+                    }
+                    changed
+                };
+                let (_, actual, _) = resolve_vertical(&mut k, None, false, 0., &mut pin).unwrap();
+                assert_eq!(actual, gain);
+                assert_eq!(k.connector_scale(), v.clamp(0.001, 10.));
+                assert_eq!(holds.is_empty(), (0.001..=10.).contains(&v));
+            }
         }
     }
 

@@ -5,7 +5,7 @@
 //! a channel, the time base and its position, the trigger level) opens a picker of keys: the digits, the point, the
 //! sign, and a key for each prefix of the row's unit (`nV` ... `kV`, `ns` ... `ks`), which ends the entry and sets the
 //! row. The value is taken as SCPI takes it (`:CHANnel<n>:SCALe`, `:TIMebase:SCALe`, ...): onto the nearest step of a
-//! ladder, the fine scale onto its calibrated row.
+//! ladder, or on the MHO900 own path at the entered fine scale.
 
 use super::*;
 
@@ -144,13 +144,14 @@ impl Ui {
             return;
         }
         use super::requests::Field;
+        let tip = v;
         let v = v as f32;
         match it {
             Item::ChScale(c) => {
                 if v <= 0.0 {
                     return self.toast("The scale must be above 0");
                 }
-                self.set_vertical_scale(c, v);
+                self.set_vertical_scale(c, tip);
             }
             Item::ChOffset(c) => {
                 if !v.is_finite() {
@@ -221,6 +222,37 @@ mod tests {
         u.open_numpad(it);
         assert!(u.menu == MenuId::Pick && u.pick.is_some_and(|p| p.it == Item::NumEntry));
         u
+    }
+
+    #[test]
+    #[cfg(oos_board = "mho")]
+    fn the_pad_uses_the_final_gain_in_either_order_and_demo_keeps_its_rows() {
+        let mut demo = crate::ui::testkit::demo_ui();
+        demo.m.fine_v = true;
+        demo.m.ch[0].probe = 1.;
+        demo.numpad_set(Item::ChScale(0), 0.05065);
+        assert!((demo.m.ch[0].connector_scale() - 0.051).abs() < 1e-8);
+        for c in 0..NCH {
+            for reverse in [false, true] {
+                let (mut ui, shared, ..) = crate::ui::mho_band_tests::screen(c);
+                ui.m.fine_v = true;
+                ui.numpad_set(Item::ChScale(c), 0.05);
+                ui.step(0.02);
+                let mut edits = [(Item::ChScale(c), 0.0655), (Item::ChOffset(c), 5.)];
+                if reverse {
+                    edits.reverse();
+                }
+                for (row, value) in edits {
+                    ui.numpad_set(row, value);
+                    ui.step(0.02);
+                }
+                let k = &ui.m.ch[c];
+                assert_eq!((k.connector_scale(), k.offset), (0.0655, 5.));
+                let want = shared.lock().unwrap().want.clone().unwrap();
+                assert_eq!((want.chans[0].scale, want.chans[0].vertical.offset), (0.066, 5.));
+                assert!(want.high_rate);
+            }
+        }
     }
 
     #[test]
