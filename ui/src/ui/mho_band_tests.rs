@@ -220,6 +220,105 @@ fn held_fine_scale_survives_the_slot() {
 }
 
 #[test]
+fn grouped_slot_keeps_the_live_comparator_and_single() {
+    grouped_slot(false);
+}
+
+#[test]
+fn grouped_slot_answers_the_effective_source_before_the_step() {
+    grouped_slot(true);
+}
+
+fn grouped_slot(query: bool) {
+    let dir = std::env::temp_dir().join(format!("oos-group-slot-{}-{query}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for mask in (1u32..16).filter(|m| matches!(m.count_ones(), 2 | 3)) {
+        for c in (0..4).filter(|i| mask & (1 << i) != 0) {
+            let other = mask.trailing_ones() as usize;
+            let (mut ui, shared, mut scpi, cv) = screen(c);
+            ui.files.dir = dir.clone();
+            crate::board::mho::test_own_hold(mask, c);
+            ui.step(0.02);
+            let n = c + 1;
+            let set = format!(
+                ":CHAN{n}:PROB 1;:CHAN{n}:SCAL 1;:CHAN{n}:OFFS 0;:TRIG:EDGE:LEV 0.05;\
+                 :TRIG:SOUR CHAN{};:TRIG:EDGE:LEV 0.15;:SINGLE",
+                other + 1
+            );
+            scpi.exec_line(&mut ui, &cv, &set);
+            ui.step(0.02);
+            assert_eq!((ui.m.trig_src, ui.m.trig_level), (c, 0.05));
+            let mut fence = Program::new("*OPC?");
+            assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            let receipt = ui.scpi_operations();
+            let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision);
+            ui.activate(Item::StoreSaveSetup);
+            if query {
+                // The live comparator can change independently of the slot.
+                scpi.exec_line(&mut ui, &cv, &format!(":TRIG:SOUR CHAN{n};:TRIG:EDGE:LEV 0.1"));
+            }
+            ui.recall_setup();
+            let get = ":SYST:GET? trig_src;:SYST:GET? trig_level";
+            assert_eq!(scpi.exec_line(&mut ui, &cv, get), format!("{other};0.15").as_bytes());
+            if query {
+                let q = ":TRIG:SOUR?;:TRIG:EDGE:SOUR?;:TRIG:PULS:SOUR?;:TRIG:EDGE:LEV?;:TRIG:PULS:LEV?";
+                let expected = format!("CHAN{n};CHAN{n};CHAN{n};1.000000E-01;1.000000E-01");
+                assert_eq!(scpi.exec_line(&mut ui, &cv, q), expected.as_bytes());
+                continue;
+            }
+            assert_eq!(scpi.exec_line(&mut ui, &cv, ":TRIG:SOUR?"), format!("CHAN{n}").as_bytes());
+            ui.step(0.02);
+            assert_eq!((ui.m.trig_src, ui.m.trig_level), (c, 0.05));
+            assert_eq!(receipt.state(&ui), OperationState::Pending);
+            assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            assert_eq!(stamp, (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision));
+            let active = (0..4).find(|&i| i != c && mask & (1 << i) != 0).unwrap();
+            scpi.exec_line(&mut ui, &cv, &format!(":TRIG:SOUR CHAN{}", active + 1));
+            assert_eq!(receipt.state(&ui), OperationState::Cancelled);
+            ui.step(0.02);
+            let changed = ui.scpi_operations();
+            assert_eq!(changed.state(&ui), OperationState::Pending);
+            ui.recall_setup();
+            assert_eq!(changed.state(&ui), OperationState::Cancelled);
+            assert_eq!((ui.m.trig_src, ui.m.trig_level), (c, 0.05));
+            crate::board::mho::test_own_hold(mask | (1 << other), c);
+            ui.step(0.02);
+            assert_eq!((ui.m.trig_src, ui.m.trig_level), (other, 0.15));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn setup_recall_of_held_volts_keeps_the_waiting_single_until_release() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    let dir = std::env::temp_dir().join(format!("oos-held-slot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ui.files.dir = dir.clone();
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS 0;:TRIG:EDGE:LEV 3;:SINGLE");
+    ui.step(0.02);
+    let mut fence = Program::new("*OPC?");
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    let receipt = ui.scpi_operations();
+    let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision);
+    ui.results.rows.push(Default::default());
+    ui.activate(Item::StoreSaveSetup);
+    scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 4");
+    ui.recall_setup();
+    ui.step(0.02);
+    assert_eq!((ui.requested().trig_level, ui.m.trig_level), (3., 0.225));
+    assert_eq!(receipt.state(&ui), OperationState::Pending);
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    assert_eq!(stamp, (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision));
+    assert_eq!(ui.results.rows.len(), 1);
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 1");
+    assert_eq!(scpi.poll_program(&mut ui, &cv, &mut fence), Some(Vec::new()));
+    assert!(ui.results.rows.is_empty());
+    assert_eq!(ui.m.trig_level, 3.);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn setup_slot_keeps_precise_requests_and_leaves_stop_in_force() {
     let (mut ui, shared, mut scpi, cv) = screen(0);
     let dir = std::env::temp_dir().join(format!("oos-request-slot-{}", std::process::id()));

@@ -192,7 +192,13 @@ impl Ui {
                 if self.record_mode() {
                     self.leave_session();
                 }
+                #[cfg(oos_board = "mho")]
+                let previous = self.own_holdoff_active().then(|| self.requested());
                 let (mut m, bad) = self.live_setup(&text);
+                #[cfg(oos_board = "mho")]
+                if let Some(old) = previous {
+                    Self::keep_grouped_level(&mut m, &old);
+                }
                 for e in &bad {
                     eprintln!("oos-ui: recall {}: left out: {}", p.display(), e);
                 }
@@ -204,22 +210,11 @@ impl Ui {
                     self.mask_sw.forget();
                 }
                 m.keep_session(&self.m);
-                self.m = m;
-                // a set-up written by hand or by an older build may have the two levels the wrong way round
-                self.m.order_trigger_levels();
-                // what Bus switched on belongs to the set-up before: leaving Bus leaves the recalled one as it is
-                self.bus_auto = None;
-                self.math.state.borrow_mut().forget_fit();
-                self.math.family = if self.m.math == MathOp::Off { MathFamily::Arith } else { self.m.math.family() };
-                self.sync_full();
-                if self.mask_sw.mask.is_none() {
-                    self.m.mask_on = false;
+                self.request_edit(|ui| ui.install_setup(m));
+                #[cfg(oos_board = "mho")]
+                if self.own_holdoff_active() && crate::board::mho::own_seeded() {
+                    self.hold_to_board();
                 }
-                self.build_mask();
-                self.clamp_zoom();
-                self.relayout();
-                self.dirty_map = true;
-                self.clear_measurement_statistics();
                 match bad.first() {
                     None => self.toast(&format!("Recalled {}", crate::store::file_name(&p))),
                     Some(e) => self.toast(&format!(
@@ -233,5 +228,43 @@ impl Ui {
             }
             Err(e) => self.toast(&format!("Recall failed: {}", e)),
         }
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn keep_grouped_level(m: &mut Model, old: &Model) {
+        use crate::board::mho::{selection::Start, Selection};
+        let Some(start) = Start::current().filter(|s| s.shape.lanes() > 1) else { return };
+        let source = (m.trig_ref.is_none() && m.trig_la.is_none()).then_some(m.trig_src);
+        let selected = Selection::resolve(start.shape, source, m.trig_type, m.trig_when);
+        if source != Some(selected.source) {
+            m.keep_fallback_level(selected.source, old);
+        }
+    }
+
+    fn install_setup(&mut self, m: Model) {
+        self.m = m;
+        // a set-up written by hand or by an older build may have the two levels the wrong way round
+        self.m.order_trigger_levels();
+        // what Bus switched on belongs to the set-up before: leaving Bus leaves the recalled one as it is
+        self.bus_auto = None;
+        self.math.state.borrow_mut().forget_fit();
+        self.math.family = if self.m.math == MathOp::Off { MathFamily::Arith } else { self.m.math.family() };
+        self.sync_full();
+        if self.mask_sw.mask.is_none() {
+            self.m.mask_on = false;
+        }
+        self.build_mask();
+        self.clamp_zoom();
+        self.relayout();
+        self.dirty_map = true;
+        // The reader already recorded exactly the accepted fields. Compare
+        // the whole edit without turning absent fields into explicit writes.
+        #[cfg(oos_board = "mho")]
+        if let Some(edit) = &mut self.ops.edit {
+            edit.written = true;
+            self.settings_changed();
+            return;
+        }
+        self.clear_measurement_statistics();
     }
 }

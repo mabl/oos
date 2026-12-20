@@ -663,6 +663,7 @@ fn pulse_conditions_are_dormant_on_edge_and_held_only_on_pulse() {
                 assert_eq!(q(&mut s, ":TRIG:PULS:WHEN?;:SYST:ERR?"), "GRE;0,\"No error\"");
                 assert_eq!(s.ui.requested().trig_when, condition);
                 assert_eq!(s.ui.m.trig_coupling(), TrigCoup::Dc);
+                assert_eq!(q(&mut s, ":SYST:GET? trig_coup;:TRIG:COUP?"), "Ac;DC");
                 s.ui.step(0.02);
                 let want = lock(&out).want.clone().unwrap();
                 assert_eq!(want.trig.filter.coupling, ff::EdgeCoupling::Dc);
@@ -670,6 +671,7 @@ fn pulse_conditions_are_dormant_on_edge_and_held_only_on_pulse() {
                 q(&mut s, ":TRIG:MODE EDGE");
                 assert_eq!(s.ui.m.trig_when, condition);
                 assert_eq!(s.ui.m.trig_coupling(), TrigCoup::Ac);
+                assert_eq!(q(&mut s, ":SYST:GET? trig_coup;:TRIG:COUP?"), "Ac;AC");
                 q(&mut s, ":SYST:SET trig_when=Lt");
             }
         }

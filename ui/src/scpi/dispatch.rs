@@ -1015,7 +1015,14 @@ impl Scpi {
             // the trigger values of the settings table (settings/trigger.rs)
             if let Some(row) = crate::settings::command(&crate::settings::trigger::SLICES, &nodes[1..]) {
                 if query {
-                    return Some(t(&row.query(m, 0)));
+                    #[cfg(oos_board = "mho")]
+                    if row.key == "trig_coup"
+                        && ui.own_holdoff_active()
+                        && ui.capture_value(Model::trig_coupling) == TrigCoup::Dc
+                    {
+                        return Some(t("DC"));
+                    }
+                    return Some(t(&row.query(&ui.m, 0)));
                 }
                 if !row.take(m, 0, arg) {
                     return self.refused(arg);

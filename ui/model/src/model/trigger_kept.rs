@@ -57,6 +57,17 @@ impl Model {
         self.trig_kept.levels.get(channel).copied().flatten()
     }
 
+    /// A recalled source outside the running layout still needs the live
+    /// comparator's own level. Carry only that input across the recall.
+    pub fn keep_fallback_level(&mut self, channel: usize, previous: &Model) {
+        self.trig_kept.levels[channel] = if previous.trigger_wave() == WaveId::Ch(channel) && previous.trig_la.is_none()
+        {
+            Some(previous.trig_level)
+        } else {
+            previous.kept_trigger_level(channel)
+        };
+    }
+
     /// Which levels a primary source change will restore. A first visit inherits the
     /// current level and does not supply a missing setup field.
     pub fn restored_levels(&self, source: WaveId) -> (bool, bool) {
