@@ -395,10 +395,23 @@ channel set and edge source. The screen publishes them beside the setup in
 `/tmp/oos-mho-selection`, with the SHA-256 of the setup it read, whenever it restores or saves the
 setup, and at boot before it starts. The start takes them only for the setup as it then is.
 `oos-mho-live` starts with the selection its `--check` took (the line `SELECTION: LIST SOURCE`).
-Each of these is refused, never replaced by another selection: a source that is off or not analog,
-an input's `on`, the source or a non-analog source line the setup does not give validly, an
-input the model does not have (CH3 or CH4 on a 2-channel model), and a selection not yet
-published or published for another setup. Under the stock system a source that is off still
+If the source is off or non-analog, no inputs are on or the model lacks a requested input, OOS
+can use the complete input list and initial source from a successful hand-over. The startup
+writer starts each file with a `# MHO started` comment and a checksum over the hand-over and
+setup. The comment says `none` when there is no hand-over. A screen without an owner keeps
+the checked hand-over through subsequent saves. A successful new start replaces it.
+The requested selection still takes precedence if it fits.
+Saving never restarts acquisition. An older setup without the comment needs a valid selection
+of its own at cold boot. After a manual start the screen can use that start's selection.
+
+The start refuses an incomplete or malformed selection, duplicate selection keys, a damaged
+hand-over comment, a fallback that does not fit the model and a missing or stale publication.
+The setup must state `trig_src` and `chN.on` for every fitted input. An empty file is refused.
+At cold boot `rcS` checks the data mount and `oos-ui --restore-mho-setup` checks the card
+file before replacing the RAM copy atomically. A failed mount or restore blocks automatic
+saves and implicit starts for the boot. See `/tmp/oos-data.log`. Only an absent file on the
+mounted card gives the first-boot default. Host tests only.
+Under the stock system a source that is off still
 triggers: upstream's `oos-mho` branch records this as seen on an MHO934 (commit 2bc3131e of
 2026-12-15, issue #1185, in its docs/protocols/mho-acquisition.md); OOS's own start does not
 take such a source. Other setup lines that this build cannot take do not matter here. No stock

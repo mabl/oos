@@ -219,6 +219,10 @@ pub(crate) struct Startup {
 /// `cut` is set: the card is being closed. A write already begun cannot be stopped; it replaces the file in one step
 /// (`write_atomic`), so the card keeps the old setup or the new one.
 fn setup_write(card: Option<&Path>, temporary: &Path, text: String, cut: &AtomicBool) -> Saved {
+    #[cfg(oos_board = "mho")]
+    if oos_hal::mho::start_inputs::restore_failed(temporary) {
+        return Err(std::io::Error::other("startup setup not written after a failed restore"));
+    }
     if cut.load(Ordering::SeqCst) {
         eprintln!("oos-ui: startup setup not written: the card is closing");
         return Err(std::io::Error::other("startup setup not written: the card is closing"));

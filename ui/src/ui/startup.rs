@@ -19,6 +19,8 @@ const STALL_S: f64 = 60.0;
 /// (System > About).
 #[derive(Default)]
 pub(super) struct StartUp {
+    #[cfg(all(oos_board = "mho", any(target_os = "linux", test)))]
+    pub restored: Option<oos_hal::mho::first_frame::AcquisitionShape>,
     pub screen: Option<StartScreen>,
     pub last: Option<View>,
 }

@@ -138,6 +138,15 @@ fn main() {
             p.faults.push(e);
         }
     }
+    #[cfg(all(target_os = "linux", oos_board = "mho"))]
+    if args.get(1).is_some_and(|a| a == "--restore-mho-setup") {
+        oos_hal::model::init(p);
+        if let Err(e) = ui::startup_store::selection::restore_card("/oos/oos-ui.setup".as_ref(), SETUP_FILE.as_ref()) {
+            eprintln!("oos-ui: could not restore the startup setup: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // the saved setup's selection for the own start (rcS, before oos-ui runs), on the inputs of this model
     #[cfg(all(target_os = "linux", oos_board = "mho"))]
     if args.get(1).is_some_and(|a| a == "--publish-mho-start-inputs") {
@@ -759,18 +768,24 @@ fn restore_settings(ui: &mut Ui, safe: bool) {
 
 #[cfg(target_os = "linux")]
 fn restore_setup(ui: &mut Ui) {
+    restore_setup_at(ui, std::path::Path::new(SETUP_FILE));
+}
+
+#[cfg(target_os = "linux")]
+fn restore_setup_at(ui: &mut Ui, setup_path: &std::path::Path) {
     // settings survive a restart of oos-ui within one boot (rcS restarts it on the hardware after the cold boot)
-    let setup_path = std::path::Path::new(SETUP_FILE);
     match std::fs::read_to_string(setup_path) {
         Ok(t) => {
             // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
+            #[cfg(oos_board = "mho")]
+            ui.restore_start_selection(&t);
             let (m, bad) = ui.live_setup(&t);
             for e in &bad {
                 eprintln!("oos-ui: {}: left out: {}", SETUP_FILE, e);
             }
             ui.m = m;
             ui.sync_full();
-            eprintln!("oos-ui: settings restored from {}", SETUP_FILE);
+            eprintln!("oos-ui: settings restored from {}", setup_path.display());
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => eprintln!("oos-ui: {}: {}", SETUP_FILE, e),
@@ -1687,7 +1702,7 @@ impl Device {
     }
 
     fn flush_setup(&mut self) {
-        self.startup_store.flush(store::setup_text(self.ui.setup_model()));
+        self.startup_store.flush(startup_text(&self.ui));
     }
 
     /// The acquisition released before the panel's MCU powers off or restarts, waited for at most `retirement::WAIT`
@@ -1735,7 +1750,7 @@ impl Device {
             ..
         } = self;
         let retirement = retirement.filter(retirement::Retirement::started).or_else(|| retire_acquisition(&ui));
-        let text = store::setup_text(ui.setup_model());
+        let text = startup_text(&ui);
         let report = shutdown::close(
             &shutdown::DEVICE,
             // the writer is dropped with its flush, so a writer that has nothing left to do is not waited for
@@ -1780,7 +1795,15 @@ impl shutdown::Display for drm::Display {
 
 #[cfg(any(target_os = "linux", test))]
 fn observe_setup(startup: &mut ui::startup_store::Startup, ui: &Ui, now: std::time::Duration) {
-    startup.observe(store::setup_text(ui.setup_model()), now, ui.start_up_succeeded());
+    startup.observe(startup_text(ui), now, ui.start_up_succeeded());
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn startup_text(ui: &Ui) -> String {
+    #[cfg(oos_board = "mho")]
+    return ui.mho_startup_text();
+    #[cfg(not(oos_board = "mho"))]
+    store::setup_text(ui.setup_model())
 }
 
 /// The monitor's buffers as GPU targets from `base` on; false when one could not be taken.
@@ -1900,6 +1923,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(oos_board = "mho", target_os = "linux"))]
+    fn an_ownerless_flush_keeps_the_checked_hand_over_until_a_new_start() {
+        use oos_hal::mho::start_inputs;
+        use ui::startup_store::{selection, Startup};
+        let d = std::env::temp_dir().join(format!("oos-ownerless-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("oos-ui.setup");
+        let mut screen = ui::testkit::demo_ui();
+        let m = model::Model { trig_src: 1, ..Default::default() };
+        let first = start_inputs::explicit("2,4", Some(start_inputs::channel("4").unwrap())).unwrap();
+        let text = selection::startup_text(&m, 4, Some(first));
+        std::fs::write(&path, &text).unwrap();
+        selection::publish(&path, || Ok(())).unwrap();
+        assert_eq!(start_inputs::read_at(&path), Ok(first));
+        restore_setup_at(&mut screen, &path);
+        Startup::spawn(path.clone(), None).flush(startup_text(&screen));
+        selection::publish(&path, || Ok(())).unwrap();
+        assert_eq!(start_inputs::read_at(&path), Ok(first));
+        std::fs::write(&path, text.replace("2,4 4", "2,4 2")).unwrap();
+        let mut damaged = ui::testkit::demo_ui();
+        restore_setup_at(&mut damaged, &path);
+        assert_eq!(selection::of_setup(startup_text(&damaged).as_bytes(), 4), None);
+        board::mho::test_own_hold(5, 2);
+        Startup::spawn(path.clone(), None).flush(startup_text(&screen));
+        assert_eq!(start_inputs::read_at(&path).map(start_inputs::text), Ok("1,3 3\n".into()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn automatic_saving_without_a_startup_screen_is_admitted() {
         let dir = std::env::temp_dir().join(format!("oos-device-no-startup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1911,7 +1963,7 @@ mod tests {
         assert!(!startup.pending());
         observe_setup(&mut startup, &ui, std::time::Duration::from_secs(10));
         assert!(startup.pending());
-        let expected = store::setup_text(ui.setup_model());
+        let expected = startup_text(&ui);
         startup.flush(expected.clone());
         assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1944,7 +1996,7 @@ mod tests {
         let mut ui = ui::testkit::demo_ui();
         ui.start_up_begin(None);
         ui.start_up_update(&oos_hal::bootstatus::line(1.0, "end", "", ""), 1.0);
-        std::fs::write(&path, store::setup_text(ui.setup_model())).unwrap();
+        std::fs::write(&path, startup_text(&ui)).unwrap();
         let mut startup = ui::startup_store::Startup::spawn(path.clone(), None);
         // A write would fail: successful completion must mean no publication was submitted.
         std::fs::remove_file(&path).unwrap();
@@ -1974,7 +2026,7 @@ mod tests {
         let ram = dir.join("ram");
         let card = dir.join("card");
         let ui = ui::testkit::demo_ui();
-        let expected = store::setup_text(ui.setup_model());
+        let expected = startup_text(&ui);
         std::fs::write(&ram, "previous working setup").unwrap();
         let mut startup = ui::startup_store::Startup::spawn(ram.clone(), Some(card.clone()));
         observe_setup(&mut startup, &ui, std::time::Duration::ZERO);

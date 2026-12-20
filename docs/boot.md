@@ -318,6 +318,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 3. Network in the background (`udhcpc -t 5` would block the start-up up to 15 s without a DHCP answer), SSH when
    switched on (password or key, [network.md](network.md) 7), the network over the rear USB port when switched on
    (`oos-gadget`, [usb-device.md](usb-device.md)), banner, `/oos`, touch and beeper modules.
+   On MHO900, a failed [startup setup restore](mho.md#ooss-own-start-opt-in)
+   leaves `/tmp/oos-ui.setup.failed` in place and skips the automatic acquisition start.
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
    `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals, and
    no restart between the start-up screen and the hardware. rcS starts it through `/bin/oos-ui-loop`, which starts

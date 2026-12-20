@@ -14,10 +14,12 @@ oneshot=$?
 #     an update becomes untracked), then count this start of an image on trial right here, so that a hang in anything
 #     below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
+data_ready=yes
 if /bin/oos-mount-data > /tmp/oos-data.log 2>&1; then
 	grep -q '^oos-mount-data: repaired after a cut' /tmp/oos-data.log &&
 		st warn "Data storage" "Repaired after a power cut. See /oos/oos-data-repair.log"
 else
+	data_ready=no
 	st warn "Data storage" "Mount failed. See /tmp/oos-data.log"
 fi
 # An install start ends rcS before oos-ui and the network: what to do next, for the panel's console (oos-console in
@@ -171,7 +173,20 @@ ip link set eth0 up 2>/dev/null
 # 4) banner on the panel and the serial console
 /bin/oos-info | tee /dev/tty1 > /dev/kmsg
 # 4b) what the data partition (0b) keeps for the screen
-[ -e /oos/oos-ui.setup ] && cp /oos/oos-ui.setup /tmp/oos-ui.setup
+setup_ready=no
+if [ -x /bin/oos-mho-live ]; then
+	# Keep implicit starts and automatic saves closed until the complete setup is in RAM
+	# or the mounted card is known to have no setup.
+	if touch /tmp/oos-ui.setup.failed && [ "$data_ready" = yes ] &&
+		/bin/oos-ui --restore-mho-setup >> /tmp/oos-data.log 2>&1 &&
+		rm /tmp/oos-ui.setup.failed; then
+		setup_ready=yes
+	else
+		st warn "Setup" "Restore failed. Acquisition stays off. See /tmp/oos-data.log"
+	fi
+elif [ -e /oos/oos-ui.setup ]; then
+	cp /oos/oos-ui.setup /tmp/oos-ui.setup
+fi
 [ -e /oos/splash.ppm ] && cp /oos/splash.ppm /tmp/oos-splash.ppm
 # 5) the scope screen oos-ui (the board's drivers first); log in /tmp/oos-ui.log, control FIFO /tmp/oos-ui.ctl
 /bin/oos-board drivers
@@ -210,7 +225,7 @@ else
 	# Bluetooth, the start-up watcher) need not wait for its time-out
 	st end "" ""
 	# MHO owns a separate, opt-in start. Its initial UI arguments and saved analog selection are ready now.
-	if [ -x /bin/oos-mho-live ] && /bin/oos-board live-at-boot; then
+	if [ "$setup_ready" = yes ] && [ -x /bin/oos-mho-live ] && /bin/oos-board live-at-boot; then
 		(setsid sh -c '/bin/oos-mho-live --boot > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 	fi
 fi

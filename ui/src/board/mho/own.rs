@@ -49,7 +49,7 @@ use crate::model::Model;
 use oos_hal::mho::first_frame::{self as ff, Sweep};
 use oos_hal::mho::handover;
 use oos_hal::mho::tpu::Slope;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 mod average_single;
@@ -59,8 +59,8 @@ mod overload;
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_UNCORRECTED: AtomicBool = AtomicBool::new(false);
-pub(super) static START_SOURCE: AtomicUsize = AtomicUsize::new(0);
-pub(super) static MASK: AtomicUsize = AtomicUsize::new(1);
+/// Published together only after a successful hand-over. The last setup flush can follow retirement.
+pub(super) static STARTED: Mutex<Option<ff::AcquisitionShape>> = Mutex::new(None);
 /// The start's setting (`Start`), for the screen to start from (`seed`), and whether it has: from then on
 /// `Want::own_seeded` lets the thread take the screen's.
 pub(super) static START: Mutex<Option<Start>> = Mutex::new(None);
@@ -1526,7 +1526,6 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         Ok(a) => a,
         Err(e) => return refused(&mut session, &format!("the front ends' bus: {}", e)),
     };
-    let channel = state.scope.channel().index();
     let mut io = OwnIo {
         shape: state.scope.shape,
         bar,
@@ -1584,9 +1583,6 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         level_nv: s.level_nv,
         horizontal: own.view.h,
     });
-    START_SOURCE.store(channel, Ordering::Relaxed);
-    MASK.store(state.scope.mask() as usize, Ordering::Relaxed);
-    // Publish the hand-over channel before hold_to pins the screen's settings to it.
     STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     let observer = overload::Observer::start();
@@ -1594,6 +1590,7 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         observer.end();
         return release(&mut own.session, &mut io, out, result, mark_released);
     }
+    *lock(&STARTED) = Some(state.scope.shape);
     ACTIVE.store(true, Ordering::Release);
     status(own.status());
     let mut watch = zone_watch();

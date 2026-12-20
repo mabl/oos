@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 /// The selection record of the saved setup, in RAM.
 pub const PATH: &str = "/tmp/oos-mho-selection";
 pub const SAVED_SETUP: &str = "/tmp/oos-ui.setup";
+/// rcS removes this guard only after checking the card and completing the restore.
+pub fn restore_failed(setup: &Path) -> bool {
+    setup.with_file_name("oos-ui.setup.failed").try_exists().unwrap_or(true)
+}
 pub const FALLBACK: AcquisitionShape = AcquisitionShape::Single(AnalogChannel::Ch1);
 /// The record's name next to the setup, and the writers' lock beside it.
 const RECORD: &str = "oos-mho-selection";
@@ -100,6 +104,9 @@ pub fn read() -> Result<AcquisitionShape, String> {
 /// record is of exactly these bytes. A setup or record that cannot be read, a malformed record, one of other bytes
 /// (stale) or none at all (not published yet), and a setup without a selection the start takes are refused.
 pub fn read_at(setup: &Path) -> Result<AcquisitionShape, String> {
+    if restore_failed(setup) {
+        return Err("startup setup restore failed; check the data partition".into());
+    }
     let bytes = match std::fs::read(setup) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FALLBACK),
@@ -167,6 +174,20 @@ mod tests {
 
     fn save(setup: &Path, text: &str) -> std::io::Result<()> {
         publish(setup, || std::fs::write(setup, text), derive)
+    }
+
+    #[test]
+    fn a_failed_restore_never_uses_the_first_boot_default_or_a_stale_setup() {
+        let d = dir("restore");
+        let path = d.join("oos-ui.setup");
+        let guard = d.join("oos-ui.setup.failed");
+        std::fs::write(&guard, "").unwrap();
+        assert!(read_at(&path).is_err());
+        save(&path, "2").unwrap();
+        assert!(read_at(&path).is_err());
+        std::fs::remove_file(guard).unwrap();
+        assert_eq!(read_at(&path).map(text), Ok("2 2\n".into()));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

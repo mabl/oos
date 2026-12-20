@@ -510,20 +510,23 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
 
 /// The layout the own start acquires and its first source; None where no own path acquires.
 fn own_started() -> Option<(oos_hal::mho::first_frame::AcquisitionShape, usize)> {
-    let test = test_own_hold_get();
-    if !own_active() && test.is_none() {
+    if !own_active() && test_own_hold_get().is_none() {
         return None;
     }
+    let shape = started_layout()?;
+    Some((shape, shape.trigger().index()))
+}
+
+/// The hand-over's layout and initial comparator, also for the next boot after the owner ends.
+pub(crate) fn started_layout() -> Option<oos_hal::mho::first_frame::AcquisitionShape> {
+    if let Some((mask, source)) = test_own_hold_get() {
+        use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel};
+        return AcquisitionShape::from_mask(mask, AnalogChannel::from_index(source).ok()?).ok();
+    }
     #[cfg(target_os = "linux")]
-    let channel = own::START_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+    return *crate::board::lock(&own::STARTED);
     #[cfg(not(target_os = "linux"))]
-    let channel = 0;
-    #[cfg(target_os = "linux")]
-    let mask = own::MASK.load(std::sync::atomic::Ordering::Relaxed) as u32;
-    #[cfg(not(target_os = "linux"))]
-    let mask = 1;
-    let (mask, channel) = test.unwrap_or((mask, channel));
-    Some((own_shape(mask, channel), channel))
+    None
 }
 
 /// What the own path takes for a request it has no record of yet (`own_preview`): the record's rate in Sa/s and depth,

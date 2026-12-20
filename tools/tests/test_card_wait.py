@@ -10,6 +10,40 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CardWait(unittest.TestCase):
+    def test_failed_setup_restore_blocks_the_implicit_boot_start(self):
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        restore = source[source.index("# 4b)"):source.index("# 5)")]
+        boot = source[source.index("# MHO owns"):source.index("\nfi", source.index("# MHO owns"))]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "oos-ui.setup").mkdir()
+            (root / "ram").mkdir()
+            script = (restore + boot).replace("/tmp/", "./ram/").replace("/oos/", "./")
+            script = script.replace("/bin/oos-mho-live", "./live").replace("/bin/oos-board", "true")
+            script = script.replace("/bin/oos-ui", "./restore")
+            # Run the stand-in synchronously: rcS normally detaches it inside a subshell.
+            script = script.replace("(setsid sh -c", "(sh -c").replace("2>&1 &)", "2>&1)")
+            (root / "live").write_text("#!/bin/sh\necho started\n")
+            (root / "restore").write_text('#!/bin/sh\n[ "$1" = --restore-mho-setup ] && [ ! -d oos-ui.setup ]\n')
+            for name in ("live", "restore"):
+                (root / name).chmod(0o755)
+
+            def run(mounted):
+                subprocess.run(["sh", "-c", f"data_ready={mounted}\nst() {{ :; }}\n" + script],
+                               cwd=root, check=True)
+
+            run("yes")
+            self.assertTrue((root / "ram/oos-ui.setup.failed").exists())
+            self.assertFalse((root / "ram/oos-ui.setup").exists())
+            self.assertFalse((root / "ram/oos-mho-live.log").exists())
+            (root / "oos-ui.setup").rmdir()
+            run("no")
+            self.assertTrue((root / "ram/oos-ui.setup.failed").exists())
+            self.assertFalse((root / "ram/oos-mho-live.log").exists())
+            run("yes")
+            self.assertFalse((root / "ram/oos-ui.setup.failed").exists())
+            self.assertEqual((root / "ram/oos-mho-live.log").read_text(), "started\n")
+
     def test_both_startup_paths_wait_for_late_nodes_and_stop_when_absent(self):
         for name in ("oos-oneshot", "oos-mount-data"):
             for appears in (True, False):

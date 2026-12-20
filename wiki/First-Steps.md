@@ -195,6 +195,10 @@ The keys stand in for the front panel: Space Run/Stop, S Single, A Auto, C Clear
 
 ## Saving
 
+On the MHO900, saving a setup leaves acquisition running on its current inputs. At the next own start,
+OOS uses the saved inputs and trigger source when possible. For example, if the saved source is off,
+OOS can use the inputs and source it started with. A broken selection stops the start.
+
 Setups are kept on OOS's own persistent area `/oos` and survive a power cycle; `/oos` holds 16 MiB for calibration and
 settings. Screenshots and CSV files go to a USB stick in the front port (FAT32, exFAT or ext4), into the folder `OOS`,
 and the stick can be pulled whenever nothing is being saved. Without a stick they go to `/tmp/oos`, which is in RAM and

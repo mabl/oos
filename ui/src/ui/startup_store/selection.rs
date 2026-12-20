@@ -3,14 +3,29 @@
 
 //! The own start's selection of a saved setup (`oos_hal::mho::start_inputs`): the analog inputs it has on and its
 //! edge source, as the screen restores them, published next to the setup whenever the setup is written or restored.
-//! Only a selection the setup states validly is taken: a line of an input's `on`, of the source or of a non-analog
-//! source that the file could not give, a non-analog source, a source that is off, or an input the model does not
-//! have give none (the start refuses then), never another selection than the one saved.
+//! A well-formed request the start cannot take may use the complete hand-over selection (ADR 9002).
+//! A broken selection line still refuses the start.
 
 use crate::model::Model;
 use oos_hal::mho::first_frame::{AcquisitionShape, AnalogChannel};
 use oos_hal::mho::start_inputs;
 use std::path::Path;
+
+const STARTED: &str = "# MHO started ";
+
+/// Put the checksum first even when no hand-over is needed. A short copy that ends after
+/// the analog source but before the logic source must never pass as an older setup.
+pub(crate) fn startup_text(m: &Model, channels: usize, started: Option<AcquisitionShape>) -> String {
+    let text = crate::store::setup_text(m);
+    let fallback = started.and_then(|s| start_inputs::fitted(s, channels).ok());
+    let body = format!("{}{text}", fallback.map_or_else(|| "none\n".into(), start_inputs::text));
+    format!("{STARTED}{} {body}", checksum(&body))
+}
+
+fn checksum(body: &str) -> String {
+    use oos_hal::update::hash::{hex, sha256};
+    hex(&sha256(body.as_bytes()))
+}
 
 /// Whether a refused setup line's key is one of the selection: an input's `on` (any key `ch….on`, also one the parser
 /// refuses as no input of the board, `ch5.on` or `ch0.on`) or a source line.
@@ -20,11 +35,98 @@ fn selection_key(key: &str) -> bool {
 
 /// The selection of a setup file's bytes on a model with `channels` inputs.
 pub(crate) fn of_setup(bytes: &[u8], channels: usize) -> Option<AcquisitionShape> {
-    let (m, bad) = crate::store::parse_setup_keyed(std::str::from_utf8(bytes).ok()?);
-    if bad.iter().any(|(key, _)| selection_key(key)) {
+    let (requested, saved) = selections(bytes, channels)?;
+    requested.or_else(|| {
+        let started = crate::board::mho::started_layout().or(saved)?;
+        start_inputs::fitted(started, channels).ok()
+    })
+}
+
+/// Keep a valid but unsupported request distinct from a broken file. Only a checked
+/// hand-over in this file can survive a restart without an owner.
+fn selections(bytes: &[u8], channels: usize) -> Option<(Option<AcquisitionShape>, Option<AcquisitionShape>)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (text, started) = if let Some(saved) = text.strip_prefix(STARTED) {
+        let (digest, body) = saved.split_once(' ')?;
+        if digest != checksum(body) {
+            return None;
+        }
+        let (line, setup) = body.split_once('\n')?;
+        let shape = if line == "none" {
+            None
+        } else {
+            let (list, source) = line.split_once(' ')?;
+            Some(start_inputs::explicit(list, Some(start_inputs::channel(source).ok()?)).ok()?)
+        };
+        (setup, shape)
+    } else {
+        (text, None)
+    };
+    // A truncated setup must not select channels from Model::default(). Old setups need
+    // no hand-over comment or optional reference and logic source lines.
+    let mut seen = std::collections::BTreeSet::new();
+    if text.lines().any(|line| line.trim_start().starts_with("# MHO started")) {
         return None;
     }
-    of_model(&m, channels)
+    for (_, _, pair) in oos_hal::key_value_lines(text, |l| l) {
+        if let Some((key, _)) = pair {
+            let key = key.trim();
+            if selection_key(key) {
+                if key.starts_with("ch") && !matches!(key, "ch1.on" | "ch2.on" | "ch3.on" | "ch4.on") {
+                    return None;
+                }
+                if !seen.insert(key) {
+                    return None;
+                }
+            }
+        }
+    }
+    if !matches!(channels, 2 | 4)
+        || !seen.contains("trig_src")
+        || !(1..=channels).all(|n| seen.contains(format!("ch{n}.on").as_str()))
+    {
+        return None;
+    }
+    let (m, bad) = crate::store::parse_setup_keyed(text);
+    if bad.iter().any(|(key, _)| selection_key(key)) || (m.trig_ref.is_some() && m.trig_la.is_some()) {
+        return None;
+    }
+    Some((of_model(&m, channels), started.and_then(|s| start_inputs::fitted(s, channels).ok())))
+}
+
+impl crate::ui::Ui {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_start_selection(&mut self, text: &str) {
+        self.start_up.restored = selections(text.as_bytes(), crate::model::n_ch()).and_then(|(_, saved)| saved);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn mho_startup_text(&self) -> String {
+        let started = crate::board::mho::started_layout().or(self.start_up.restored);
+        startup_text(self.setup_model(), crate::model::n_ch(), started)
+    }
+}
+
+/// rcS runs this before the screen and publisher. Only a missing directory entry on
+/// mounted storage means first boot. Never expose a partial copy to either reader.
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_card(card: &Path, ram: &Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    let meta = match fs::symlink_metadata(card) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::metadata(card.parent().ok_or(e)?)?;
+            return oos_hal::fsutil::remove_durable(ram);
+        }
+        other => other?,
+    };
+    if !meta.is_file() || meta.len() > super::MAX_TEXT as u64 {
+        return Err(io::Error::other("expected a regular startup setup of at most 64 KiB"));
+    }
+    let bytes = fs::read(card)?;
+    if bytes.len() as u64 != meta.len() || selections(&bytes, crate::model::n_ch()).is_none() {
+        return Err(io::Error::other("incomplete or invalid startup setup"));
+    }
+    oos_hal::fsutil::write_atomic(ram, &bytes, &Default::default())
 }
 
 fn of_model(m: &Model, channels: usize) -> Option<AcquisitionShape> {
@@ -73,7 +175,7 @@ mod tests {
             }
         }
         assert_eq!(selection(&setup(0b1101, "3"), 4).as_deref(), Some("1,3,4 4\n"));
-        assert_eq!(selection("", 4).as_deref(), Some(text(start_inputs::FALLBACK).as_str()), "the default setup");
+        assert_eq!(selection("", 4), None, "an empty file is not an absent setup");
     }
 
     // Break it catches: a source line the parser left out taken as the default CH1, a non-analog source or a source
@@ -109,6 +211,135 @@ mod tests {
         assert_eq!(selection(&format!("{on}trig_type = nonsense\n"), 4).as_deref(), Some("1 1\n"));
         // a key the parser does not know at all is ignored by the screen too, which restores CH1 alone
         assert_eq!(selection(&format!("{on}CH2.on = true\n"), 4).as_deref(), Some("1 1\n"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cold_restore_distinguishes_absence_from_a_failed_or_short_copy() {
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("oos-card-restore-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let ram = d.join("oos-ui.setup");
+        let card = d.join("card");
+        restore_card(&card, &ram).unwrap();
+        assert_eq!(start_inputs::read_at(&ram), Ok(start_inputs::FALLBACK));
+        fs::create_dir(&card).unwrap();
+        assert!(restore_card(&card, &ram).is_err());
+        assert!(!ram.exists());
+        fs::remove_dir(&card).unwrap();
+        let legacy = setup(10, "3");
+        fs::write(&card, &legacy).unwrap();
+        restore_card(&card, &ram).unwrap();
+        let saved = startup_text(&Model { trig_la: Some(1), ..Model::default() }, 4, None);
+        for end in [0, 5, saved.find("trig_la").unwrap(), saved.len() - 1] {
+            fs::write(&card, &saved[..end]).unwrap();
+            assert!(restore_card(&card, &ram).is_err());
+            assert_eq!(fs::read_to_string(&ram).unwrap(), legacy);
+        }
+        fs::write(d.join("oos-ui.setup.failed"), "").unwrap();
+        let mut startup = crate::ui::startup_store::Startup::spawn(ram.clone(), Some(card.clone()));
+        startup.flush(startup_text(&Model::default(), 4, None));
+        assert_eq!(fs::read_to_string(&card).unwrap(), saved[..saved.len() - 1]);
+        assert!(start_inputs::read_at(&ram).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_partial_startup_file_cannot_turn_a_logic_source_into_an_analog_one() {
+        let m = Model { trig_la: Some(1), ..Model::default() };
+        let saved = startup_text(&m, 4, None);
+        let (prefix, _) = saved.split_once("trig_la = 1").unwrap();
+        assert_eq!(selection(prefix, 4), None);
+        assert_eq!(selection(&saved, 4), None);
+        let direct = startup_text(&Model::default(), 4, None);
+        assert_eq!(selection(&direct, 4).as_deref(), Some("1 1\n"));
+        assert_eq!(selection(direct.trim_end(), 4), None);
+        assert_eq!(selection(&setup(9, "3"), 4).as_deref(), Some("1,4 4\n"));
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_whole_start_across_a_cold_boot() {
+        for mask in 1..=15 {
+            for source in 0..4 {
+                let Ok(start) = AcquisitionShape::from_mask(mask, AnalogChannel::from_index(source).unwrap()) else {
+                    continue;
+                };
+                for (request, source) in [(0, 0), (1, 1), (6, 3), (9, 3), (15, 2)] {
+                    let m = crate::store::parse_setup(&setup(request, &source.to_string())).unwrap();
+                    let saved = startup_text(&m, 4, Some(start));
+                    assert_eq!(crate::store::parse_setup(&saved).unwrap(), m);
+                    let expected = match request {
+                        9 | 15 => {
+                            AcquisitionShape::from_mask(request, AnalogChannel::from_index(source).unwrap()).unwrap()
+                        }
+                        _ => start,
+                    };
+                    assert_eq!(of_setup(saved.as_bytes(), 4), Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_must_fit_and_cannot_repair_corrupt_input() {
+        let start = start_inputs::explicit("1,2", Some(AnalogChannel::Ch2)).unwrap();
+        let other = start_inputs::explicit("1,4", None).unwrap();
+        let refused = setup(8, "3");
+        let m = crate::store::parse_setup(&refused).unwrap();
+        for no_fit in [None, Some(other)] {
+            assert_eq!(of_setup(startup_text(&m, 2, no_fit).as_bytes(), 2), None);
+        }
+        let saved = startup_text(&m, 2, Some(start));
+        assert_eq!(of_setup(saved.as_bytes(), 2), Some(start));
+        assert_eq!(of_setup(saved.as_bytes(), 4), Some(AcquisitionShape::Single(AnalogChannel::Ch4)));
+        assert_eq!(of_setup(saved.replace("1,2 2", "1,2 1").as_bytes(), 2), None);
+        assert_eq!(of_setup(saved.trim_end().as_bytes(), 2), None);
+        crate::board::mho::test_own_hold(3, 1);
+        for row in ["trig_ref = 0", "trig_la = 1"] {
+            assert_eq!(of_setup(format!("{}{row}\n", setup(1, "0")).as_bytes(), 4), Some(start));
+        }
+        assert_eq!(of_setup(refused.as_bytes(), 2), Some(start));
+        for bad in ["", "garbage", "trig_src = 0", "ch1.on = true"] {
+            assert_eq!(of_setup(bad.as_bytes(), 4), None);
+        }
+        for bad in [
+            "trig_src = 0",
+            "trig_src = 9",
+            "ch1.on = x",
+            "trig_ref = 0\ntrig_la = 2",
+            "ch5.on = true",
+            "ch01.on = true",
+            "trig_src 1",
+            "trig_la = 16",
+        ] {
+            let input = format!("{}{bad}\n", setup(1, "1"));
+            assert_eq!(of_setup(input.as_bytes(), 4), None, "{bad}");
+        }
+        crate::board::mho::test_own_hold(1, 3);
+        assert_eq!(of_setup(setup(1, "1").as_bytes(), 4), None);
+    }
+
+    #[test]
+    fn the_card_alone_recovers_the_selection_and_a_stale_record_cannot() {
+        let d = std::env::temp_dir().join(format!("oos-mho-reboot-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("oos-ui.setup");
+        let card = d.join("card.setup");
+        let start = start_inputs::explicit("2,4", Some(AnalogChannel::Ch4)).unwrap();
+        let m = crate::store::parse_setup(&setup(1, "1")).unwrap();
+        let mut startup = crate::ui::startup_store::Startup::spawn(path.clone(), Some(card.clone()));
+        startup.flush(startup_text(&m, 4, Some(start)));
+        assert_eq!(start_inputs::read_at(&path), Ok(start));
+        std::fs::remove_file(start_inputs::record_path(&path)).unwrap();
+        std::fs::copy(&card, &path).unwrap();
+        assert!(start_inputs::read_at(&path).is_err());
+        publish(&path, || Ok(())).unwrap();
+        assert_eq!(start_inputs::read_at(&path), Ok(start));
+        std::fs::write(&path, setup(1, "1")).unwrap();
+        assert!(start_inputs::read_at(&path).is_err());
+        publish(&path, || Ok(())).unwrap();
+        assert!(start_inputs::read_at(&path).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     // Break it catches: a promoted setup leaving the selection of the one before it (the CH1 of the restored setup
