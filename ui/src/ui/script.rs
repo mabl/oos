@@ -63,6 +63,7 @@ impl Ui {
     pub fn script_set(&mut self, label: &str, value: &str) -> Result<(), String> {
         let it = self.script_item(label)?;
         let value = value.trim();
+        let before_requests = self.requests.clone();
         let hit = |u: &Ui| u.value(it).eq_ignore_ascii_case(value);
         if Self::kind(it) == Kind::Value {
             if hit(self) {
@@ -86,6 +87,7 @@ impl Ui {
             self.select_option(it, value);
         }
         if !self.value(it).eq_ignore_ascii_case(value) {
+            self.requests = before_requests;
             return Err(format!("{} is {:?}, not {:?}", label.trim(), self.value(it), value));
         }
         Ok(())
@@ -123,6 +125,18 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_scale_search_never_replaces_a_held_request() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.open_menu(MenuId::Channel(0));
+        ui.m.ch[0].vscale = 10;
+        ui.wrote([requests::Field::Scale(0)]);
+        ui.m.ch[0].vscale = 12;
+        let before = ui.requests.clone();
+        assert!(ui.script_set("Scale", "bogus").is_err());
+        assert_eq!(ui.requests, before);
+    }
 
     #[test]
     fn menus_and_items_by_name() {

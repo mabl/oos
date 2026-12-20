@@ -37,6 +37,7 @@ macro_rules! fields {
                     $($key => Some(Self::$id),)*
                     "tscale" => Some(Self::Time),
                     "zscale" => Some(Self::Zoom),
+                    "la" => Some(Self::Logic),
                     _ => {
                         let (number, part) = key.strip_prefix("ch")?.split_once('.')?;
                         let c = number.parse::<usize>().ok()?.checked_sub(1)?;
@@ -45,6 +46,7 @@ macro_rules! fields {
                         }
                         match part {
                             "bw20" => Some(Self::Band(c)),
+                            "vscale" => Some(Self::Scale(c)),
                             $($ik => Some(Self::$ch(c)),)*
                             _ => None,
                         }
@@ -333,6 +335,47 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scripted_knob_steps_past_a_held_time_and_a_push_replaces_a_held_delay() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.zoom = false;
+        ui.m.fine_t = false;
+        ui.m.tscale = 6;
+        ui.wrote([Field::Time]);
+        ui.m.tscale = 3;
+        crate::cmd::run(&mut ui, "knob hscale 1");
+        assert_eq!(ui.requests.tscale, Some(5));
+        ui.m.delay = 1.0;
+        ui.wrote([Field::Delay]);
+        ui.m.delay = 0.0;
+        crate::cmd::run(&mut ui, "knob hpos push");
+        assert_eq!(ui.requests.delay, Some(0.0));
+    }
+
+    #[test]
+    fn setup_and_direct_commands_keep_the_same_requests_across_line_splits() {
+        for split in [false, true] {
+            for reverse in [false, true] {
+                let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+                let mut writes = [":SYST:SET ch1.offset=5", ":TIM:OFFS 0.125", ":TRIG:EDGE:LEV 3"];
+                if reverse {
+                    writes.reverse();
+                }
+                if split {
+                    for write in writes {
+                        scpi.exec_line(&mut ui, &cv, write);
+                        ui.step(0.02);
+                    }
+                } else {
+                    scpi.exec_line(&mut ui, &cv, &writes.join(";"));
+                }
+                assert_eq!(ui.requests.offset[0], Some(5.0));
+                assert_eq!(ui.requests.delay, Some(0.125));
+                assert_eq!(ui.requests.trig_level, Some(3.0));
+            }
+        }
+    }
 
     #[test]
     fn a_zoom_write_keeps_the_requested_step_while_the_screen_limits_it() {

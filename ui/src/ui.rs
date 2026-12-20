@@ -1049,6 +1049,7 @@ impl Ui {
                 None => crate::wave::trig_mean(&self.m, &r.ch[src]),
             });
             self.m.trig_level = crate::wave::mid_level(&s) - mean;
+            self.wrote([requests::Field::Level]);
             self.settings_changed();
         }
     }
