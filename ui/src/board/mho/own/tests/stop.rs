@@ -825,6 +825,11 @@ fn stop_states_the_record_held_not_a_frame_the_screen_did_not_take() {
                 b.flat_reads = b.reads.len() + 1;
             }
             screen.edit(":ACQ:MDEP 100k");
+            if held {
+                let saved = crate::store::parse_setup(&screen.ui.setup_text()).unwrap();
+                assert_eq!(crate::model::mdepths()[saved.mdepth].1, 100_000);
+                assert_eq!(stated_rate_depth(&mut screen), (taken, taken));
+            }
             let preview = screen.ui.m.srate_depth();
             screen.edit(":SINGLE");
             drop(screen);
