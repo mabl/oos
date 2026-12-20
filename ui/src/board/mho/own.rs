@@ -53,10 +53,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 mod average_single;
+mod counter;
 mod overload;
 
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(super) static COUNTER: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_UNCORRECTED: AtomicBool = AtomicBool::new(false);
 /// Published together only after a successful hand-over. The last setup flush can follow retirement.
@@ -284,6 +286,15 @@ fn effective_at(
         w.chans.iter().find(|c| c.ch == channel + 1).map(|c| {
             let source = !grouped || c.ch == w.trig.ch;
             let pulse = if source { w.trig.pulse } else { None };
+            let offset_nv = super::screen_nv(c.vertical.offset);
+            let level_nv = if source {
+                super::screen_nv(w.trig.level / c.probe)
+            } else if let Some(level) = c.counter_level {
+                let (lo, hi) = ff::EdgeFilter::default().coupling.level_limits(offset_nv, super::screen_nv(c.scale));
+                super::screen_nv(f64::from(level) / c.probe).clamp(lo, hi)
+            } else {
+                -offset_nv
+            };
             let wanted = Wanted {
                 high_rate: w.high_rate && !grouped && w.trig.ch == channel + 1 && w.la.is_none(),
                 processing: w.processing,
@@ -292,8 +303,8 @@ fn effective_at(
                 filter: if source { w.trig.filter } else { ff::EdgeFilter::default() },
                 pulse,
                 scale_nv: ff::grid_key(c.scale),
-                offset_nv: super::screen_nv(c.vertical.offset),
-                level_nv: super::screen_nv(if source { w.trig.level / c.probe } else { -c.vertical.offset }),
+                offset_nv,
+                level_nv,
                 coupling: match (c.fifty, c.gnd, c.vertical.ac) {
                     (true, _, _) => None,
                     (_, true, _) => Some(ff::Coupling::Gnd),
@@ -442,6 +453,8 @@ pub(super) fn same_request(g: &crate::board::Shared, want: &crate::board::Want, 
 /// armed before it publishes nothing (`commit`).
 pub(super) fn advance(g: &mut crate::board::Shared) {
     g.mho_raw.revision += 1;
+    g.counter = None;
+    g.mho_raw.counter_status = None;
     let stamp = g.stamp;
     if g.queue.iter().any(|f| f.stamp == stamp && f.own_average.is_some_and(|(_, _, updates)| updates.is_some())) {
         g.mho_raw.average_abort = Some(stamp);
@@ -476,6 +489,7 @@ fn scale_text(nv: i64) -> String {
 /// its calibration inputs (`Cal`), CH4's calibration (`Book`) and front-end shadows, the probe ratio of the frames, the
 /// bank of the next capture, the frames handed over so far, whether a SINGLE's frame was taken.
 struct Own {
+    counter: counter::Counter,
     session: ff::Session,
     view: ff::View,
     settings: ff::Settings,
@@ -532,6 +546,7 @@ impl Own {
         session: ff::Session,
     ) -> Own {
         Own {
+            counter: counter::Counter::default(),
             session,
             average_unit: average_single::Unit::of(s),
             view,
@@ -1026,14 +1041,31 @@ impl Own {
         out: &HwShared,
         watch: &mut impl FnMut() -> Result<(), String>,
     ) -> Result<Pass, String> {
+        let result = self.capture_pass(io, out, watch);
+        if result.is_err() && self.session.can_request_stop() {
+            self.counter.stop(io, out);
+        }
+        result
+    }
+
+    fn capture_pass(
+        &mut self,
+        io: &mut impl ff::Io,
+        out: &HwShared,
+        watch: &mut impl FnMut() -> Result<(), String>,
+    ) -> Result<Pass, String> {
         if lock(out).mho_raw.owner.ended() {
             return Ok(Pass::End);
         }
         watch()?;
         let Some(now) = asked(out, self.scope(), self.primary) else {
+            self.counter.stop(io, out);
             self.idle(io);
             return Ok(Pass::Held);
         };
+        if now.hold || now.single {
+            self.counter.stop(io, out);
+        }
         if now.hold {
             return self.held(io, out);
         }
@@ -1048,6 +1080,7 @@ impl Own {
         let holdoff = match now.holdoff {
             Ok(holdoff) => holdoff,
             Err(why) => {
+                self.counter.stop(io, out);
                 self.idle(io);
                 lock(out).status = format!("{}; not applied: {}", self.status(), why);
                 return Ok(Pass::Held);
@@ -1055,6 +1088,7 @@ impl Own {
         };
         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
         if let Err(why) = self.check_request(&now) {
+            self.counter.stop(io, out);
             // A successful continuous read leaves playback requested even though its frame has been published.
             self.idle(io);
             if self.scope().lanes() != 1 || now.vertical.is_some_and(|w| self.refused.replace(w) != Some(w)) {
@@ -1102,6 +1136,9 @@ impl Own {
             if self.changed(asked(out, self.scope(), self.primary), &now) {
                 self.idle(io);
                 return Ok(Pass::Rearm);
+            }
+            if !now.single && super::counter_supported() {
+                self.serve_counter(io, out, now.revision);
             }
             let us = io.now_us().saturating_sub(t0);
             if !average && sweep == Sweep::Auto && us > ff::TRIGGER_LIMIT_US {
@@ -1603,6 +1640,8 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     STRAY_READY.store(own.stray.is_ok(), Ordering::Relaxed);
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     let observer = overload::Observer::start();
+    let rt688 = counter::supported(&own.average_unit);
+    COUNTER.store(rt688 && std::env::var("OOS_MHO_COUNTER").as_deref() == Ok("1"), Ordering::Release);
     if !ready(out) {
         observer.end();
         return release(&mut own.session, &mut io, out, result, mark_released);
@@ -1617,6 +1656,7 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
         match pass {
             Ok(Pass::Held) => io_sleep(PERIOD_US),
             Ok(Pass::End) => {
+                own.counter.stop(&mut io, out);
                 observer.end();
                 return release(&mut own.session, &mut io, out, result, mark_released);
             }
@@ -1716,6 +1756,7 @@ fn io_sleep(us: u64) {
 #[cfg(test)]
 mod tests {
     mod candidates;
+    mod counter;
     mod depth_ceiling;
     mod effective;
     mod evaluation;
@@ -1897,6 +1938,9 @@ mod tests {
     #[derive(Default)]
     struct Board {
         log: Vec<(char, u32, u32)>,
+        snapshot: [u32; 8],
+        next_snapshot: Option<[u32; 8]>,
+        counter_lock: Option<HwShared>,
         base: u32,
         looks: usize,
         gate_after: usize,
@@ -1927,6 +1971,11 @@ mod tests {
 
     impl Bus for Board {
         fn wr(&mut self, off: u32, v: u32) {
+            if let Some(out) = &self.counter_lock {
+                if (0x2210..=0x2218).contains(&off) {
+                    assert!(out.try_lock().is_err(), "unserialized counter write {off:x}");
+                }
+            }
             self.log.push(('w', off, v));
             if off == 0x4004 {
                 self.running = v & ff::SCU_RUN != 0;
@@ -1940,8 +1989,19 @@ mod tests {
             }
         }
         fn rd(&mut self, off: u32) -> u32 {
+            if let Some(out) = &self.counter_lock {
+                if (0x221c..=0x2240).contains(&off) {
+                    assert!(out.try_lock().is_err(), "unserialized counter read {off:x}");
+                }
+            }
+            if off == 0x2238 {
+                if let Some(next) = self.next_snapshot.take() {
+                    return std::mem::replace(&mut self.snapshot, next)[7];
+                }
+            }
             self.log.push(('r', off, 0));
             match off {
+                0x221c..=0x2238 => self.snapshot[((off - 0x221c) / 4) as usize],
                 0x4034 => 1 << 13,
                 0x4080 => {
                     self.looks += 1;
@@ -1983,6 +2043,9 @@ mod tests {
             Ok(())
         }
         fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+            if let Some(out) = &self.counter_lock {
+                assert!(out.try_lock().is_ok(), "shared lock held across DMA");
+            }
             self.reads.push(bytes);
             self.log.push(('c', bytes as u32, 0));
             if let Some(after) = self.after_read.take() {
@@ -2009,6 +2072,7 @@ mod tests {
         super::super::Want {
             chans: vec![super::super::Chan {
                 ch: 4,
+                counter_level: None,
                 scale: 0.05,
                 probe: 1.0,
                 vertical: oos_hal::mho::vertical::Vertical { offset: 0.0, ac: false, bw_mhz: 0 },
@@ -2160,6 +2224,7 @@ mod tests {
         afe[7] = 0xc440;
         afe[0x2e] = 0x1ecb;
         Own {
+            counter: super::counter::Counter::default(),
             session: fixture_session(scope),
             view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },

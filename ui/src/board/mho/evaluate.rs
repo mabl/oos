@@ -135,6 +135,7 @@ impl Snapshot<'_> {
             }
             channels.push(Chan {
                 ch: i + 1,
+                counter_level: None,
                 scale: gain[i] as f64 / 1e9,
                 probe,
                 vertical: Vertical {

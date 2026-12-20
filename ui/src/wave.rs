@@ -611,6 +611,12 @@ impl Source {
     pub fn hw_counter(&self, want: Option<crate::board::CounterWant>) -> Option<Option<crate::board::CounterRead>> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
+            #[cfg(oos_board = "mho")]
+            if g.counter_want != want {
+                g.mho_raw.counter_epoch += 1;
+                g.counter = None;
+                g.mho_raw.counter_status = None;
+            }
             g.counter_want = want;
             return Some(g.counter);
         }

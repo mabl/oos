@@ -69,6 +69,8 @@ pub struct Want {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chan {
     pub ch: usize,
+    /// Level at the tip saved when this input last triggered, if it now feeds the counter.
+    pub counter_level: Option<f32>,
     pub scale: f64,
     pub probe: f64,
     pub vertical: oos_hal::mho::vertical::Vertical,
@@ -126,6 +128,16 @@ impl Board for Mho {
                 let probe = (k.probe as f64).max(1e-9);
                 Chan {
                     ch: c + 1,
+                    counter_level: if m.cnt_on
+                        && c == m.cnt_src
+                        && c != m.trig_src
+                        && m.trig_mode != TrigMode::Single
+                        && counter_supported()
+                    {
+                        m.kept_trigger_level(c)
+                    } else {
+                        None
+                    },
                     scale: covering_gain(k.connector_scale()) as f64 / 1e9,
                     probe,
                     vertical: oos_hal::mho::vertical::Vertical {
@@ -261,8 +273,7 @@ impl Board for Mho {
         false
     }
 
-    /// OOS does not drive the board's frequency counter, and no counter of the records takes its place: not offered
-    /// until it is rebuilt on the own path.
+    /// The bench controls stay hidden until the owner can service them.
     fn counter(&self) -> bool {
         false
     }
@@ -497,6 +508,13 @@ fn own_started() -> Option<(oos_hal::mho::first_frame::AcquisitionShape, usize)>
     }
     let shape = started_layout()?;
     Some((shape, shape.trigger().index()))
+}
+
+pub(crate) fn counter_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    return test_own_hold_get().is_some() || (own_active() && own::COUNTER.load(std::sync::atomic::Ordering::Acquire));
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// The hand-over's layout and initial comparator, also for the next boot after the owner ends.

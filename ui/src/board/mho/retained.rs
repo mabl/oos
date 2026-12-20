@@ -88,6 +88,8 @@ impl Owner {
 #[derive(Default)]
 pub(crate) struct Retained {
     pub own: bool,
+    pub counter_epoch: u64,
+    pub counter_status: Option<(&'static str, Instant)>,
     pub owner: Owner,
     /// The owner's thread, for the screen's orderly end to join (`own::retire`).
     #[cfg(target_os = "linux")]
@@ -125,6 +127,9 @@ pub(crate) const ENDED: &str = "the acquisition has ended";
 /// it, the Average progress and the request. The generation advances, so a capture or page in flight publishes
 /// nothing. What the screen accepted before stays.
 pub(crate) fn withdraw(g: &mut crate::board::Shared) {
+    g.counter = None;
+    g.counter_want = None;
+    g.mho_raw.counter_status = None;
     let r = &mut g.mho_raw;
     if !r.owner.ended() {
         r.owner = Owner::Ending;

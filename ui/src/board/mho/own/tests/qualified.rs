@@ -48,6 +48,7 @@ fn want_for(c: &Cell, mask: u32, count: u32, slope: Slope) -> Want {
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| Chan {
             ch: i + 1,
+            counter_level: None,
             scale: c.input.scale_nv as f64 / 1e9,
             probe: c.input.probe,
             vertical,
@@ -329,7 +330,7 @@ fn state(o: &mut Own, ch: ff::AnalogChannel) -> (&mut ff::Settings, &mut f64) {
 fn bench_want(count: u32, slope: Slope) -> Want {
     let mut w = want(false, true);
     let vertical = oos_hal::mho::vertical::Vertical { offset: -0.15, ac: false, bw_mhz: 0 };
-    let chan = |ch| Chan { ch, scale: 0.1, probe: 1.0, vertical, gnd: false, fifty: false };
+    let chan = |ch| Chan { ch, counter_level: None, scale: 0.1, probe: 1.0, vertical, gnd: false, fifty: false };
     w.chans = vec![chan(1), chan(4)];
     w.trig = Trig { ch: 1, level: 0.15, slope, filter: ff::EdgeFilter::default(), pulse: None };
     w.tdiv = 200e-6;
