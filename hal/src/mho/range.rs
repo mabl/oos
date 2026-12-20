@@ -12,6 +12,9 @@ use super::first_frame::{spu, AfeOp, AnalogChannel, Gear, OffsetDac, SCALE_NV};
 use super::{afe_init, calfiles};
 use crate::dho::afe::Rec;
 
+#[cfg(test)]
+mod termination;
+
 /// The scales of the 1 MOhm path at the input with probe 1 (the MHO900 Programming Guide's `:CHANnel:SCALe` range, the
 /// clamp), nV/div.
 pub const SCALE_MIN_NV: i64 = 1_000_000;
