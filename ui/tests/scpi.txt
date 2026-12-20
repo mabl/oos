@@ -364,3 +364,5 @@ scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WHEN GLESs;:TRIGger:PULSe:WHEN?;:T
 scpi $S/scpi-pulse-answers.txt :TRIGger:PULSe:WLOWer?;:TRIGger:PULSe:WUPPer?;:SYSTem:ERRor?
 # Both families limit the offset. Restore the earlier 0.25 V request before leaving.
 scpi $S/scpi-answers.txt :CHAN1:OFFS 1000;:SYST:HELD?;:CHAN1:OFFS 0.25;:SYST:HELD?
+# The MHO900 bench query is unavailable on the demo.
+scpi $S/scpi-answers.txt :COUNter:STATus?

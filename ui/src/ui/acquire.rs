@@ -421,6 +421,9 @@ impl Ui {
     pub(crate) fn live_run_accepted(&mut self) {
         #[cfg(oos_board = "mho")]
         if self.m.run == RunState::Run && !self.record_mode() && self.src.mho_own() {
+            if self.m.trig_mode == TrigMode::Single {
+                self.src.hw_counter(None);
+            }
             self.leave_playback();
         }
     }
@@ -461,6 +464,7 @@ impl Ui {
         if self.m.run != RunState::Stop || self.record_mode() || !self.src.mho_own() {
             return;
         }
+        self.src.hw_counter(None);
         if self.last[0].is_some() {
             if was_running {
                 self.stop.own_final = Some(self.stop_wants_final());

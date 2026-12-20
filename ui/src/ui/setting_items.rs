@@ -247,7 +247,13 @@ impl Ui {
             // only a model with the LA port switches it on
             Item::LaOn => self.m.la.on &= crate::ui::la::available(),
             // only a board that offers the counter switches it on
-            Item::CntOn => self.m.cnt_on &= crate::board::board().counter(),
+            Item::CntOn => {
+                self.m.cnt_on &= crate::board::board().counter();
+                #[cfg(oos_board = "mho")]
+                if !self.m.cnt_on && self.src.mho_own() {
+                    self.src.hw_counter(None);
+                }
+            }
             // the persistence map of the old time does not hold for the new one
             Item::Persist => self.ph.clear(),
             Item::Dots | Item::BottomBar => self.dirty_map = true,

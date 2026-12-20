@@ -275,7 +275,7 @@ impl Board for Mho {
 
     /// The bench controls stay hidden until the owner can service them.
     fn counter(&self) -> bool {
-        false
+        counter_supported()
     }
 
     /// The own path takes no self-calibration request: not offered until it is rebuilt on the own path.

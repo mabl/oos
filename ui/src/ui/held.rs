@@ -242,6 +242,9 @@ impl Ui {
             let mut a = self.requested();
             a.bw_held = false;
             rows.inputs(&a, m);
+            if m.cnt_on && !m.ch[m.cnt_src].on {
+                rows.add(Item::CntOn, ":COUN:ENAB", 1, 0, "Counter source outside the started inputs");
+            }
             rows.trigger(&a, m, start.shape.lanes() != 1);
             rows.record(&a, m, start);
             if let Some(wait) = self.requests.own_wait.filter(|w| w.held()) {

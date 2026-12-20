@@ -161,6 +161,13 @@ cursors (in XY, between the two pairs).
 
 ## Frequency counter
 
+The experimental counter requires an MHO984 with hardware code 3 and RT688 version `0x20260110`.
+Accuracy remains unverified.
+In continuous RUN, choose an acquired input. `HELD` means the input is outside the startup selection.
+`REPEAT` means a new reading could not be confirmed. STOP and Single suspend readings.
+
+### DHO800 and DHO900
+
 **Measure > DVM / counter** (also Menu > Instruments): **Counter** on, **Count source** a channel that is on, **Count mode** Frequency, Period or Totalize, **Digits** 3 to 6. From 0.1.9 the scope counts in hardware: a reciprocal counter in the FPGA, so 6 digits hold at any frequency, from below 1 Hz to tens of MHz. More digits take longer: 0.25 s for 3, 0.5 s for 4, 1 s for 5 and 6. Over SCPI: `:COUNter:CURRent?`.
 
 ## Panes

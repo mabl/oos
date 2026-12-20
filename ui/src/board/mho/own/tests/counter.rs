@@ -116,6 +116,31 @@ fn counter_refusals_and_faults_end_totalize() {
 }
 
 #[test]
+fn counter_stop_or_single_with_a_record_withdraws_before_the_next_step() {
+    use super::requests::{screen, Kind, Screen};
+    for stop in [":STOP", ":SINGLE"] {
+        crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+        let out: HwShared = Default::default();
+        let s = screen(&out, Kind::Edge, false);
+        let mut screen = s.borrow_mut();
+        screen.edit(":COUN:SOUR CHAN4;:COUN:ENAB ON;:COUN:MODE TOT;:COUN:NDIG 3");
+        let mut o = own();
+        let mut io = Board { ready: 1, ..Default::default() };
+        for t in [0, 600_000, 1_000_000] {
+            io.now = t;
+            assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Published(1));
+            screen.ui.step(0.02);
+        }
+        assert!(screen.ui.counts.records > 0);
+        let Screen { ui, scpi, cv } = &mut *screen;
+        assert_eq!(ui.counter_reading(), Some(0.0));
+        let reply = crate::ui::testkit::q(scpi, ui, cv, &format!("{stop};:RUN;:COUN:STAT?"));
+        assert_eq!(reply, "WAIT,9.9E37", "{stop}");
+        assert!(lock(&out).counter_want.is_none());
+    }
+}
+
+#[test]
 fn counter_selects_the_physical_bank_in_every_layout() {
     for mask in 1u32..=15 {
         for source in 0..4 {

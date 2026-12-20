@@ -479,6 +479,19 @@ sets them yet. The voltage, the current, the input, the clock and the reference 
 | `:DVM:SOURce[?]`, `:COUNter:SOURce[?]` | Acquired CHANn. |
 | `:DVM:CURRent?` | Reads volts. |
 | `:COUNter:CURRent?` / `:COUNter:TOTalize:CLEar` | Current result / reset accumulated counter statistics. |
+| `:COUNter:STATus?` | MHO900 [bench option](mho.md#frequency-counter-on-the-bench) only. Returns `status,value` from one poll, with the same value as `:COUNter:CURRent?`. |
+
+On the MHO900 bench, `:COUNter:SOURce?` keeps the selected input. Outside the started inputs,
+`:COUNter:ENABle?` reads `0` and `:SYSTem:HELD?` includes `:COUN:ENAB,1,0` for an enabled request.
+Selecting an acquired input releases the hold. Clear discards the reading and requests a hardware clear.
+
+`PERIOD` means a changed snapshot reports a new period. The value is Hz in Frequency or seconds in Period.
+The FPGA can miss a request and gives no confirmation that the gate advanced. `LIVE` gives the unsigned
+decimal edge count in Totalize. Other statuses give `9.9E37`: `OFF` (disabled), `HELD` (input unavailable),
+`PAUSED` (outside continuous acquisition), `WAIT` (settings pending or no poll yet), `INVALID` (no usable
+period), `REPEAT` (identical snapshot, freshness unknown), `UNSTABLE` (split reads disagreed) or `STALE`
+(two polling intervals elapsed). After a split snapshot, the next stable snapshot sets a new baseline
+(`WAIT`). Only a subsequent change can yield `PERIOD`. Identical snapshots can occur even with a steady input.
 
 Cursor changes preserve capture statistics and an armed Single. Track values use the selected native/reference waveform and physical origin; positions remain viewport fractions. On a channel whose points are minimum and maximum in turn (Peak detect, or a screen record of min/max pairs), the Track values and the Manual Y values in time mode read the mean of each point and its neighbour, as the decoders do. DVM/counter sources are acquired channels, not references; physical meter/counter parity is not established.
 
@@ -588,7 +601,7 @@ start, each read as the whole record.
 `:SYSTem:HELD?` lists the settings held for the next capture. The answer is one quoted ASCII
 string, `""` when none differ. For example, `":ACQ:TYPE,HRES,NORM;:CHAN1:OFFS,5,1"` means
 the screen kept High res and 5 V but the next capture uses Normal and 1 V. The MHO900 own
-path reports acquisition, trigger and input limits. DHO and demo report input offsets.
+path reports acquisition, trigger, counter and input limits. DHO and demo report input offsets.
 
 Split the text inside the quotes at semicolons. Each row has three comma-separated fields:
 short absolute header without `?`, request, effective value. Rows sort by header and each

@@ -9,6 +9,8 @@ use super::*;
 #[cfg(test)]
 #[path = "frozen41_helpers_tests.rs"]
 mod frozen41_helpers_tests;
+#[cfg(oos_board = "mho")]
+mod mho_counter;
 mod refs;
 pub(super) use refs::RefPage;
 #[cfg(test)]
@@ -481,16 +483,27 @@ impl Ui {
         self.clear_measurement_statistics();
     }
 
-    /// The hardware counter (on the unit): the set-up for the FPGA's counter, and a new reading into the statistics.
-    /// Off the hardware the counter is worked out from the records (`counter_update`).
-    pub(super) fn counter_poll(&mut self) {
+    fn counter_want(&self) -> Option<crate::board::CounterWant> {
         let m = &self.m;
-        let want = (m.cnt_on && m.ch[m.cnt_src].on).then_some(crate::board::CounterWant {
+        (m.cnt_on && m.ch[m.cnt_src].on).then_some(crate::board::CounterWant {
             ch: m.cnt_src,
             mode: m.cnt_mode.min(2),
             digits: m.cnt_digits,
             clear: self.cnt.clear,
-        });
+        })
+    }
+
+    /// The hardware counter (on the unit): the set-up for the FPGA's counter, and a new reading into the statistics.
+    /// Off the hardware the counter is worked out from the records (`counter_update`).
+    pub(super) fn counter_poll(&mut self) {
+        let want = self.counter_want();
+        #[cfg(oos_board = "mho")]
+        if self.src.mho_own() {
+            // Read directly at display/query time. A period flag cannot establish a new
+            // gate for statistics, and a cached result can outlive its request.
+            self.src.hw_counter(want.filter(|_| self.counter_running()));
+            return;
+        }
         let Some(r) = self.src.hw_counter(want) else { return };
         match r {
             Some(r) if Some(r.n) != self.cnt.hw.map(|x| x.n) => {
@@ -542,6 +555,10 @@ impl Ui {
     pub fn counter_reading(&self) -> Option<f64> {
         if !self.m.cnt_on {
             return None;
+        }
+        #[cfg(oos_board = "mho")]
+        if self.src.mho_own() {
+            return self.mho_counter();
         }
         if let Some(i) = self.offline_meter() {
             let v = match self.m.cnt_mode {
@@ -676,6 +693,11 @@ impl Ui {
             v.push((format!("DVM {} {}", who, DVM_MODES[self.m.dvm_mode.min(2)]), t));
         }
         if self.m.cnt_on {
+            #[cfg(oos_board = "mho")]
+            if self.src.mho_own() {
+                v.push(self.counter_row());
+                return v;
+            }
             if let Some(i) = self.offline_meter() {
                 let a = &self.measured.refs[i];
                 let digits = self.m.cnt_digits as usize;

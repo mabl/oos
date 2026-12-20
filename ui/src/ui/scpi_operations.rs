@@ -224,6 +224,10 @@ impl Ui {
         }
     }
     pub(crate) fn scpi_arm_operation(&mut self) {
+        #[cfg(oos_board = "mho")]
+        if self.src.mho_own() {
+            self.src.hw_counter(None);
+        }
         self.ops.arm_single();
         self.single_armed = false;
     }

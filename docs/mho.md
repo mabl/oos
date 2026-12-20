@@ -292,6 +292,27 @@ an MHO984; each part the page describes says whether it was seen on a unit.
 What the page lists as open at the bench (its section 8), the generators and the logic analyser are not driven
 (below, ADR 0010); `Target::acquisition` stays false, and the own start is opt-in.
 
+## Frequency counter on the bench
+
+The RT688 counter is **off by default and unverified on hardware**. With `OOS_MHO_COUNTER=1` in the
+environment of `oos-ui`, the DVM menu and `:COUNter` controls become available after the own start
+identifies an MHO984 with hardware code 3 and RT688 FPGA version `0x20260110`. A missing or
+different version keeps the controls hidden. Enable the counter and choose an acquired input in continuous RUN.
+The [register sequence](protocols/mho-acquisition.md#94-measurement-and-analysis-blocks) runs in the
+acquisition thread, including while NORMAL waits for a trigger.
+
+The trigger input uses its current comparator. Another input uses its last trigger level in this session,
+limited to its comparator range, or the centre of its display range until it has a saved level. To set
+that level, select the input as trigger source, set its level and switch the trigger back. A recalled setup
+only carries the selected trigger level.
+
+The owner clears the counter 500 ms after configuration. The nominal gates for 3, 4 and 5 to 7 digits
+are 250 ms, 500 ms and 1 s. The owner polls once per gate plus 100 ms. A change of input, comparator,
+gate or Totalize selection starts a new count. STOP and Single withdraw readings and the owner
+deselects the analog source. RUN remains set in the counter. Whether counting stops is unverified. Check
+[`COUNter:STATus?`](scpi.md#cursors-dvm-and-counter) before using a reading. No gate completion
+indicator is available, so the screen omits frequency statistics.
+
 ## What OOS does not drive
 
 OOS starts acquisition on the MHO900 through its own path (ADR 9001). The following are unavailable:
@@ -299,9 +320,8 @@ OOS starts acquisition on the MHO900 through its own path (ADR 9001). The follow
 - the generators G1 and G2 and their modulation: the platform has no generator (`identity::settle`), so the
   generator page, the `GEN` card and `:SOURce<n>` are not offered;
 - the logic analyser: the platform has no LA port, so D0 to D15 are not offered;
-- the frequency counter: OOS does not drive the board's counter, and no counter of the records takes its place
-  (`Board::counter`): the Counter items of the DVM menu and the strip's reading are not shown, a setup's counter is
-  switched off, and `:COUNter` commands are refused with `-241,"Hardware missing"`, as on a model without the hardware;
+- the frequency counter outside the [bench option](#frequency-counter-on-the-bench): the controls stay hidden
+  and `:COUNter` commands return `-241,"Hardware missing"`;
 - Roll: the own path has no Roll mode; it holds the time base from 50 ms/div to 20 ms/div;
 - the self-calibration: the own path does not run it (`Board::selfcal`), so the Self-calibration page is not offered,
   and `:CALibrate:STARt`, `:CANCel` and `:STATus?` are refused with `-241,"Hardware missing"`;

@@ -367,6 +367,7 @@ These are OOS functions, not stock Rigol commands. Their limits are in [referenc
 | `:CURSor:{MANual\|TRACk\|XY}:{AXValue\|BXValue\|AYValue\|BYValue\|XDELta\|IXDelta\|YDELta}?` | readouts; `IXDelta` = 1/Δt |
 | `:DVM:ENABle[?]`, `:SOURce[?]`, `:MODE[?] DC\|ACRMS\|ACDC`, `:CURRent?` | voltmeter |
 | `:COUNter:ENABle[?]`, `:SOURce[?]`, `:MODE[?] FREQuency\|PERiod\|TOTalize`, `:NDIGits[?] 3..7`, `:CURRent?`, `:TOTalize:CLEar` | frequency counter |
+| `:COUNter:STATus?` | MHO900 bench option only: status and reading together. `REPEAT,9.9E37` means the FPGA returned the same snapshot and freshness is unknown. |
 
 ## Math, decoders and protocol triggers
 
