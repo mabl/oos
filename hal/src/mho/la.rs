@@ -4,6 +4,8 @@
 
 use super::calfiles;
 
+mod packed;
+
 struct Thresholds {
     low_zero: u32,
     high_zero: u32,

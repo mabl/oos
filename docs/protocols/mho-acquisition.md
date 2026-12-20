@@ -1708,6 +1708,11 @@ none of it.
   16 bits against a 14-bit count. At the FPGA comparator, zero gives a constant low and codes from 16384
   up give a constant high. The host checks keep requests within ±15 V. The electrical response at the pod,
   including the voltage range and accuracy, remains unverified.
+
+  For one Normal frame without zoom the raw logic read has a 16-byte prefix followed by P little-endian
+  16-bit words. The separate display read starts at its first word and has L words. Each word carries
+  D0 through D15 in bits 0 through 15, including hidden lines. The host decoder requires exact lengths
+  and a raw count divisible by eight. It keeps the prefix opaque and preserves received order.
 - Mask test: 0x6110 = 0x00100000 for CH1, rule words in 0x6114 with bits 31:28 = 0xf; the frames tested and failed in
   0x6120 and 0x6128 (they follow the CPU's totals and clear on its reset). 0x610c, 0x4020 bit 15 and 0x4068
   not settled.
