@@ -1647,9 +1647,15 @@ none of it.
   0x0882d101); 0x11fc 1000 to 100 with one channel, 50 with two; 0x1154 0x4c3 to 0xc3 (bit 10 cleared) at 50 ms/div,
   0x3 at 100 ms/div; 0x1170 0x40000001 to 0xc000000a (bit 31 and a ratio of 10), 0xc0000014 with two channels. On
   entering Roll the CPU asks for a record of at least 1 M points (its depth rules may limit it), and it
-  reads the record out in a framing of its own, not that of an ordinary record; how is not yet described here. OOS
-  does not roll on the MHO900. The scan mode (ROLL off) was
+  reads small blocks. OOS does not roll on the MHO900. The scan mode (ROLL off) was
   refused over the remote commands, so its words are not seen.
+  The [host model](../../hal/src/mho/first_frame/tests/roll.rs) assumes analog Normal RUN at 1 M points and
+  50, 100 or 200 ms/div. Both snapshots must fit 12 bits. Only the output count (`0x11e8`) sizes the batch:
+  each complete block takes 27 units of eight bytes. The display count (`0x11ec`) can differ. Each block has
+  its own 16-byte prefix and 100 little-endian 16-bit words in point order across the wire lanes. The relative
+  time model assigns one hundredth of a division to each block and puts zero one increment past the last point.
+  Physical sample timing and channel alignment remain unverified. Neither the counts nor the prefixes establish
+  freshness, continuity or trigger time.
 - Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s; the CPU also changes
   the acquisition delay code in 0x1328 bits 15:4 from 13 (Normal) to 15 (Peak), as the own path does (G-ACQ-31).
   Average: 0x1004 bit 3, 0x10b0 = the number of averages - 1 (16: 0xf, 256: 0xff); program

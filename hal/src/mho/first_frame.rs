@@ -2015,8 +2015,8 @@ pub fn afe_shadows(words: &[u16; 6]) -> Vec<(u8, u16)> {
 #[cfg(test)]
 mod tests {
     mod high_rate;
+    mod roll;
     mod transition;
-
     const CHANNEL: usize = 3; // physical input of the CH4 bench fixture
     const PAIR_MASK: u32 = 0b1001; // CH1 and CH4 fixture
     use super::*;
