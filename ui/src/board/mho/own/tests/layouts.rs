@@ -46,7 +46,7 @@ fn ready() -> Shared {
 }
 
 fn publish(p: &mut Pending, g: &mut Shared, start: &Start, o: &Own, r: Request) -> Generation {
-    let proposal = p.accept(g, r).prepare(start, o);
+    let proposal = Generation::accept(g, r).prepare(start, o);
     p.publish(g, proposal).unwrap()
 }
 
@@ -59,8 +59,8 @@ fn latest_accepted_edit_wins_in_both_completion_orders() {
             let mut g = ready();
             g.hold = stop;
             let mut p = Pending::default();
-            let a = p.accept(&g, request(1, 0, None));
-            let b = p.accept(&g, request(9, 3, None));
+            let a = Generation::accept(&mut g, request(1, 0, None));
+            let b = Generation::accept(&mut g, request(9, 3, None));
             assert_eq!(g.mho_raw.revision, 0);
             let (first, second) = if older_first { (a, b) } else { (b, a) };
             let x = p.publish(&mut g, first.prepare(&start, &o)).is_ok();
@@ -122,7 +122,7 @@ fn roles_source_and_conversion_invalidate_frames_and_counter_generations() {
     let mut p = Pending::default();
     let a = request(1, 0, Some(3));
     let first = publish(&mut p, &mut g, &start, &o, a);
-    let stale = p.accept(&g, a).prepare(&start, &o);
+    let stale = Generation::accept(&mut g, a).prepare(&start, &o);
     assert_eq!(p.hold(&g, &mut o, first), "superseded proposal");
     let mut probe = a;
     probe.settings.inputs[0].probe = 10.;
@@ -176,7 +176,7 @@ fn stop_freezes_the_record_and_resume_rechecks_a_pending_single() {
     assert_eq!(p.hold(&g, &mut o, trial), "stopped");
     let mut bad = r;
     bad.settings.source = None;
-    let stale = p.accept(&g, bad).prepare(&start, &o);
+    let stale = Generation::accept(&mut g, bad).prepare(&start, &o);
     for edit in [bad, request(2, 1, None), r] {
         let token = publish(&mut p, &mut g, &start, &o, edit);
         assert_eq!(p.hold(&g, &mut o, token), "stopped");

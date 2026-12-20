@@ -88,7 +88,10 @@ impl Owner {
 #[derive(Default)]
 pub(crate) struct Retained {
     #[cfg(test)]
-    pub layout_edit: std::cell::Cell<u64>,
+    pub layout_edit: u64,
+    /// STOP edits change the preview but leave an admitted read's capture identity intact.
+    #[cfg(test)]
+    pub running_layout_edit: u64,
     pub own: bool,
     pub counter_epoch: u64,
     pub counter_status: Option<(&'static str, Instant)>,

@@ -93,16 +93,19 @@ pub(super) struct Generation {
     stop_request: u64,
 }
 
-impl Pending {
+impl Generation {
     /// Reserve the edit under the request lock before either evaluation can finish.
-    pub fn accept(&mut self, g: &Shared, request: Request) -> Edit {
-        g.mho_raw.layout_edit.set(g.mho_raw.layout_edit.get() + 1);
-        Edit { observed: self.observe(g), request }
+    pub fn accept(g: &mut Shared, request: Request) -> Edit {
+        g.mho_raw.layout_edit += 1;
+        if !g.hold {
+            g.mho_raw.running_layout_edit = g.mho_raw.layout_edit;
+        }
+        Edit { observed: Self::observe(g), request }
     }
 
-    fn observe(&self, g: &Shared) -> Generation {
+    fn observe(g: &Shared) -> Generation {
         Generation {
-            edit: g.mho_raw.layout_edit.get(),
+            edit: g.mho_raw.layout_edit,
             revision: g.mho_raw.revision,
             epoch: g.mho_raw.counter_epoch,
             stamp: g.stamp,
@@ -140,7 +143,10 @@ impl Pending {
     /// Simulate publication on the host. A refusal supersedes queued work but leaves the applied
     /// state and retained conversion intact. STOP edits only replace the next-capture preview.
     pub fn publish(&mut self, g: &mut Shared, mut proposal: Proposal) -> Result<Generation, &'static str> {
-        if !g.mho_raw.own || g.mho_raw.owner != super::retained::Owner::Ready || proposal.observed != self.observe(g) {
+        if !g.mho_raw.own
+            || g.mho_raw.owner != super::retained::Owner::Ready
+            || proposal.observed != Generation::observe(g)
+        {
             return Err("superseded proposal");
         }
         let unchanged = self.next.as_ref().is_some_and(|old| {
@@ -157,7 +163,7 @@ impl Pending {
             g.mho_raw.counter_epoch += 1;
             g.force = false;
         }
-        proposal.observed = self.observe(g);
+        proposal.observed = Generation::observe(g);
         let generation = proposal.observed;
         self.next = Some(proposal);
         Ok(generation)
@@ -180,7 +186,7 @@ impl Pending {
         if g.hold {
             return Err("stopped");
         }
-        if generation != self.observe(g) || next.observed != generation {
+        if generation != Generation::observe(g) || next.observed != generation {
             return Err("superseded proposal");
         }
         if g.mho_raw.inflight || g.mho_raw.page.is_some() {

@@ -38,12 +38,25 @@ impl Candidate {
 
 impl Pending {
     fn current(&self, g: &Shared, generation: Generation) -> bool {
-        self.observe(g) == generation
+        Generation::observe(g) == generation
             && !g.hold
             && g.mho_raw.own
             && g.mho_raw.owner == retained::Owner::Ready
             && !g.mho_raw.inflight
             && g.mho_raw.page.is_none()
+    }
+
+    /// Only a read already admitted in RUN can finish for a frozen Normal record.
+    /// Resume advances the revision. An edit accepted before STOP also supersedes
+    /// this capture, even if its evaluation has yet to publish a new revision.
+    fn can_publish(&self, g: &Shared, generation: Generation) -> bool {
+        if !g.hold {
+            return self.current(g, generation);
+        }
+        g.mho_raw.own
+            && g.mho_raw.owner == retained::Owner::Ready
+            && g.mho_raw.revision == generation.revision
+            && g.mho_raw.running_layout_edit == generation.edit
     }
 
     /// Only post-admission faults escape to the owner's terminal failure path. The mock supplies
@@ -83,7 +96,11 @@ impl Pending {
         ) {
             Ok(apply) => apply,
             Err(reason) => {
-                lock(out).status = reason;
+                let mut g = lock(out);
+                if !self.current(&g, generation) {
+                    return Ok(Pass::Rearm);
+                }
+                g.status = reason;
                 return Ok(Pass::Held);
             }
         };
@@ -106,10 +123,26 @@ impl Pending {
             return Ok(Pass::Rearm);
         }
         owner.session.arm_simulated_layout(io)?;
-        if plan.desired.counter.is_some() {
-            owner.serve_counter(io, out, generation.revision);
+        {
+            let g = lock(out);
+            if !self.current(&g, generation) {
+                drop(g);
+                owner.idle(io);
+                return Ok(Pass::Rearm);
+            }
+            if plan.desired.counter.is_some() {
+                owner.serve_counter_locked(io, g, generation.revision);
+            }
         }
-        let n = owner.session.armed()?.gate(io)?.ok_or("no simulated frame")?;
+        let gate = owner.session.armed()?.gate(io)?;
+        // Admit playback under the request lock. Once admitted, finish this synchronous
+        // transfer outside the lock, including on STOP or withdrawal.
+        if !self.current(&lock(out), generation) {
+            owner.counter.stop(io, out);
+            owner.idle(io);
+            return Ok(Pass::Rearm);
+        }
+        let n = gate.ok_or("no simulated frame")?;
         let frames = owner.session.armed()?.read(io, n)?;
         let [raw] = frames.as_slice() else { return Err("expected one simulated frame".into()) };
         let conversion = owner.conversion();
@@ -124,7 +157,7 @@ impl Pending {
         let record =
             if plan.desired.displayed == shape.mask() { owner.retained(owner.seq + 1, 0, conversion) } else { None };
         let mut g = lock(out);
-        if !self.current(&g, generation) {
+        if !self.can_publish(&g, generation) {
             drop(g);
             owner.counter.stop(io, out);
             owner.idle(io);
@@ -133,11 +166,17 @@ impl Pending {
         owner.seq += 1;
         crate::board::mho::frames::publish_locked(&mut g, frame, owner.seq, generation.stamp);
         g.mho_raw.record = record;
+        let stopped = g.hold;
         drop(g);
+        if stopped {
+            owner.counter.stop(io, out);
+        }
+        if stopped || plan.asked.single {
+            owner.idle(io);
+        }
         if plan.asked.single {
             let trial = generation.trial.filter(|t| t.0 == generation.stamp).map_or(0, |t| t.1);
             owner.single_done = Asked { revision: generation.revision, trial, ..plan.asked }.single_arm();
-            owner.idle(io);
         } else {
             owner.bank = 1;
         }

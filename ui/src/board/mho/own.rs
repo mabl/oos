@@ -1975,6 +1975,9 @@ mod tests {
         running: bool,
         after_read: Option<Box<dyn FnOnce()>>,
         after_gear: Option<Box<dyn FnOnce()>>,
+        on_stop: Option<Box<dyn FnOnce()>>,
+        on_arm: Option<Box<dyn FnOnce()>>,
+        on_poll: Option<Box<dyn FnOnce()>>,
         invalid_clock: bool,
         fail_gear: bool,
         fail_dma: bool,
@@ -2000,6 +2003,10 @@ mod tests {
             self.log.push(('w', off, v));
             if off == 0x4004 {
                 self.running = v & ff::SCU_RUN != 0;
+                let hook = if self.running { &mut self.on_arm } else { &mut self.on_stop };
+                if let Some(run) = hook.take() {
+                    run();
+                }
             }
             if off == 0x4014 {
                 self.base = v;
@@ -2021,6 +2028,11 @@ mod tests {
                 }
             }
             self.log.push(('r', off, 0));
+            if off == 0x4014 && self.running {
+                if let Some(run) = self.on_poll.take() {
+                    run();
+                }
+            }
             match off {
                 0x3004 if !self.invalid_clock => 1 << 16 | 1,
                 0x221c..=0x2238 => self.snapshot[((off - 0x221c) / 4) as usize],

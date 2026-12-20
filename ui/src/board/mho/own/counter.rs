@@ -59,10 +59,18 @@ impl Counter {
 
 impl Own {
     pub(super) fn serve_counter(&mut self, io: &mut impl ff::Io, out: &HwShared, revision: u64) {
-        let shape = self.scope().shape;
         // Admission, one bounded register transaction and publication share the
         // withdrawal lock. No capture transfer or gate wait runs under this guard.
-        let mut g = lock(out);
+        self.serve_counter_locked(io, lock(out), revision);
+    }
+
+    pub(super) fn serve_counter_locked(
+        &mut self,
+        io: &mut impl ff::Io,
+        mut g: std::sync::MutexGuard<'_, Shared>,
+        revision: u64,
+    ) {
+        let shape = self.scope().shape;
         let Some((w, epoch)) = request(&g, revision) else {
             self.counter.deselect(io, &mut g);
             return;
