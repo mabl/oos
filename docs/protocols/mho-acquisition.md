@@ -1703,6 +1703,11 @@ none of it.
   (`/rigol/data/cal_la.hex`), pod 1's then pod 2's, so 0x12d4 at 0 V is that file's words and differs from unit to
   unit. Deskew 0x128c = 283 with one channel; the read-out window 20 times as long (0x1100 0x29e1 to 0x3465c). 0x1280
   gets bit 3. The stock system reports 1.25 GSa/s for the digital channels with the analog ones at 1 GSa/s.
+  The host tests convert each signed request to binary32 before multiplying by binary32 `1e-9`. They require
+  both little-endian 32-bit zero codes and both truncated results in 1 to 16383. The FPGA compares all
+  16 bits against a 14-bit count. At the FPGA comparator, zero gives a constant low and codes from 16384
+  up give a constant high. The host checks keep requests within ±15 V. The electrical response at the pod,
+  including the voltage range and accuracy, remains unverified.
 - Mask test: 0x6110 = 0x00100000 for CH1, rule words in 0x6114 with bits 31:28 = 0xf; the frames tested and failed in
   0x6120 and 0x6128 (they follow the CPU's totals and clear on its reset). 0x610c, 0x4020 bit 15 and 0x4068
   not settled.

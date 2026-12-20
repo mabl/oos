@@ -54,6 +54,8 @@ pub mod first_frame;
 pub mod handover;
 pub mod horizontal;
 pub mod identity;
+#[cfg(test)]
+mod la;
 pub mod lmk04826;
 pub mod lock;
 pub mod pulse_width;
