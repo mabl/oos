@@ -167,25 +167,31 @@ impl Ui {
         }
     }
 
+    /// Load the live session's setup at startup or on explicit recall.
+    pub(crate) fn live_setup(&mut self, text: &str) -> (Model, Vec<String>) {
+        #[cfg(oos_board = "mho")]
+        if self.own_holdoff_active() {
+            return self.own_setup(text);
+        }
+        crate::store::parse_setup_lenient(text)
+    }
+
     /// Loads setup<slot>.txt of the storage directory; the acquisition state (run / stop) stays as it is.
     pub(super) fn recall_setup(&mut self) {
         let p = self.setup_path();
         // what this build cannot take (a decoder it does not have, a key of a newer build) is left out and named
-        let text = std::fs::read_to_string(&p).map_err(|e| e.to_string());
-        let parsed = text.as_ref().map_err(|e| e.clone()).map(|t| crate::store::parse_setup_lenient(t));
-        match parsed {
-            Ok((mut m, bad)) => {
-                for e in &bad {
-                    eprintln!("oos-ui: recall {}: left out: {}", p.display(), e);
-                }
+        match std::fs::read_to_string(&p) {
+            Ok(text) => {
                 // a set-up is a live one, as with the Default key: a reference or SIM session ends first, so a Live
                 // afterwards does not bring back the set-up from before it over the recalled one
                 if self.record_mode() {
                     self.leave_session();
                 }
-                if let Ok(t) = &text {
-                    self.apply_ref_looks(&crate::store::parse_ref_looks(t, NREF));
+                let (mut m, bad) = self.live_setup(&text);
+                for e in &bad {
+                    eprintln!("oos-ui: recall {}: left out: {}", p.display(), e);
                 }
+                self.apply_ref_looks(&crate::store::parse_ref_looks(&text, NREF));
                 (m.run, m.status) = (self.m.run, self.m.status);
                 // the text size is a preference of this screen, not part of a set-up
                 m.text_size = self.m.text_size;

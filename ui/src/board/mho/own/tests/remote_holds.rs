@@ -38,6 +38,38 @@ fn q(s: &mut Screen, line: &str) -> String {
     String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, line)).unwrap().trim().to_owned()
 }
 
+// Break it catches: a holdoff beyond the wait budget restoring the last accepted time, varying by sweep or
+// layout, or reaching the owner before the cap. A zero write is the minimum, including after a held request.
+#[test]
+fn holdoff_answers_the_wait_budget_on_every_input() {
+    for (mask, source) in layouts() {
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000);
+        for sweep in ["NORM", "AUTO"] {
+            s.scpi_line(&format!(":TRIG:SWE {sweep}"));
+            for (arg, expected) in [
+                ("0.0015", 0.0015f32),
+                ("1", 0.99),
+                ("8e-9", 8e-9),
+                ("0.99", 0.99),
+                ("0.990001", 0.99),
+                ("10", 0.99),
+                ("0", 8e-9),
+            ] {
+                let case = format!("{mask:#06b} CH{} {sweep} {arg}", source + 1);
+                let line = format!(":TRIG:HOLD {arg};:TRIG:HOLD?");
+                assert_eq!(q(&mut s, &line).parse::<f32>().unwrap(), expected, "{case}");
+                assert_eq!(q(&mut s, ":SYST:ERR?"), "0,\"No error\"", "{case}");
+                let before = Mho.want(&s.ui.m);
+                s.ui.step(0.02);
+                assert_eq!(q(&mut s, ":TRIGger:HOLDoff?").parse::<f32>().unwrap(), expected, "{case}");
+                assert_eq!(before.holdoff, f64::from(expected), "{case}");
+                assert_eq!(lock(&out).want.as_ref(), Some(&before), "{case}");
+            }
+        }
+    }
+}
+
 /// `set` and then `query`, in one line or two, before the screen's step: the answer then and after the step. The
 /// step holds nothing more: it publishes the request the command left.
 fn answered(s: &mut Screen, set: &str, query: &str, same_line: bool) -> (String, String) {

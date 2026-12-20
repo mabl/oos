@@ -440,6 +440,21 @@ acquisition mode. For example, with one input, Stray ready, Normal and a fixed 1
 200 ns/div at 500 MSa/s for Edge or a Slope trigger held to Edge. Pulse keeps its trigger and takes 100 ns/div
 at 500 MSa/s. Selecting 100 ns/div directly with Edge still gives 1 GSa/s.
 
+The Trigger menu and `:TRIGger:HOLDoff?` show the effective holdoff. The minimum is 8 ns, also selected by
+`:TRIG:HOLD 0`. The screen keeps requests up to 10 s for the live session. It limits holdoff to 990 ms in
+every sweep so that the setting also fits Auto. The 2 s Auto budget reserves 1 s for the record and Auto
+timeout and 10 ms for a poll. A live Normal sweep can wait longer than 2 s for a trigger.
+From 5 s, three steps down request 2 s, 1 s and 500 ms. The display stays at 990 ms for the
+first two steps. Writing 990 ms explicitly replaces the larger request. See the [SCPI reference](scpi.md#trigger-settings)
+for range errors. Host-tested only.
+
+Startup restore and slot recall take `holdoff` in seconds from the setup file. The last valid line wins;
+missing or invalid lines alone leave the 8 ns default. The screen applies the limit before showing the setup
+and reapplies the restored holdoff after the acquisition start seeds the minimum. `:SYST:GET? holdoff` and
+saved setups carry the effective seconds. Saving a 5 s request saves 0.99 s, so restoring that file starts
+the knob at 0.99 s. General request storage and saving requests belong to stages 5 and 13 of
+[ADR 9002](adr/code/9002-the-screen-keeps-requests-and-shows-effective-settings.md).
+
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.
 The own start is not the default (ADR 0010).

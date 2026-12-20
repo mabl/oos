@@ -67,7 +67,7 @@ pub const EDGE: [Setting; 3] = [
         ty: Ty::Seconds { ladder: holdoff_step, zero: Some("Off") },
         label: "Holdoff",
         #[cfg(test)]
-        doc: "The time after a trigger in which no other one is taken; 0 is off. The menu steps 1-2-5 from 100 ns.",
+        doc: "The time after a trigger in which no other one is taken. Zero selects 8 ns on the MHO900 own path and Off elsewhere. The menu steps 1-2-5 from 100 ns.",
         resets: RESETS,
         accept: Some((0.0, 10.0)),
         step: None,

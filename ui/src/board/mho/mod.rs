@@ -93,14 +93,11 @@ pub const OWN_ARG: &str = "--mho-own";
 /// tests (`held`).
 struct Held {
     acq: std::sync::atomic::AtomicU8,
-    /// Last accepted holdoff in the screen's units (f32 seconds).
-    holdoff: std::sync::atomic::AtomicU32,
 }
 
 impl Held {
     const fn new() -> Self {
-        use std::sync::atomic::{AtomicU32, AtomicU8};
-        Held { acq: AtomicU8::new(AcqMode::Normal as u8), holdoff: AtomicU32::new(0) }
+        Held { acq: std::sync::atomic::AtomicU8::new(AcqMode::Normal as u8) }
     }
 }
 
@@ -237,16 +234,14 @@ impl Board for Mho {
     /// While the own start's thread acquires (`own::ACTIVE`): first the start's scale, offset and trigger level into
     /// the screen, once (`own::seed`); then every setting the own start does not cover back at the first target's
     /// value, CH4's scale onto the grid, its offset and the level into their limits (`own::LIMITS`), and which were
-    /// put back, for the screen to say (`own_hold`); the held mode and holdoff kept for the next look.
+    /// put back, for the screen to say (`own_hold`); the held mode kept for the next look.
     fn hold_to(&self, m: &mut Model) -> Option<String> {
         #[cfg(target_os = "linux")]
         if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
-            held().holdoff.store(0, std::sync::atomic::Ordering::Relaxed);
             held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
             own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let (back, shape, channel) = own_hold(m)?;
-        held().holdoff.store(m.holdoff.to_bits(), std::sync::atomic::Ordering::Relaxed);
         held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
@@ -478,7 +473,7 @@ fn own_active() -> bool {
 }
 
 /// The screen's holds of `Mho::hold_to` on `m` without the seed and without keeping anything for the next look: the
-/// mode entry, `own_target_with_stray` and the holdoff, from the mode and holdoff held last. What was put
+/// mode entry, `own_target_with_stray` and the holdoff. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
     let Some((shape, channel)) = own_started() else {
@@ -499,10 +494,15 @@ fn own_hold(m: &mut Model) -> Option<(Vec<&'static str>, oos_hal::mho::first_fra
     };
     #[cfg(not(target_os = "linux"))]
     let mut back = own_target_with_stray(m, [None; 4], shape, test.is_some());
-    if let Err(why) = own_holdoff(m.holdoff as f64) {
-        m.holdoff = f32::from_bits(held().holdoff.load(std::sync::atomic::Ordering::Relaxed));
-        back.push(why);
+    // A seed or legacy model can still carry zero for the minimum. Edits arrive already resolved.
+    let request = Holdoff::from_screen(m.holdoff).unwrap_or_else(|| {
+        back.push("holdoff outside the stock range (8 ns to 10 s)");
+        Holdoff::MIN
+    });
+    if request.held() {
+        back.push(Holdoff::BUDGET);
     }
+    m.holdoff = request.effective();
     Some((back, shape, channel))
 }
 
@@ -1079,18 +1079,82 @@ fn edge_coupling(coupling: crate::model::TrigCoup) -> oos_hal::mho::first_frame:
     }
 }
 
-/// Model 0 means the stock minimum; like stock, values below 8 ns are programmed at 8 ns. Accept the screen's
-/// binary32 representation of the upper bound without letting that representation round the hardware time up.
+/// A session request in seconds. Zero is the minimum alias used by the setup and SCPI interfaces.
+/// Check incoming numbers before narrowing them to the screen's binary32 seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Holdoff(f64);
+
+pub(crate) enum HoldoffError {
+    Malformed,
+    Range,
+}
+
+impl Holdoff {
+    pub(crate) const MIN: Self = Self(oos_hal::mho::first_frame::HOLDOFF_FS as f64 / 1e15);
+    const MAX: f64 = oos_hal::mho::first_frame::HOLDOFF_STOCK_MAX_FS as f64 / 1e15;
+    const LIVE: f64 = oos_hal::mho::first_frame::HOLDOFF_LIVE_MAX_FS as f64 / 1e15;
+    pub(crate) const BUDGET: &str = "holdoff exceeds the own capture wait budget (990 ms maximum)";
+
+    /// Validate both SCPI and setup text before the settings row can round it to binary32.
+    pub(crate) fn parse(text: &str) -> Result<Self, HoldoffError> {
+        let seconds = text.parse::<f64>().map_err(|_| HoldoffError::Malformed)?;
+        if !seconds.is_finite() && !text.contains(['e', 'E']) {
+            return Err(HoldoffError::Malformed);
+        }
+        // A nonzero significand can underflow to zero. Only literal zero denotes the minimum.
+        let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+        if seconds == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            return Err(HoldoffError::Range);
+        }
+        Self::new(seconds).ok_or(HoldoffError::Range)
+    }
+
+    pub(crate) fn new(seconds: f64) -> Option<Self> {
+        if seconds == 0.0 {
+            return Some(Self::MIN);
+        }
+        (Self::MIN.0..=Self::MAX).contains(&seconds).then_some(Self(seconds))
+    }
+
+    pub(crate) fn from_screen(seconds: f32) -> Option<Self> {
+        if seconds == Self::MIN.0 as f32 {
+            Some(Self::MIN)
+        } else if seconds == Self::LIVE as f32 {
+            Some(Self(Self::LIVE))
+        } else {
+            Self::new(seconds.into())
+        }
+    }
+
+    pub(crate) fn held(self) -> bool {
+        self.0 > Self::LIVE
+    }
+
+    pub(crate) fn effective(self) -> f32 {
+        self.0.min(Self::LIVE) as f32
+    }
+
+    /// The settings row's first step is zero, followed by 100 ns.
+    pub(crate) fn ladder_value(self) -> f32 {
+        if self == Self::MIN {
+            0.0
+        } else {
+            self.0 as f32
+        }
+    }
+}
+
+/// The owner receives effective seconds only. Accept the screen representations of both endpoints
+/// and reject a request beyond the wait budget even if the screen's checks were missed.
 fn own_holdoff(seconds: f64) -> Result<i64, &'static str> {
     use oos_hal::mho::first_frame as ff;
-    let max = ff::HOLDOFF_LIVE_MAX_FS as f64 / 1e15;
-    if seconds == f64::from(max as f32) {
-        return Ok(ff::HOLDOFF_LIVE_MAX_FS);
+    let request =
+        if seconds == f64::from(seconds as f32) { Holdoff::from_screen(seconds as f32) } else { Holdoff::new(seconds) }
+            .ok_or("holdoff outside the stock range (8 ns to 10 s)")?;
+    if request.held() {
+        return Err(Holdoff::BUDGET);
     }
-    if !seconds.is_finite() || !(0.0..=ff::HOLDOFF_STOCK_MAX_FS as f64 / 1e15).contains(&seconds) {
-        return Err("holdoff outside the stock range (8 ns to 10 s)");
-    }
-    let fs = ((seconds * 1e15).round() as i64).max(ff::HOLDOFF_FS);
+    let fs = (request.0 * 1e15).round() as i64;
     ff::check_holdoff(fs)?;
     Ok(fs / ff::CLOCK_CYCLE_FS * ff::CLOCK_CYCLE_FS)
 }
@@ -1233,14 +1297,28 @@ mod tests {
     #[test]
     fn holdoff_keeps_the_stock_minimum_and_the_binary32_screen_limit() {
         use oos_hal::mho::first_frame as ff;
-        for seconds in [0.0, 1e-9, f64::from(8e-9f32)] {
+        for seconds in [0.0, 8e-9, f64::from(8e-9f32)] {
             assert_eq!(own_holdoff(seconds), Ok(ff::HOLDOFF_FS));
         }
         assert_eq!(own_holdoff(f64::from(0.99f32)), Ok(ff::HOLDOFF_LIVE_MAX_FS));
         assert_eq!(own_holdoff(0.001_500_001), own_holdoff(0.0015), "both requests encode the same tick");
-        for seconds in [0.991, 10.1, -0.01, f64::NAN] {
+        for seconds in [1e-9, 0.991, 10.1, -0.01, f64::NAN] {
             assert!(own_holdoff(seconds).is_err());
         }
+        let min = 8e-9f32;
+        let live = 0.99f32;
+        assert!(Holdoff::from_screen(min.next_down()).is_none());
+        assert_eq!(Holdoff::from_screen(min.next_up()).unwrap().effective(), min.next_up());
+        assert_eq!(own_holdoff(min.next_up().into()), Ok(ff::HOLDOFF_FS));
+        assert_eq!(Holdoff::from_screen(live.next_down()).unwrap().effective(), live.next_down());
+        assert!(!Holdoff::from_screen(live).unwrap().held());
+        assert!(Holdoff::from_screen(live.next_up()).unwrap().held());
+        assert!(own_holdoff(live.next_down().into()).unwrap() < ff::HOLDOFF_LIVE_MAX_FS);
+        assert!(own_holdoff(live.next_up().into()).is_err());
+        for seconds in [10f32.next_down(), 10.0] {
+            assert_eq!(Holdoff::from_screen(seconds).unwrap().effective(), live);
+        }
+        assert!(Holdoff::from_screen(10f32.next_up()).is_none());
     }
 
     #[test]

@@ -152,14 +152,25 @@ command does not take is refused with `-224`. The scale, the delay, the fine swi
 The values of the Trigger menu, their `:TRIGger` commands and their keys in a setup file. They are declared once, in
 `ui/model/src/settings/trigger.rs`; this table is written from there
 (`OOS_BLESS=1 cargo test --locked -q settings::tests` in `ui/model/`), and a test fails when the two differ. A value a
-command does not take is refused with `-224`.
+command does not take is refused with `-224`, except for the range error below.
+
+On the [MHO900 own path](mho.md), `:TRIGger:HOLDoff` accepts 8 ns through 10 s in seconds. Zero selects
+the 8 ns minimum. A number outside that range other than zero queues `-222`; a missing, malformed or
+nonfinite argument queues `-224`. Both leave the request unchanged. The query answers the effective
+holdoff immediately: `:TRIG:HOLD 1;:TRIG:HOLD?` returns `9.900000E-01` without an error, and
+`:TRIG:HOLD 0;:TRIG:HOLD?` returns `8.000000E-09`.
+
+The case-sensitive setup key `holdoff` has no aliases. The separate key `hold` sets the data hold time for
+the setup/hold trigger. On this path `:SYST:SET holdoff = 5` applies the same
+checks and wait limit as `:TRIG:HOLD 5`. `:SYST:GET? holdoff` returns `0.99`, the effective seconds written
+to setup files. The larger request lasts for the live session only.
 
 <!-- settings:trigger:begin -->
 | Command | Takes | Setup key | Trigger menu | What it does |
 | --- | --- | --- | --- | --- |
 | `:TRIGger:EDGE:SLOPe[?]` | `POSitive`, `NEGative`, `RFALl`, or any word that starts with a short form | `slope` | Slope | The edge that triggers; also of the slope, timeout and Nth edge triggers, and A of the delay trigger. |
 | `:TRIGger:SWEep[?]` | `AUTO`, `NORMal`, `SINGle`, or any word that starts with a short form | `trig_mode` | Sweep | Auto draws without a trigger after a while, Normal only on a trigger, Single once; the menu's Single also starts the acquisition. |
-| `:TRIGger:HOLDoff[?]` | seconds from 0 to 10 | `holdoff` | Holdoff | The time after a trigger in which no other one is taken; 0 is off. The menu steps 1-2-5 from 100 ns. |
+| `:TRIGger:HOLDoff[?]` | seconds from 0 to 10 | `holdoff` | Holdoff | The time after a trigger in which no other one is taken. Zero selects 8 ns on the MHO900 own path and Off elsewhere. The menu steps 1-2-5 from 100 ns. |
 | `:TRIGger:NREJect[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `trig_nrej` | Noise reject | A wider hysteresis of the trigger comparator (the values by scale: docs/protocols/trigger.md 2.3). |
 | none | a choice of the auto set-up, not of the trigger | `auto_nrej` | Auto noise rej. | The auto set-up sets noise reject from the noise on the flat levels of the trigger signal. |
 | `:TRIGger:COUPling[?]` | `DC`, `AC`, `LFReject`, `HFReject` | `trig_coup` | Coupling | A filter in the trigger path of the edge trigger; the trace keeps the channel's coupling (docs/protocols/trigger.md 2.5). |

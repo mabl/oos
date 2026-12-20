@@ -164,7 +164,7 @@ print(scope.query('*IDN?'))
 | `:TRIGger:SWEep[?]` | `AUTO\|NORMal\|SINGle` |
 | `:TRIGger:STATus?` | `TD` (triggered), `WAIT`, `AUTO`, `STOP` |
 | `:TRIGger:COUPling[?]` | `DC\|AC\|LFR\|HFR` |
-| `:TRIGger:HOLDoff[?]` | 0 to 10 s |
+| `:TRIGger:HOLDoff[?]` | 0 to 10 s. On the [MHO900 own path](../docs/scpi.md#trigger-settings), 0 selects 8 ns, the range is 8 ns to 10 s and the query shows at most 990 ms. |
 | `:TRIGger:NREJect[?]` | noise reject on/off |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn`, `Rn`, `D0`..`D15` |
 | `:TRIGger:EDGE:LEVel[?]` | volts |

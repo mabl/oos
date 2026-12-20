@@ -3231,6 +3231,17 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(lock(&out).status.contains("990 ms maximum"));
         assert_eq!(writes(&b, 0x2084), [375_000], "refusal leaves the previous holdoff in place");
+
+        for auto in [false, true] {
+            let mut w = want_at(auto, 0.0, 0.0);
+            w.holdoff = f64::from(super::super::Holdoff::new(5.0).unwrap().effective());
+            let mut b = Board { ready: 1, ..Default::default() };
+            assert_eq!(own().pass(&mut b, &shared(w), &mut ok).unwrap(), Pass::Published(1));
+            let arm = b.log.iter().position(|&(op, r, w)| op == 'w' && r == 0x4004 && w & ff::SCU_RUN != 0).unwrap();
+            for reg in [0x2084, 0x2274] {
+                assert!(b.log[..arm].contains(&('w', reg, 247_500_000)), "990 ms in 4 ns ticks, AUTO={auto}");
+            }
+        }
     }
 
     #[test]

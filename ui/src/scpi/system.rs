@@ -42,6 +42,13 @@ impl Scpi {
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {
             if kw(nodes[1], "SET") && !query {
+                #[cfg(oos_board = "mho")]
+                if let Some((key, value)) = arg.split_once('=') {
+                    if key.trim() == "holdoff" && ui.own_holdoff_active() {
+                        self.own_holdoff_cmd(ui, value.trim());
+                        return None;
+                    }
+                }
                 let single = |m: &Model| m.trig_mode == TrigMode::Single && m.run == RunState::Run;
                 let entered = !single(&ui.m);
                 let r = arg

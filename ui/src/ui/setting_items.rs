@@ -158,6 +158,13 @@ impl Ui {
             return true;
         }
         let Some((s, n)) = row(it) else { return false };
+        #[cfg(oos_board = "mho")]
+        if it == Item::TrigHoldoff && self.own_holdoff_active() {
+            if let crate::settings::Ty::Seconds { ladder, .. } = s.ty {
+                self.step_own_holdoff(ladder, d);
+                return true;
+            }
+        }
         let before = (s.get)(&self.m, n);
         let bode_mode = self.m.bode_mode;
         s.step(&mut self.m, n, d);

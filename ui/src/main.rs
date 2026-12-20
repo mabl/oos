@@ -764,7 +764,7 @@ fn restore_setup(ui: &mut Ui) {
     match std::fs::read_to_string(setup_path) {
         Ok(t) => {
             // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
-            let (m, bad) = store::parse_setup_lenient(&t);
+            let (m, bad) = ui.live_setup(&t);
             for e in &bad {
                 eprintln!("oos-ui: {}: left out: {}", SETUP_FILE, e);
             }

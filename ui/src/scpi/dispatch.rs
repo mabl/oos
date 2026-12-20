@@ -327,6 +327,11 @@ impl Scpi {
         // a silent physical-channel alias inside Model::trigger().
         if nodes.first().is_some_and(|node| kw(node, "TRIGger")) {
             let last = nodes.last().copied().unwrap_or("");
+            #[cfg(oos_board = "mho")]
+            if !query && nodes.len() == 2 && kw(last, "HOLDoff") && ui.own_holdoff_active() {
+                self.own_holdoff_cmd(ui, arg);
+                return Some(None);
+            }
             if nodes.len() == 3 && kw(nodes[1], "PULSe") && !query && ui.m.trig_type != TrigType::Pulse {
                 self.push_err("-221,\"Select Pulse before setting its trigger controls\"".into());
                 return Some(None);
@@ -752,6 +757,16 @@ impl Scpi {
             }
         }
         None
+    }
+
+    #[cfg(oos_board = "mho")]
+    pub(super) fn own_holdoff_cmd(&mut self, ui: &mut Ui, arg: &str) {
+        use crate::board::mho::{Holdoff, HoldoffError};
+        match Holdoff::parse(arg) {
+            Ok(request) => ui.set_own_holdoff(request),
+            Err(HoldoffError::Range) => self.push_err(format!("-222,\"Data out of range\" {}", arg)),
+            Err(HoldoffError::Malformed) => self.push_err(format!("-224,\"Illegal parameter value\" {}", arg)),
+        }
     }
 
     /// A value a known header does not take: -224 with the value, and the command counts as answered (`exec_cmd` sees

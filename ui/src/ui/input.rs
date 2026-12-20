@@ -446,6 +446,8 @@ impl Ui {
         let mut fresh = Model::default();
         fresh.keep_session(&self.m);
         self.m = fresh;
+        #[cfg(oos_board = "mho")]
+        self.default_own_holdoff();
         self.m.meas = meas;
         (self.m.quick, self.m.text_size) = (quick, text_size);
         self.bus_auto = None;

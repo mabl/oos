@@ -140,6 +140,10 @@ its own front-end offset table with the effective input scale and probe. Remove 
    8 ns through 10 s with `-222`; the internal default zero denotes the minimum. Keep requests above 990 ms
    through 10 s held at 990 ms, including in Normal sweep. Timer tick encoding belongs to the hardware plan.
 
+**Holdoff clarification (2026-12-20).** The zero exception in rule 6 includes public SCPI writes. Earlier
+OOS accepted `:TRIG:HOLD 0`, and stock read back 8 ns for zero on unit 2. Keep zero as an alias for the
+8 ns minimum in both SCPI and setup files. Reject nonzero requests below 8 ns.
+
 `fit_platform` (`ui/src/platform.rs:31-73`) still handles absent counter, LA, generator and physical inputs,
 and its 50 Ohm scale cap (38-44). Board feature checks stay outside evaluation. **Never enable or persist
 50 Ohm.** On the own path `:CHAN:IMP FIFT` (also `:CHAN1:IMP FIFT`) has no header (`-113`).

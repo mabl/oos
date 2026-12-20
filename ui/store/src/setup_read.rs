@@ -761,12 +761,17 @@ pub fn parse_setup_lenient(text: &str, r: &dyn Registries) -> (Model, Vec<String
 /// `parse_setup_lenient` with the key of each line left out beside its reason; a line without `=` is named by its
 /// first word, so that a caller can tell which settings the file did not give.
 pub fn parse_setup_keyed(text: &str, r: &dyn Registries) -> (Model, Vec<(String, String)>) {
-    let mut bad = Vec::new();
-    let m = parse_lines(text, &mut bad, r);
-    (m, bad)
+    parse_setup_with(text, r, |m, k, v| set(m, k, v, r))
 }
 
-fn parse_lines(text: &str, bad: &mut Vec<(String, String)>, r: &dyn Registries) -> Model {
+/// As `parse_setup_keyed`, with a setter that can validate a setting in its original text before conversion.
+/// Like `set`, the setter must leave the model unchanged on error.
+pub fn parse_setup_with(
+    text: &str,
+    r: &dyn Registries,
+    mut take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,
+) -> (Model, Vec<(String, String)>) {
+    let mut bad = Vec::new();
     let mut m = Model::default();
     let mut proto_missing = false;
     for (ln, line) in text.lines().enumerate() {
@@ -779,7 +784,7 @@ fn parse_lines(text: &str, bad: &mut Vec<(String, String)>, r: &dyn Registries) 
                 continue;
             }
         };
-        if let Err(e) = set(&mut m, k, v, r) {
+        if let Err(e) = take(&mut m, k, v) {
             proto_missing |= k == "dec_proto";
             bad.push((k.to_string(), format!("line {}: {}: {}", ln + 1, k, e)));
         }
@@ -814,5 +819,5 @@ fn parse_lines(text: &str, bad: &mut Vec<(String, String)>, r: &dyn Registries) 
     if m.zscale > m.tscale {
         m.zscale = m.tscale;
     }
-    m
+    (m, bad)
 }

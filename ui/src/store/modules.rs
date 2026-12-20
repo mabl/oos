@@ -73,6 +73,15 @@ pub fn parse_setup_lenient(text: &str) -> (Model, Vec<String>) {
     oos_store::parse_setup_lenient(text, &Modules)
 }
 
+#[cfg(oos_board = "mho")]
+pub fn parse_setup_with(
+    text: &str,
+    take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,
+) -> (Model, Vec<String>) {
+    let (m, bad) = oos_store::parse_setup_with(text, &Modules, take);
+    (m, bad.into_iter().map(|(_, e)| e).collect())
+}
+
 /// A setup file on top of the default set-up, with the key and reason of each line it could not take
 /// (`oos_store::parse_setup_keyed`).
 #[cfg(oos_board = "mho")]

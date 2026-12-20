@@ -98,6 +98,8 @@ mod graphics;
 #[cfg(test)]
 mod interplay_tests;
 mod mathwave;
+#[cfg(oos_board = "mho")]
+mod mho_holdoff;
 mod monitor;
 mod picture;
 mod reference_decode;
@@ -766,6 +768,8 @@ pub struct Ui {
     load_slot_ask: bool,
     load_destination: Option<usize>,
     pub m: Model,
+    #[cfg(oos_board = "mho")]
+    holdoff: mho_holdoff::Session,
     pub src: Source,
     pub ph: Phosphor,
     pub phz: Phosphor,

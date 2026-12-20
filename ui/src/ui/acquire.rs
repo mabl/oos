@@ -620,6 +620,8 @@ impl Ui {
                 self.mark_changed();
                 self.toast(&why);
             }
+            #[cfg(oos_board = "mho")]
+            self.apply_own_holdoff();
         }
     }
 
