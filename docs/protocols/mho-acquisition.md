@@ -807,7 +807,8 @@ record at the time base, by the rule Normal's Auto follows (stock's rate where i
 stock rate, which the own path does not take, and was held to Normal). Average's provisional bound is 50M on one input
 and 25M on a pair (`average_depth_bound`; three or four inputs keep Normal). While Average is applied, a deeper explicit
 depth takes the bound, named in the line of settings not applied; where Average is then not covered at the time base and
-is held to Normal, the bound does not apply and Normal takes the depth asked (CH1 at 200 us/div: 100M, not 50M). A depth
+is held to Normal, the bound does not apply. Normal takes the depth asked unless it would select 1 GSa/s
+by fallback (one input at 2 ms/div: 25M becomes 10M at 500 MSa/s). A depth
 the lanes do not cover (a pair's 100M) falls back to 10k first in every mode. So a depth and Average end alike in either
 order, Auto included. One exception remains while remote commands are held one at a time: Average sent first is held
 against the depth in force when it arrives, so from a depth Average does not cover at the time base (10M at 200 us/div)
@@ -1177,6 +1178,16 @@ deficit. A reference is not permission to load a filter with insufficient
 accumulator headroom.
 
 #### Single-input Normal acquisition at 1 GSa/s
+
+Only a direct Normal Edge request on the acquired input can select this rate. If the screen substitutes
+the source, trigger type, mode or depth, it checks the resulting record with the owner's rate cells.
+Where that record would run at 1 GSa/s, it chooses the closest safe depth in points at the same time base,
+preferring the shorter record on a tie. With one input at 1 us/div, 10k becomes 1k at 50 MSa/s. If only
+1k fits in memory, 100 ns/div moves to 200 ns/div at 500 MSa/s.
+
+The published request authorizes 1 GSa/s only when the screen selects that rate. The preview and
+owner both check this permission and Stray readiness. A new Stray table cannot promote an earlier
+publication.
 
 The own path admits exactly 1 GSa/s above 500 MSa/s, with one active input,
 1 MΩ, an edge trigger and the analogue 20 MHz limit. The hardware lane maximum

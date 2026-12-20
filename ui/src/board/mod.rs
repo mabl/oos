@@ -217,7 +217,12 @@ pub trait Board: Sync + 'static {
     /// While the board's acquisition applies only some settings: the model's others put back at what the board
     /// acquires, and a line naming them for the screen (a refusal the user sees); None when nothing was put back. The
     /// default holds nothing.
-    fn hold_to(&self, _: &mut Model, _: [Option<f32>; 4]) -> Option<String> {
+    fn hold_to(
+        &self,
+        _: &mut Model,
+        _: [Option<f32>; 4],
+        #[cfg(oos_board = "mho")] _: Option<mho::selection::Start>,
+    ) -> Option<String> {
         None
     }
     /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System

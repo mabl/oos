@@ -71,6 +71,38 @@ fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() 
     }
 }
 
+fn published_substitute() -> (Screen, crate::board::Want, Own) {
+    use crate::board::mho::test_stray_ready;
+    test_stray_ready(false);
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 1e-6, 10_000);
+    s.edit(":CHAN1:BWL 20M;:TRIG:EDGE:SOUR CHAN2;:SINGLE");
+    let w = lock(&out).want.clone().unwrap();
+    assert_eq!((w.trig.ch, w.chans[0].vertical.bw_mhz, w.single), (1, 20, true));
+    let mut o = super::native_record::owner(1);
+    super::valid_stray(&mut o);
+    test_stray_ready(true);
+    (s, w, o)
+}
+
+#[test]
+fn rate_permission_at_the_ready_owner_before_the_next_step() {
+    let (_, mut w, mut o) = published_substitute();
+    let shape = o.scope().shape;
+    let a = effective(shape, &w, 0, false).unwrap();
+    o.check_request(&a).unwrap();
+    let k = a.vertical.unwrap();
+    let h = o.requested_horizontal(&k).unwrap();
+    assert_eq!(shape.view(&h, k.processing, o.cells(&k)).unwrap().rate, ff::RATE_MAX);
+    let mut board = Board { mask: Some(shape.mask()), ..Default::default() };
+    o.follow(&mut board, &HwShared::default(), k).unwrap();
+    assert_eq!(o.view.rate, ff::RATE_MAX);
+    w.chans[0].fifty = true;
+    assert!(o.check_request(&effective(shape, &w, 0, false).unwrap()).is_err());
+    w.own_seeded = false;
+    assert!(effective(shape, &w, 0, false).is_none());
+}
+
 #[test]
 fn dc50_is_refused_before_the_first_step_and_on_inactive_inputs() {
     let out = HwShared::default();
@@ -670,7 +702,7 @@ fn a_depth_and_high_res_end_alike_in_either_order() {
 /// From 10k and 10M at 20 us to 20 ms/div, every depth and Auto set before `:ACQ:TYPE {mode}` and after it end alike
 /// on every layout with its first input as the source (with `every_source` also each other input, for Auto and 1M at
 /// 200 us/div: the source sets trigger and delay words, not the depth rules): the mode applied where the own path
-/// covers it, at the depth asked within the lanes and the mode's `bound`, else Normal at the depth asked; the same
+/// covers it, at the depth asked within the lanes and the mode's `bound`, else Normal below 1 GSa/s; the same
 /// holds named; and the holds at the step only alike. Held one command at a time, the mode sent first from 10M
 /// is held against 10M where it does not cover it, and the depth sent after it is then Normal's.
 fn a_depth_and_a_mode_end_alike_in_either_order(
@@ -736,7 +768,9 @@ fn a_depth_and_a_mode_end_alike_in_either_order(
                         "NORM" => {
                             assert!(named.contains(&MODE) && !named.contains(&AVERAGE_BOUND), "{case}: {named:?}");
                             assert!(d != 0 || !takes, "{case}: the mode with Auto not applied");
-                            if d != 0 {
+                            if shape.lanes() == 1 && tdiv == 2e-3 && lanes == 25_000_000 {
+                                assert_eq!((got, rate), (10_000_000, 500e6), "{case}: Normal by fallback");
+                            } else if d != 0 {
                                 assert_eq!(got, lanes, "{case}: the depth asked, in Normal: {depth_first}");
                             }
                         }

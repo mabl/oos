@@ -17,6 +17,8 @@ mod frames;
 #[cfg(target_os = "linux")]
 mod own;
 pub(crate) mod retained;
+pub(crate) mod selection;
+pub(crate) use selection::Selection;
 
 use super::{Board, PanelCmd, Slow, Zone};
 use crate::model::{AcqMode, Coupling, GenCh, Model, TrigMode};
@@ -56,6 +58,8 @@ pub struct Want {
     /// the screen holds the own start's scale, offset and trigger level (`own::seed`): only then does the own start's
     /// thread arm anything, and with the screen's settings
     pub own_seeded: bool,
+    /// Only a screen projection that selected 1 GSa/s authorizes that cell.
+    pub high_rate: bool,
 }
 
 /// One channel on: its number (1 to 4), its scale at the BNC in V/div, the probe's ratio (the frames are volts at the
@@ -187,6 +191,7 @@ impl Board for Mho {
             holdoff: m.holdoff as f64,
             delay: m.delay as f64,
             own_seeded: own_seeded(),
+            high_rate: m.bw_held,
             depth: (m.mdepth != 0).then(|| {
                 let (rate, depth) = m.srate_depth();
                 let depth = if own_seeded() { crate::model::mdepths()[m.mdepth].1 } else { depth };
@@ -234,8 +239,8 @@ impl Board for Mho {
     }
 
     /// Apply the own path's limits after the screen has merged the hand-over with its requests.
-    fn hold_to(&self, m: &mut Model, offsets: [Option<f32>; 4]) -> Option<String> {
-        let (back, shape, channel) = own_hold(m, offsets)?;
+    fn hold_to(&self, m: &mut Model, offsets: [Option<f32>; 4], start: Option<selection::Start>) -> Option<String> {
+        let (back, shape, channel) = own_hold(m, offsets, start)?;
         held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
@@ -482,30 +487,28 @@ fn own_active() -> bool {
 fn own_hold(
     m: &mut Model,
     offsets: [Option<f32>; 4],
+    start: Option<selection::Start>,
 ) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
-    let Some((shape, channel)) = own_started() else {
+    let Some(selection::Start { shape, ready, ceiling }) = start else {
         m.bw_held = false;
         return None;
     };
-    let test = test_own_hold_get();
     if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
         && shape.supports_processing(own_processing(m))
     {
         own_mode_entry(m);
     }
     #[cfg(target_os = "linux")]
-    let tables = test.is_none().then(|| crate::board::lock(&own::LIMITS));
+    let tables = test_own_hold_get().is_none().then(|| crate::board::lock(&own::LIMITS));
     #[cfg(target_os = "linux")]
     let limits = tables.as_ref().map_or([None; 4], |t| t.each_ref().map(Option::as_ref));
-    #[cfg(target_os = "linux")]
-    let ready = stray_ready();
     #[cfg(not(target_os = "linux"))]
-    let (limits, ready) = ([None; 4], test.is_some());
+    let limits = [None; 4];
     #[cfg(test)]
     let books = TEST_BOOKS.with_borrow(Clone::clone);
     #[cfg(test)]
     let limits = books.as_ref().map_or(limits, |t| t.each_ref().map(Option::as_ref));
-    let mut back = target_with_offsets(m, limits, shape, ready, own_ceiling(shape), offsets);
+    let mut back = target_with_offsets(m, limits, shape, ready, ceiling, offsets);
     // A seed or legacy model can still carry zero for the minimum. Edits arrive already resolved.
     let request = Holdoff::from_screen(m.holdoff).unwrap_or_else(|| {
         back.push("holdoff outside the stock range (8 ns to 10 s)");
@@ -515,7 +518,7 @@ fn own_hold(
         back.push(Holdoff::BUDGET);
     }
     m.holdoff = request.effective();
-    Some((back, shape, channel))
+    Some((back, shape, shape.trigger().index()))
 }
 
 /// The layout the own start acquires and its first source; None where no own path acquires.
@@ -586,22 +589,18 @@ pub(crate) fn held_model(m: &Model) -> Model {
 }
 
 pub(crate) fn apply_holds(m: &mut Model) {
-    own_hold(m, [None; 4]);
+    own_hold(m, [None; 4], selection::Start::current());
 }
 
-fn trigger_input(shape: oos_hal::mho::first_frame::AcquisitionShape, source: usize) -> usize {
-    if source < 4 && shape.mask() & (1 << source) != 0 {
-        source
-    } else {
-        shape.trigger().index()
-    }
+fn selection(shape: oos_hal::mho::first_frame::AcquisitionShape, m: &Model) -> Selection {
+    let source = (m.trig_ref.is_none() && m.trig_la.is_none()).then_some(m.trig_src);
+    Selection::resolve(shape, source, m.trig_type, m.trig_when)
 }
 
 /// The source guard needs only the started layout. The edit still
 /// compares the levels restored by the full hold.
 pub(crate) fn same_trigger_input(before: &Model, after: &Model) -> bool {
-    own_started()
-        .is_some_and(|(shape, _)| trigger_input(shape, before.trig_src) == trigger_input(shape, after.trig_src))
+    own_started().is_some_and(|(shape, _)| selection(shape, before).source == selection(shape, after).source)
 }
 
 /// The complete capture view for an already held screen. In STOP this is
@@ -975,6 +974,19 @@ fn target_with_offsets(
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
     offsets: [Option<f32>; 4],
 ) -> Vec<&'static str> {
+    let direct = selection(shape, m).direct_edge && m.acq == AcqMode::Normal;
+    resolve_target(m, limits, shape, stray_ready, ceiling, offsets, direct)
+}
+
+fn resolve_target(
+    m: &mut Model,
+    limits: [Option<&OffsetLimits>; 4],
+    shape: oos_hal::mho::first_frame::AcquisitionShape,
+    stray_ready: bool,
+    ceiling: oos_hal::mho::first_frame::DepthCeiling,
+    offsets: [Option<f32>; 4],
+    direct: bool,
+) -> Vec<&'static str> {
     use crate::model::{tscales, TrigType};
     use oos_hal::mho::first_frame as ff;
     let mut back = Vec::new();
@@ -984,9 +996,10 @@ fn target_with_offsets(
         }
         differs
     };
-    let active = |c: usize| c < 4 && shape.mask() & (1 << c) != 0;
-    if pin(!active(m.trig_src) || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
-        let source = trigger_input(shape, m.trig_src);
+    let selected = selection(shape, m);
+    let active = |c: usize| selected.on[c];
+    if pin(m.trig_src != selected.source || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
+        let source = selected.source;
         if shape.lanes() != 1 {
             m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
         } else {
@@ -1004,11 +1017,14 @@ fn target_with_offsets(
     if pin(!shape.supports_processing(own_processing(m)), "the acquisition mode") {
         m.acq = AcqMode::Normal;
     }
-    // An unsupported trigger becomes Edge before choosing rate cells: Edge can admit 1 GSa/s.
-    if pin(!matches!(m.trig_type, TrigType::Edge | TrigType::Pulse), "the trigger type") {
-        m.trig_type = TrigType::Edge;
+    if pin(m.trig_type != selected.trigger, "the trigger type") {
+        m.trig_type = selected.trigger;
+    }
+    if pin(m.trig_when != selected.condition, "the pulse width condition") {
+        m.trig_when = selected.condition;
     }
     let depths = crate::model::mdepths();
+    let requested_depth = m.mdepth;
     let points = |i: usize| depths.get(i).map_or(0, |d| d.1);
     // a depth the lanes do not cover falls back to 10k in every mode before Average's limit is judged, so that a depth
     // set before Average is entered and one set in it end alike (a pair's 100M: 10k either way)
@@ -1029,11 +1045,18 @@ fn target_with_offsets(
     if pin(points(m.mdepth) > u64::from(ceiling.points()), DEPTH_CEILING_HOLD) {
         m.mdepth = selector.unwrap_or(m.mdepth);
     }
-    let depth = points(m.mdepth) as u32;
     let ts = tscales();
-    // the owner's rate cells (`own::cells_of`): the 1 GSa/s cell only with the Stray table, an edge and Normal; a stock
-    // rate above those admitted is taken at 500 MSa/s, so that the time base stays
     let cells = ff::RateCells::when(stray_ready, m.trig_type == TrigType::Edge, own_processing(m));
+    let replaced_auto = m.mdepth == 0
+        && ff::timebase_key(ts[m.tscale].into())
+            .is_some_and(|fs| auto_within(ff::AUTO_DEPTH, fs, shape, cells, ceiling) != ff::AUTO_DEPTH);
+    if !direct || m.mdepth != requested_depth || replaced_auto {
+        pin(
+            selection::guard_high_rate(m, shape, ceiling, stray_ready),
+            "1 GSa/s requires a direct Normal Edge request",
+        );
+    }
+    let depth = points(m.mdepth) as u32;
     // Auto keeps its record where it fits; above the ceiling the selector within it stands in, judged on its own.
     let at = |i: usize| {
         let timebase_fs = ff::timebase_key(ts[i] as f64)?;
@@ -1059,7 +1082,7 @@ fn target_with_offsets(
         m.acq = AcqMode::Normal;
         m.mdepth = before_bound;
         back.retain(|&w| w != AVERAGE_BOUND_HOLD && w != DEPTH_CEILING_HOLD);
-        back.extend(target_with_offsets(m, limits, shape, stray_ready, ceiling, offsets));
+        back.extend(resolve_target(m, limits, shape, stray_ready, ceiling, offsets, false));
         return back;
     }
     if pin(step != m.tscale, "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
@@ -1076,12 +1099,6 @@ fn target_with_offsets(
         let delay = screen_position(m.delay, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
             m.delay = screen_delay(delay, v.dt, limit);
-        }
-    }
-    if m.trig_type == TrigType::Pulse {
-        use crate::model::WhenKind;
-        if pin(matches!(m.trig_when, WhenKind::Off | WhenKind::Out), "the pulse width condition") {
-            m.trig_when = WhenKind::Gt;
         }
     }
     if pin(m.la.on, "the logic analyser") {
@@ -1241,8 +1258,9 @@ fn hold_inputs(
 ) {
     let trig_coup = m.trig_coupling();
     for (c, k) in m.ch.iter_mut().enumerate() {
-        if pin(k.coupling == Coupling::Dc50, "50 Ohm") {
-            k.coupling = Coupling::Dc;
+        let coupling = Selection::coupling(k.coupling);
+        if pin(k.coupling != coupling, "50 Ohm") {
+            k.coupling = coupling;
         }
         if !active(c) {
             continue;
@@ -1294,12 +1312,12 @@ fn hold_vertical(
         set_scale(k, nv);
         nv
     });
-    let bw = crate::model::BWS.get(k.bw).map_or(0, |b| b.1);
-    if pin(bw != 0 && bw != 20, "the bandwidth limit (20 MHz only)") {
-        k.bw = crate::model::BW_AUTO;
+    let supported = Selection::band(true, k.bw);
+    if pin(k.bw != supported, "the bandwidth limit (20 MHz only)") {
+        k.bw = supported;
     }
     let probe = (k.probe as f64).max(1e-9);
-    let band = usize::from(high || bw == 20);
+    let band = usize::from(high || k.bw == crate::model::BW_20M);
     let limit = match limits {
         Some(l) => l[band].iter().find(|x| x.0 == scale).and_then(|x| x.1),
         None => Some(ff::nominal_offset_limit_nv(scale)),
@@ -1596,7 +1614,9 @@ mod tests {
             assert!(held.contains(&name), "{held:?}");
         }
         assert_eq!(m.ch.each_ref().map(|c| c.on), [true, false, false, true]);
-        assert_eq!(m.trigger_wave(), WaveId::Ch(3));
+        assert_eq!(m.trigger_wave(), WaveId::Ch(0));
+        assert_eq!(m.trig_level, 0.02);
+        m.set_trigger_wave(WaveId::Ch(3), false);
         assert_eq!(m.trig_level, 0.03);
         m.set_trigger_wave(WaveId::Ch(1), false);
         own_target_shape(&mut m, [None; 4], pair);
@@ -1877,10 +1897,10 @@ mod tests {
     #[test]
     fn nothing_is_held_without_the_own_start() {
         let mut m = Model::default();
-        assert_eq!(Mho.hold_to(&mut m, [None; 4]), None);
+        assert_eq!(Mho.hold_to(&mut m, [None; 4], selection::Start::current()), None);
         assert_eq!(m, Model::default());
         m.bw_held = true;
-        assert_eq!(Mho.hold_to(&mut m, [None; 4]), None);
+        assert_eq!(Mho.hold_to(&mut m, [None; 4], selection::Start::current()), None);
         assert_eq!(m, Model::default(), "no 20 MHz hold outlasts the own start");
     }
 
@@ -2019,23 +2039,24 @@ mod tests {
     }
 
     // Break it catches: an edit that leaves the 1 GSa/s cell (a pulse trigger, a faster time base) leaving every input
-    // at 20 MHz instead of its request; Average, which the cell's rate does not take, held back to Normal but the band
-    // released in that look (the next look held it again).
+    // at 20 MHz instead of its request, or a refused Average entering that cell through Normal.
     #[test]
     fn a_refused_1_gsas_edit_returns_every_input_to_its_request() {
         use crate::model::{TrigType, BW_20M, BW_AUTO, BW_FULL};
         let edits: [fn(&mut Model); 3] =
             [|m| m.trig_type = TrigType::Pulse, |m| m.acq = AcqMode::Average, |m| m.tscale = timebase(5e-7)];
         for i in 0..4 {
-            for (edit, stays) in edits.into_iter().zip([false, true, false]) {
+            for edit in edits {
                 let asked = [BW_FULL, BW_AUTO, BW_20M, BW_FULL];
                 let (mut m, shape) = gigasample(i, asked);
                 hold(&mut m, shape);
                 assert!(m.bw_held);
                 edit(&mut m);
                 hold(&mut m, shape);
-                assert_eq!((requests(&m), m.bw_held, m.acq), (asked, stays, AcqMode::Normal), "CH{}", i + 1);
-                assert!((0..4).all(|c| m.effective_bw(c) == if stays { BW_20M } else { asked[c] }));
+                assert_eq!((requests(&m), m.bw_held, m.acq), (asked, false, AcqMode::Normal), "CH{}", i + 1);
+                assert!((0..4).all(|c| m.effective_bw(c) == asked[c]));
+                assert!(hold(&mut m, shape).is_empty());
+                assert!(!m.bw_held);
             }
         }
     }

@@ -35,7 +35,6 @@ impl Effective {
         for c in 0..NCH {
             model.ch[c].bw = model.effective_bw(c);
         }
-        model.bw_held = false;
         model.trig_kept = Default::default();
         model.sweep_before_single = TrigMode::Auto;
         model.active = 0;

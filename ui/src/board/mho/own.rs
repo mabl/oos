@@ -120,6 +120,7 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
 /// the probe tip), the time base's step of the grid (None off it), the depth (None for Auto), the position in fs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
+    high_rate: bool,
     processing: ff::Processing,
     slope: Slope,
     filter: ff::EdgeFilter,
@@ -274,6 +275,7 @@ fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, so
             let source = !grouped || c.ch == w.trig.ch;
             let pulse = if source { w.trig.pulse } else { None };
             let wanted = Wanted {
+                high_rate: w.high_rate && !grouped && w.trig.ch == channel + 1 && w.la.is_none(),
                 processing: w.processing,
                 // The edge slope is not part of a pulse trigger (`Wanted::trigger`).
                 slope: if pulse.is_some() { Slope::Rising } else { w.trig.slope },
@@ -324,10 +326,10 @@ fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, so
 }
 
 /// The rate cells of the request `w` (`RateCells::when`): the 1 GSa/s cell where the input's Stray table is ready
-/// (`stray_ready`, the owner's `Own::stray`), the trigger is an edge and the mode Normal. The screen's holds judge a
-/// setting with the same (`own_target_within`), so that the owner, its preview and the screen take one view of it.
+/// (`stray_ready`, the owner's `Own::stray`), the trigger is an edge and the mode Normal. Readiness alone
+/// cannot promote an earlier publication. The screen must also have selected that cell.
 fn cells_of(stray_ready: bool, w: &Wanted) -> ff::RateCells {
-    ff::RateCells::when(stray_ready, w.pulse.is_none(), w.processing)
+    ff::RateCells::when(stray_ready && w.high_rate, w.pulse.is_none(), w.processing)
 }
 
 /// The horizontal setting `w` asks for, with the position in whole sample periods of its view with `cells` (the
@@ -1960,6 +1962,7 @@ mod tests {
             holdoff: 0.0,
             delay: 0.0,
             own_seeded: true,
+            high_rate: true,
         }
     }
 
@@ -2111,6 +2114,7 @@ mod tests {
     /// What the screen asks of CH4 at the first target's vertical setting with `offset_nv` and `level_nv`.
     fn wanted(offset_nv: i64, level_nv: i64) -> Wanted {
         Wanted {
+            high_rate: true,
             pulse: None,
             processing: ff::Processing::Normal,
             slope: Slope::Rising,

@@ -8,9 +8,7 @@ use super::{
     Trig, Want,
 };
 use crate::board::evaluate::{Context, Field, Holds, Settings};
-use crate::model::{
-    tscales, AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind, BWS, BW_20M, BW_AUTO,
-};
+use crate::model::{tscales, AcqMode, Coupling, Pol, Slope, TrigCoup, TrigMode, TrigType, WhenKind, BW_20M};
 use oos_hal::mho::{first_frame as ff, tpu, vertical::Vertical};
 
 #[derive(Clone, Copy, Debug)]
@@ -39,24 +37,25 @@ fn processing(m: &Settings) -> ff::Processing {
 }
 
 fn layout(m: &mut Settings, start: ff::AcquisitionShape, holds: &mut Holds) -> usize {
+    let selected = super::Selection::resolve(start, m.source, m.trigger, m.when);
     for (i, k) in m.inputs.iter_mut().enumerate() {
-        let on = start.mask() & (1 << i) != 0;
+        let on = selected.on[i];
         if k.on != on {
             k.on = on;
             holds.push((Field::Enabled(i), "started inputs"));
         }
     }
-    let source = m.source.filter(|&i| m.inputs.get(i).is_some_and(|k| k.on)).unwrap_or(start.trigger().index());
+    let source = selected.source;
     if m.source != Some(source) {
         m.source = Some(source);
         holds.push((Field::Source, "trigger requires an acquired input"));
     }
-    if !matches!(m.trigger, TrigType::Edge | TrigType::Pulse) {
-        m.trigger = TrigType::Edge;
+    if m.trigger != selected.trigger {
+        m.trigger = selected.trigger;
         holds.push((Field::Trigger, "only Edge and Pulse are covered"));
     }
-    if m.trigger == TrigType::Pulse && matches!(m.when, WhenKind::Off | WhenKind::Out) {
-        m.when = WhenKind::Gt;
+    if m.when != selected.condition {
+        m.when = selected.condition;
         holds.push((Field::Condition, "unsupported pulse condition"));
     }
     source
@@ -180,13 +179,7 @@ impl Snapshot<'_> {
     ) -> Result<Vec<Chan>, &'static str> {
         let mut channels = Vec::new();
         for (i, k) in m.inputs.iter_mut().enumerate() {
-            let band = if high {
-                BW_20M
-            } else if k.on && !matches!(BWS.get(k.band).map(|x| x.1), Some(0 | 20)) {
-                BW_AUTO
-            } else {
-                k.band
-            };
+            let band = if high { BW_20M } else { super::Selection::band(k.on, k.band) };
             if k.band != band {
                 k.band = band;
                 holds.push((Field::Band(i), if high { "1 GSa/s requires 20 MHz" } else { "unsupported bandwidth" }));
@@ -325,6 +318,7 @@ impl Context for Snapshot<'_> {
             holdoff: (ticks * ff::CLOCK_CYCLE_FS) as f64 / 1e15,
             delay: h.delay_fs as f64 / 1e15,
             own_seeded: true,
+            high_rate: view.rate == ff::SINGLE_HIGH_RATE,
         };
         Ok(Plan { want, view, ticks })
     }

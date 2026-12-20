@@ -198,6 +198,34 @@ fn a_held_trigger_cannot_select_one_gsas_by_fallback() {
     }
 }
 
+#[test]
+fn a_substituted_source_at_the_1k_ceiling_uses_a_covered_standard_rate() {
+    use crate::board::mho::{own_target_within, test_own_seeded, Mho};
+    use crate::board::Board as _;
+    test_own_seeded();
+    for (mask, source, shape) in layouts().filter(|(mask, _, _)| mask.count_ones() == 1) {
+        let ceiling = ff::DepthCeiling::new(shape.lane_mode(), 1_000);
+        for requested in [None, Some((source + 1) % 4)] {
+            let mut m = Model {
+                tscale: tscales().iter().position(|&s| s == 100e-9).unwrap(),
+                mdepth: crate::model::mdepths().iter().position(|d| d.1 == 1_000).unwrap(),
+                trig_src: requested.unwrap_or(source),
+                trig_la: requested.is_none().then_some(0),
+                acq: AcqMode::Normal,
+                ..Model::default()
+            };
+            let holds = own_target_within(&mut m, [None; 4], shape, true, ceiling);
+            assert!(holds.contains(&"the trigger source"), "{mask} {requested:?}");
+            let view = preview(shape, &Mho.want(&m), ceiling, true).unwrap();
+            assert_eq!(view.rate, ff::RATE_MAX);
+            assert_eq!(view.h.depth, 1_000);
+            assert_eq!(tscales()[m.tscale], 200e-9);
+            assert_eq!((m.trig_src, m.trig_la), (source, None));
+            assert!(own_target_within(&mut m, [None; 4], shape, true, ceiling).is_empty());
+        }
+    }
+}
+
 // Break it catches: a rejected mode or trigger leaves a fallback at 1 GSa/s or a setting the next look changes.
 // Every layout and input, both Stray states, every depth and time base.
 #[test]
@@ -229,7 +257,7 @@ fn a_second_look_of_the_holds_changes_nothing() {
                                 ts[i]
                             );
                             assert!(m == once && again.is_empty(), "{case}: {again:?}");
-                            if m.tscale != i {
+                            if m.tscale != i || m.mdepth != k || trig_type != TrigType::Edge || m.acq != acq {
                                 let v = preview(shape, &Mho.want(&m), ceiling, stray_ready).expect(&case);
                                 assert!(v.rate <= ff::RATE_MAX, "{case}: {} Sa/s", v.rate);
                             }

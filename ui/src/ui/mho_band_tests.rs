@@ -155,6 +155,11 @@ fn a_held_source_or_channel_key_keeps_the_armed_single() {
         for edit in ["menu", "key", "command", "setup"] {
             let (mut ui, shared, mut scpi, cv) = screen(c);
             ui.m.trig_kept = Default::default();
+            // A substituted source cannot keep a 1 GSa/s record.
+            // Keep the channel-only case at the high rate.
+            if edit != "key" {
+                scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-6");
+            }
             scpi.exec_line(&mut ui, &cv, ":SINGLE");
             ui.step(0.02);
             let mut fence = Program::new("*OPC?");
@@ -413,7 +418,7 @@ fn equal_zoom_enable_keeps_statistics_on_the_own_path() {
 #[test]
 fn a_deferred_source_hold_does_not_mask_a_later_qualifier_edit() {
     let (mut ui, _, mut scpi, cv) = screen(0);
-    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-6;:SINGLE");
     ui.step(0.02);
     let receipt = ui.scpi_operations();
     let stamp = ui.m.hw_stamp;

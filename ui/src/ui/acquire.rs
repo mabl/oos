@@ -618,7 +618,12 @@ impl Ui {
         if self.src.is_hw() {
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
+            #[cfg(oos_board = "mho")]
+            let start = crate::board::mho::selection::Start::current();
             let offsets = self.requested_offsets();
+            #[cfg(oos_board = "mho")]
+            let notice = board().hold_to(&mut self.m, offsets, start);
+            #[cfg(oos_board = "dho")]
             let notice = board().hold_to(&mut self.m, offsets);
             #[cfg(oos_board = "mho")]
             let reset = {

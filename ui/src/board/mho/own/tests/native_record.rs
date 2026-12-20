@@ -752,6 +752,7 @@ fn held_refusals(b: &mut Bench, planned: &ff::Conversion, views: [ff::View; 2]) 
 // not admit at this rate, so that the held plan uploads the ordinary 350 MHz split design.
 #[test]
 fn a_held_split_readout_reaches_frames_and_pages_as_its_reference_words() {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let mut b = Bench::new(FIXTURE_MASK, 1e-6, 10_000, AcqMode::Normal, |_| {});
     valid_stray(&mut b.o);
     b.arm();
