@@ -522,7 +522,7 @@ fn all_layouts_match_the_ranked_grid_and_owner() {
                             }
                         }
                         verify(&o, ctx, asked, &got);
-                        check_live_record(asked, ctx, &got);
+                        check_live_record(&o, asked, ctx, &got);
                     });
                 }
             }
@@ -532,7 +532,7 @@ fn all_layouts_match_the_ranked_grid_and_owner() {
 
 // The evaluator also takes off-ladder point counts for midpoint tests.
 // Compare the live hold and its publication for every actual menu selector.
-fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
+fn check_live_record(o: &Own, r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
     let Some(mdepth) = crate::model::mdepths().iter().position(|d| d.1 == u64::from(r.depth)) else { return };
     let mut m = Model {
         tscale: r.time,
@@ -540,6 +540,13 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
         trig_src: r.source.unwrap_or(0),
         trig_la: r.source.is_none().then_some(0),
         trig_type: r.trigger,
+        trig_coup: r.coupling,
+        trig_level: r.level,
+        trig_when: r.when,
+        trig_pol: r.polarity,
+        trig_t1: r.widths[0],
+        trig_t2: r.widths[1],
+        delay: r.delay,
         acq: r.mode,
         avg_count: r.count,
         avg_hw: r.avg_hw,
@@ -547,8 +554,16 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
         mho_hires_eight: r.eight,
         ..Model::default()
     };
+    for (i, k) in m.ch.iter_mut().enumerate() {
+        let input = r.inputs[i];
+        (k.bw, k.coupling, k.offset, k.probe) = (input.band, input.coupling, input.offset, input.probe);
+        // The live screen still displays the hardware gain.
+        if let Some(ch) = got.plan.want.chans.iter().find(|c| c.ch == i + 1) {
+            mho::set_scale(k, ff::grid_key(ch.scale).unwrap());
+        }
+    }
     let limit = ff::DepthCeiling::new(ctx.start.lane_mode(), ctx.memory);
-    mho::own_target_within(&mut m, [None; 4], ctx.start, ctx.stray, limit);
+    mho::own_target_within(&mut m, ctx.limits, ctx.start, ctx.stray, limit);
     let want = mho::Mho.want(&m);
     let view = got.plan.view;
     assert_eq!(m.tscale, got.effective.time);
@@ -557,7 +572,40 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
     assert_eq!(want.high_rate, view.rate == ff::SINGLE_HIGH_RATE);
     assert_eq!(crate::model::mdepths()[m.mdepth].1, u64::from(view.h.depth));
     let actual = preview(ctx.start, &want, limit, ctx.stray).unwrap();
-    assert_eq!((actual.rate, actual.depth, actual.processing), (view.rate, view.depth, view.processing));
+    assert_eq!(actual, view);
+    assert_eq!((m.trig_level, m.delay), (got.effective.level, got.effective.delay));
+    for (i, input) in got.effective.inputs.iter().enumerate() {
+        assert_eq!((m.effective_bw(i), m.ch[i].offset), (input.band, input.offset));
+    }
+    o.check_request(&effective(o.scope().shape, &want, 0, false).unwrap()).unwrap();
+}
+
+#[test]
+fn a_new_calibration_limit_releases_the_offset_and_level_in_one_step() {
+    use crate::ui::OperationState;
+    for (mask, source, _) in window::layouts() {
+        let out = Default::default();
+        let mut s = super::remote_holds::running(&out, mask, source, 200e-6, 10_000);
+        let mut o = native_record::owner(mask);
+        let normal = tables(&o);
+        varied_book(&mut o, source);
+        mho::TEST_BOOKS.set(Some(tables(&o)));
+        let n = source + 1;
+        s.edit(&format!(":CHAN{n}:SCAL 0.1;:CHAN{n}:BWL 20M;:CHAN{n}:OFFS 5;:TRIG:EDGE:LEV -5;:SINGLE"));
+        let receipt = s.ui.scpi_operations();
+        assert_eq!((s.ui.m.ch[source].offset, s.ui.m.trig_level), (1., -1.45));
+        mho::TEST_BOOKS.set(Some(normal));
+        let query = format!(":CHAN{n}:OFFS?;:TRIG:EDGE:LEV?");
+        assert_eq!(s.scpi.exec_line(&mut s.ui, &s.cv, &query), b"5.000000E+00;-5.000000E+00");
+        assert_eq!(receipt.state(&s.ui), OperationState::Pending);
+        s.ui.step(0.02);
+        assert_eq!(receipt.state(&s.ui), OperationState::Cancelled);
+        let next = s.ui.scpi_operations();
+        s.ui.step(0.02);
+        assert_eq!(next.state(&s.ui), OperationState::Pending);
+        assert_eq!((s.ui.m.ch[source].offset, s.ui.m.trig_level), (5., -5.));
+        mho::TEST_BOOKS.set(None);
+    }
 }
 
 #[test]
@@ -783,11 +831,7 @@ fn display_values_with_the_same_gain_sample_and_timer_share_a_plan() {
 #[test]
 fn legacy_commands_have_exactly_the_recorded_losses() {
     use Edit::*;
-    // Each entry pins the entire ordered program and both answers. Reverse order has no exemption.
-    // Offset follows the request. The source level still carries the
-    // earlier 4.5-division limit until level restoration is implemented.
-    const KNOWN: &[(&str, [f32; 2], [f32; 2])] =
-        &[("OFFS 5;SCAL 1", [5., -0.775], [5., -0.5]), ("LEV 3;SCAL 1", [0., 0.225], [0., 3.])];
+    // Keep the original witnesses. Neither order now loses a setting.
     for (mask, source, start) in window::layouts() {
         mho::test_stray_ready(false);
         let o = native_record::owner(mask);
@@ -829,16 +873,8 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
             let commands = [format!(":CHAN{n}:OFFS 0.05"), format!(":CHAN{n}:SCAL 0.1")];
             send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
             assert_eq!(s.ui.m.holdoff, 8e-9);
-            let mut observed = Settings::read(&s.ui.m, 8e-9);
-            const CLIPPED: (f32, f32) = (0.175, 0.225);
-            assert_eq!((observed.level, expected.effective.level), CLIPPED);
-            observed.level = expected.effective.level;
-            assert_eq!(observed, expected.effective);
-            let mut seen = Vec::new();
-            for (name, first, cmd) in [
-                ("OFFS 5;SCAL 1", Offset(5.), format!(":CHAN{n}:OFFS 5")),
-                ("LEV 3;SCAL 1", Level(3.), ":TRIG:EDGE:LEV 3".into()),
-            ] {
+            assert_eq!(Settings::read(&s.ui.m, 8e-9), expected.effective);
+            for (first, cmd) in [(Offset(5.), format!(":CHAN{n}:OFFS 5")), (Level(3.), ":TRIG:EDGE:LEV 3".into())] {
                 for reverse in [false, true] {
                     let mut edits = [first, Scale(1.)];
                     let mut commands = [cmd.clone(), format!(":CHAN{n}:SCAL 1")];
@@ -855,22 +891,15 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
                     accepted(&o, ctx, &expected);
                     send(&mut s.ui, &mut s.scpi, &s.cv, group, &commands);
                     assert_eq!(s.ui.m.holdoff, 8e-9);
-                    let mut actual = Settings::read(&s.ui.m, 8e-9);
+                    let actual = Settings::read(&s.ui.m, 8e-9);
                     let desired = expected.effective;
                     assert_eq!(actual.inputs[source].offset, desired.inputs[source].offset);
                     let want = mho::Mho.want(&s.ui.m);
                     let request = effective(o.scope().shape, &want, 0, false).unwrap();
                     o.check_request(&request).unwrap();
-                    let pair = |s: &Settings| [s.inputs[source].offset, s.level];
-                    if pair(&actual) != pair(&desired) {
-                        assert!(!reverse, "{commands:?} {group:?}");
-                        seen.push((name, pair(&actual), pair(&desired)));
-                        actual.level = desired.level;
-                    }
                     assert_eq!(actual, desired, "{mask} {source} {commands:?} {group:?}");
                 }
             }
-            assert_eq!(seen, KNOWN, "{mask} {source} {group:?}");
         }
     }
 }

@@ -51,6 +51,12 @@ fn type_index(t: TrigType) -> usize {
 }
 
 impl Model {
+    /// The last level saved on leaving this input. Reading it for a
+    /// substitute source must leave the requested source's history intact.
+    pub fn kept_trigger_level(&self, channel: usize) -> Option<f32> {
+        self.trig_kept.levels.get(channel).copied().flatten()
+    }
+
     /// Which levels a primary source change will restore. A first visit inherits the
     /// current level and does not supply a missing setup field.
     pub fn restored_levels(&self, source: WaveId) -> (bool, bool) {

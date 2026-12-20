@@ -635,11 +635,12 @@ impl Ui {
             if let Some(start) = start {
                 self.restore_selection(start);
             }
+            #[cfg(oos_board = "dho")]
             let offsets = self.requested_offsets();
             #[cfg(oos_board = "mho")]
             let before = crate::model::MhoRecord::read(&self.m);
             #[cfg(oos_board = "mho")]
-            let notice = board().hold_to(&mut self.m, offsets, start);
+            let notice = board().hold_to(&mut self.m, start);
             #[cfg(oos_board = "dho")]
             let notice = board().hold_to(&mut self.m, offsets);
             #[cfg(oos_board = "mho")]
@@ -648,7 +649,12 @@ impl Ui {
                     self.remember_record(before);
                 }
                 self.apply_own_holdoff();
-                self.hold_needs_reset(notice.is_some())
+                // A calibration change can release a held offset and move
+                // the level without a new notice or a change of sample rate.
+                let moved = before.level != self.m.trig_level
+                    || before.delay != self.m.delay
+                    || before.offsets != self.m.ch.each_ref().map(|k| k.offset);
+                self.hold_needs_reset(notice.is_some() || moved)
             };
             #[cfg(not(oos_board = "mho"))]
             let reset = notice.is_some();
@@ -664,7 +670,7 @@ impl Ui {
     /// On the MHO's own path, after a remote SCPI command that was taken (no error queued, not a query): the screen's
     /// holds at once (`hold_to_board`, as the step runs them), so that the next command of the line, the next line and
     /// every query find the settings the own path applies, not the ones written. Commands are held one at a time, in
-    /// order: a setting limited by another is held against the values in force when it arrives. Not before the step
+    /// order, reconsidering the requests against the final record after each edit. Not before the step
     /// held the own start's settings (`board::mho::remote_holds`), nor in a stored-reference or SIM session; keys and
     /// knobs (`cmd::run`), other boards and paths hold at the step only.
     pub(crate) fn hold_remote_setting(&mut self) {

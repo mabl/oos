@@ -220,7 +220,7 @@ pub trait Board: Sync + 'static {
     fn hold_to(
         &self,
         _: &mut Model,
-        _: [Option<f32>; 4],
+        #[cfg(oos_board = "dho")] _: [Option<f32>; 4],
         #[cfg(oos_board = "mho")] _: Option<mho::selection::Start>,
     ) -> Option<String> {
         None

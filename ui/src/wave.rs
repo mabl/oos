@@ -738,7 +738,6 @@ impl Source {
     #[cfg(oos_board = "mho")]
     pub(crate) fn mho_single_edit(&self, m: &Model, effective: bool) -> SingleEdit {
         let Source::Hw { shared, .. } = self else { return SingleEdit::Ordinary };
-        let want = board().want(m);
         // what the edit asks once the screen's holds have run (a setting they put back is no change), taken before
         // the request lock
         let held = crate::board::mho::own_held_want(m);
@@ -750,7 +749,7 @@ impl Source {
         let counted =
             single && g.mho_raw.average_generation == Some(m.hw_stamp) && g.mho_raw.average_stop != Some(m.hw_stamp);
         let software_trigger = mho_average_software_trigger(m);
-        let published = g.want.as_ref() == Some(&want) && g.mho_raw.average_software_trigger == software_trigger;
+        let published = g.want.as_ref() == Some(&held) && g.mho_raw.average_software_trigger == software_trigger;
         let same = single && effective && crate::board::mho::same_own_request(&g, &held, software_trigger);
         if (counted && published) || same {
             return SingleEdit::Keep;

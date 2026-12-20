@@ -65,7 +65,7 @@ impl Start {
 /// Reconsider a held selection without replaying the source edit.
 /// A board hold must never save a second copy of the source's levels.
 pub(crate) fn restore(
-    start: Start,
+    selected: Selection,
     m: &mut Model,
     source: Option<usize>,
     trigger: TrigType,
@@ -73,7 +73,6 @@ pub(crate) fn restore(
     bands: [Option<usize>; 4],
     coupling: [Option<Coupling>; 4],
 ) {
-    let selected = Selection::resolve(start.shape, source, trigger, when);
     if source == Some(selected.source) && m.trig_ref.is_none() && m.trig_la.is_none() {
         m.trig_src = selected.source;
     }

@@ -495,6 +495,49 @@ fn a_real_source_change_on_a_pair_starts_over() {
 }
 
 #[test]
+fn held_level_and_position_steps_keep_single_until_the_record_opens() {
+    for c in 0..NCH {
+        for replace in [false, true] {
+            let (mut ui, shared, mut scpi, cv) = screen(c);
+            let ch = format!(":CHAN{}", c + 1);
+            let setup = format!("{ch}:SCAL 0.05;{ch}:OFFS 0;:TRIG:EDGE:LEV 3;:TIM:OFFS 0.001;:SINGLE");
+            scpi.exec_line(&mut ui, &cv, &setup);
+            ui.step(0.02);
+            let receipt = ui.scpi_operations();
+            let mut fence = Program::new("*OPC?");
+            assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            ui.results.rows.push(Default::default());
+            let stamp = (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision);
+            let held = (ui.m.trig_level, ui.m.delay);
+            assert_eq!(held, (0.225, 4.999e-6));
+            ui.adjust(Item::TrigLevel, 1);
+            ui.adjust(Item::HDelay, 1);
+            let step = (3. + 0.05 / 25., 0.001 + 1e-6 / 25.);
+            assert_eq!((ui.requested().trig_level, ui.requested().delay), step);
+            let query = ":TRIG:EDGE:LEV?;:TIM:OFFS?";
+            assert_eq!(testkit::q(&mut scpi, &mut ui, &cv, query), "2.250000E-01;4.999000E-06");
+            ui.step(0.02);
+            if replace {
+                scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 0.225;:TIM:OFFS 4.999e-6");
+            }
+            for _ in 0..2 {
+                ui.step(0.02);
+                assert_eq!((ui.m.trig_level, ui.m.delay), held);
+                assert_eq!(stamp, (ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision));
+                assert_eq!(receipt.state(&ui), OperationState::Pending);
+                assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+                assert_eq!(ui.results.rows.len(), 1);
+            }
+            scpi.exec_line(&mut ui, &cv, &format!("{ch}:SCAL 1;:TIM:SCAL 0.02;:ACQ:MDEP 100M"));
+            assert_eq!(scpi.poll_program(&mut ui, &cv, &mut fence), Some(Vec::new()));
+            assert!(ui.results.rows.is_empty());
+            ui.step(0.02);
+            assert_eq!((ui.m.trig_level, ui.m.delay), if replace { held } else { step });
+        }
+    }
+}
+
+#[test]
 fn steps_beyond_the_level_limit_keep_statistics_until_the_effective_level_moves() {
     let (mut ui, _, mut scpi, cv) = screen(0);
     scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 100");

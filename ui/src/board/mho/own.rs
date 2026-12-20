@@ -258,6 +258,16 @@ fn requested(g: &crate::board::Shared, shape: ff::AcquisitionShape) -> Option<As
 
 /// Normalize either a published request or a proposed edit without changing the shared request.
 fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, software_trigger: bool) -> Option<Asked> {
+    effective_at(shape, w, stamp, software_trigger, super::stray_ready())
+}
+
+fn effective_at(
+    shape: ff::AcquisitionShape,
+    w: &crate::board::Want,
+    stamp: u64,
+    software_trigger: bool,
+    ready: bool,
+) -> Option<Asked> {
     let primary = shape.trigger();
     let channel = primary.index();
     let grouped = shape.lanes() != 1;
@@ -300,7 +310,7 @@ fn effective(shape: ff::AcquisitionShape, w: &crate::board::Want, stamp: u64, so
                 depth: w.depth.map(|d| d.1),
                 delay_fs: (w.delay * 1e15).round() as i64,
             };
-            let cells = cells_of(super::stray_ready(), &wanted);
+            let cells = cells_of(ready, &wanted);
             let delay_fs = requested_horizontal(shape, &wanted, cells).map_or(wanted.delay_fs, |h| h.delay_fs);
             Wanted { delay_fs, ..wanted }
         })
@@ -357,7 +367,8 @@ pub(super) fn preview(
     ceiling: ff::DepthCeiling,
     stray_ready: bool,
 ) -> Option<ff::View> {
-    let a = effective(shape, w, 0, false)?;
+    // Round the position and validate it with the same rate cells.
+    let a = effective_at(shape, w, 0, false, stray_ready)?;
     let wanted = a.vertical?;
     let cells = cells_of(stray_ready, &wanted);
     let h = requested_horizontal(a.shape, &wanted, cells).ok()?;
@@ -418,8 +429,10 @@ pub(super) fn sync(g: &mut crate::board::Shared) {
 /// first look, in STOP, and while no input's setting is asked for.
 pub(super) fn same_request(g: &crate::board::Shared, want: &crate::board::Want, software_trigger: bool) -> bool {
     let Some(shape) = g.mho_raw.shape.filter(|_| !g.hold && !g.mho_raw.owner.ended()) else { return false };
-    let Some(now) = requested(g, shape) else { return false };
-    Some(now) == effective(shape, want, g.stamp, software_trigger)
+    let Some(current) = &g.want else { return false };
+    let ready = super::stray_ready();
+    let now = effective_at(shape, current, g.stamp, g.mho_raw.average_software_trigger, ready);
+    now.is_some() && now == effective_at(shape, want, g.stamp, software_trigger, ready)
 }
 
 /// A new generation of the request whatever it asks: a changed request (`sync`), the release of STOP (a new

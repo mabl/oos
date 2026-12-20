@@ -241,24 +241,62 @@ impl Ui {
         if !self.own_holdoff_active() || self.auto_running() || !crate::board::mho::own_seeded() {
             return;
         }
-        let r = &self.requests;
-        let m = &mut self.m;
+        Self::queue_capture(&self.requests, &mut self.m, start);
+    }
+
+    #[cfg(oos_board = "mho")]
+    fn queue_capture(r: &Requests, m: &mut Model, start: crate::board::mho::selection::Start) {
         // Keep the displayed values for notice and reset comparisons. The board
         // retries the requested mode even when the previous record took Normal.
-        let asked = MhoRecord {
+        let mut asked = MhoRecord {
             time: r.tscale.unwrap_or(m.tscale),
             depth: r.mdepth.unwrap_or(m.mdepth),
             mode: r.acq.unwrap_or(m.acq),
             segments: r.segments.unwrap_or(m.segments),
             avg_hw: r.avg_hw.unwrap_or(m.avg_hw),
+            offsets: std::array::from_fn(|c| r.offset[c].unwrap_or(m.ch[c].offset)),
+            level: r.trig_level.unwrap_or(m.trig_level),
+            delay: r.delay.unwrap_or(m.delay),
         };
-        m.mho_record = (asked != MhoRecord::read(m)).then_some(asked);
         let source = (r.trig_ref.unwrap_or(m.trig_ref).is_none() && r.trig_la.unwrap_or(m.trig_la).is_none())
             .then_some(r.trig_src.unwrap_or(m.trig_src));
         let trigger = r.trig_type.unwrap_or(m.trig_type);
         let when = r.trig_when.unwrap_or(m.trig_when);
-        crate::board::mho::selection::restore(start, m, source, trigger, when, r.bw, r.coupling);
+        let selected = crate::board::mho::Selection::resolve(start.shape, source, trigger, when);
+        let fallback = source != Some(selected.source);
+        if fallback && start.shape.lanes() != 1 {
+            // Grouped starts restore the active input's saved volts before
+            // applying its limits. A single input keeps the source edit's level.
+            asked.level = m.kept_trigger_level(selected.source).unwrap_or(asked.level);
+        }
+        m.mho_record = (fallback || asked != MhoRecord::read(m)).then_some(asked);
+        crate::board::mho::selection::restore(selected, m, source, trigger, when, r.bw, r.coupling);
         m.mho_rate_held |= asked.mode != AcqMode::Normal;
+    }
+
+    /// Reconsider the requests even if only readiness or the unit limits
+    /// changed since publication. A query never consumes the pending edit.
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn projected_capture(&self) -> Option<(Model, crate::board::mho::selection::Start)> {
+        use crate::board::mho;
+        if !self.own_holdoff_active() || !mho::own_seeded() {
+            return None;
+        }
+        let start = mho::selection::Start::current()?;
+        let mut m = self.m.clone();
+        if !self.auto_running() {
+            Self::queue_capture(&self.requests, &mut m, start);
+        }
+        mho::apply_at(&mut m, start);
+        Some((m, start))
+    }
+
+    pub(crate) fn capture_value<T>(&self, read: impl FnOnce(&Model) -> T) -> T {
+        #[cfg(oos_board = "mho")]
+        if let Some((held, _)) = self.projected_capture() {
+            return read(&held);
+        }
+        read(&self.m)
     }
 
     #[cfg(oos_board = "mho")]
@@ -278,6 +316,17 @@ impl Ui {
         }
         if before.avg_hw != self.m.avg_hw {
             r.avg_hw.get_or_insert(before.avg_hw);
+        }
+        for (c, offset) in before.offsets.into_iter().enumerate() {
+            if offset != self.m.ch[c].offset {
+                r.offset[c].get_or_insert(offset);
+            }
+        }
+        if before.level != self.m.trig_level {
+            r.trig_level.get_or_insert(before.level);
+        }
+        if before.delay != self.m.delay {
+            r.delay.get_or_insert(before.delay);
         }
     }
 

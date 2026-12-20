@@ -215,8 +215,8 @@ impl Board for Mho {
     }
 
     /// Apply the own path's limits after the screen has merged the hand-over with its requests.
-    fn hold_to(&self, m: &mut Model, offsets: [Option<f32>; 4], start: Option<selection::Start>) -> Option<String> {
-        let (back, shape, channel) = own_hold(m, offsets, start)?;
+    fn hold_to(&self, m: &mut Model, start: Option<selection::Start>) -> Option<String> {
+        let (back, shape, channel) = own_hold(m, start)?;
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
                 format!("CH{} alone", channel + 1)
@@ -456,14 +456,13 @@ fn own_active() -> bool {
 }
 
 /// The screen's holds of `Mho::hold_to` on `m` without the seed and without keeping anything for the next look: the
-/// record, `target_with_offsets` and the holdoff. What was put
+/// record, `resolve_capture` and the holdoff. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(
     m: &mut Model,
-    offsets: [Option<f32>; 4],
     start: Option<selection::Start>,
 ) -> Option<(Vec<&'static str>, oos_hal::mho::first_frame::AcquisitionShape, usize)> {
-    let Some(selection::Start { shape, ready, ceiling }) = start else {
+    let Some(start) = start else {
         m.bw_held = false;
         return None;
     };
@@ -477,7 +476,8 @@ fn own_hold(
     let books = TEST_BOOKS.with_borrow(Clone::clone);
     #[cfg(test)]
     let limits = books.as_ref().map_or(limits, |t| t.each_ref().map(Option::as_ref));
-    let mut back = target_with_offsets(m, limits, shape, ready, ceiling, offsets);
+    let shape = start.shape;
+    let mut back = resolve_capture(m, limits, start);
     // A seed or legacy model can still carry zero for the minimum. Edits arrive already resolved.
     let request = Holdoff::from_screen(m.holdoff).unwrap_or_else(|| {
         back.push("holdoff outside the stock range (8 ns to 10 s)");
@@ -525,11 +525,11 @@ pub(crate) struct OwnPreview {
 /// for an edit the step has not held yet): the owner's view of it (`own::preview`) in the started layout, within the
 /// unit's memory limit. None where no own path acquires, before the screen holds the start's settings (the owner arms
 /// nothing then), and for a request the owner refuses.
-pub(crate) fn own_preview(m: &Model) -> Option<OwnPreview> {
-    let (shape, _) = own_started()?;
+pub(crate) fn preview_at(m: &Model, start: selection::Start) -> Option<OwnPreview> {
+    let shape = start.shape;
     #[cfg(target_os = "linux")]
     {
-        let v = own::preview(shape, &own_held_want(m), own_ceiling(shape), stray_ready())?;
+        let v = own::preview(shape, &Mho.want(m), start.ceiling, start.ready)?;
         let decimated = !v.peak() && v.rate < shape.lane_mode().max_rate();
         Some(OwnPreview {
             rate: v.rate as f64,
@@ -558,7 +558,11 @@ pub(crate) fn held_model(m: &Model) -> Model {
 }
 
 pub(crate) fn apply_holds(m: &mut Model) {
-    own_hold(m, [None; 4], selection::Start::current());
+    own_hold(m, selection::Start::current());
+}
+
+pub(crate) fn apply_at(m: &mut Model, start: selection::Start) {
+    own_hold(m, Some(start));
 }
 
 fn selection(shape: oos_hal::mho::first_frame::AcquisitionShape, m: &Model) -> Selection {
@@ -805,6 +809,15 @@ fn screen_position(delay: f32, dt: i64) -> i64 {
     whole_samples((f64::from(delay) * 1e15).round() as i64, dt)
 }
 
+fn limited_delay(asked: f32, view: &oos_hal::mho::first_frame::View) -> f32 {
+    let position = screen_position(asked, view.dt);
+    if position.unsigned_abs() <= view.delay_limit() as u64 {
+        asked
+    } else {
+        screen_delay(position, view.dt, view.delay_limit())
+    }
+}
+
 /// The screen's binary32 seconds for the position `delay_fs` in a record of sample period `dt` whose positions lie
 /// within ±`limit` (`View::delay_limit`). Binary32 seconds do not reach every sample of a deep record, and the one
 /// nearest a whole-sample position can round to the next sample outward (20 ms/div, 100M: 99999.998 us is nearest
@@ -935,18 +948,13 @@ fn own_target_within(
     stray_ready: bool,
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
 ) -> Vec<&'static str> {
-    target_with_offsets(m, limits, shape, stray_ready, ceiling, [None; 4])
+    resolve_capture(m, limits, selection::Start { shape, ready: stray_ready, ceiling })
 }
 
-fn target_with_offsets(
-    m: &mut Model,
-    limits: [Option<&OffsetLimits>; 4],
-    shape: oos_hal::mho::first_frame::AcquisitionShape,
-    stray_ready: bool,
-    ceiling: oos_hal::mho::first_frame::DepthCeiling,
-    offsets: [Option<f32>; 4],
-) -> Vec<&'static str> {
-    use oos_hal::mho::first_frame as ff;
+/// Consume the queued requests once. Publication reads this effective model;
+/// previews and Single comparisons resolve a copy through the same path.
+fn resolve_capture(m: &mut Model, limits: [Option<&OffsetLimits>; 4], start: selection::Start) -> Vec<&'static str> {
+    let shape = start.shape;
     let mut back = Vec::new();
     let mut pin = |differs: bool, what: &'static str| {
         if differs {
@@ -957,11 +965,12 @@ fn target_with_offsets(
     let selected = selection(shape, m);
     let active = |c: usize| selected.on[c];
     if pin(m.trig_src != selected.source || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
-        let source = selected.source;
-        if shape.lanes() != 1 {
-            m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
+        // A model without a live request still owns its per-input history.
+        // A queued request already carries the effective input's level.
+        if shape.lanes() != 1 && m.mho_record.is_none() {
+            m.set_trigger_wave(crate::model::WaveId::Ch(selected.source), false);
         } else {
-            (m.trig_src, m.trig_ref, m.trig_la) = (source, None, None);
+            (m.trig_src, m.trig_ref, m.trig_la) = (selected.source, None, None);
         }
     }
     for (c, k) in m.ch.iter_mut().enumerate() {
@@ -979,18 +988,14 @@ fn target_with_offsets(
     if pin(m.trig_when != selected.condition, "the pulse width condition") {
         m.trig_when = selected.condition;
     }
-    let start = selection::Start { shape, ready: stray_ready, ceiling };
     let asked = m.mho_record.take().unwrap_or_else(|| crate::model::MhoRecord::read(m));
     let view = start.select(m, asked, &mut pin);
-    // The effective band follows the time base; the offset and level limits follow the band.
-    let high = view.is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
-    hold_inputs(m, limits, active, high, offsets, &mut pin);
+    let high = view.is_some_and(|v| v.rate == oos_hal::mho::first_frame::SINGLE_HIGH_RATE);
+    resolve_inputs(m, limits, high, asked, &mut pin);
     if let Some(v) = view {
-        let limit = v.delay_limit();
-        let delay = screen_position(m.delay, v.dt);
-        if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
-            m.delay = screen_delay(delay, v.dt, limit);
-        }
+        let delay = limited_delay(asked.delay, &v);
+        pin(delay != m.delay && delay != asked.delay, "the horizontal position (the trigger point inside the record)");
+        m.delay = delay;
     }
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
@@ -1117,51 +1122,49 @@ fn own_holdoff(seconds: f64) -> Result<i64, &'static str> {
 /// The vertical settings of the active inputs and the trigger level within the limits of the band each input acquires
 /// with: 20 MHz on every input at 1 GSa/s (`high`), else its own. The requested limits stay in `ch[n].bw`, of inactive
 /// inputs too; the hold is `bw_held`, which names a request wider than 20 MHz when it starts.
-fn hold_inputs(
+fn resolve_inputs(
     m: &mut Model,
     limits: [Option<&OffsetLimits>; 4],
-    active: impl Fn(usize) -> bool,
     high: bool,
-    offsets: [Option<f32>; 4],
+    asked: crate::model::MhoRecord,
     pin: &mut impl FnMut(bool, &'static str) -> bool,
 ) {
     let trig_coup = m.trig_coupling();
+    let wider = m.ch.iter().any(|k| k.bw != crate::model::BW_20M);
+    pin(high && !m.bw_held && wider, "wider bandwidth at 1 GSa/s (20 MHz only)");
+    m.bw_held = high;
     for (c, k) in m.ch.iter_mut().enumerate() {
         let coupling = Selection::coupling(k.coupling);
         if pin(k.coupling != coupling, "50 Ohm") {
             k.coupling = coupling;
         }
-        if !active(c) {
+        if !k.on {
             continue;
         }
-        let Some((offset, scale, probe)) = hold_vertical(k, limits[c], high, offsets[c], pin) else {
+        let Some((offset, scale, probe)) = resolve_vertical(k, limits[c], high, asked.offsets[c], pin) else {
             // Until the owner accepts the gain and band there is no
             // bounded offset from which to derive a trigger interval.
             continue;
         };
         if c == m.trig_src {
             let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
-            let level = limited_level(m.trig_level, probe, (lo, hi));
+            let level = limited_level(asked.level, probe, (lo, hi));
             let why = if trig_coup == crate::model::TrigCoup::Ac {
                 "the AC trigger level beyond 4.5 divisions of zero"
             } else {
                 "the trigger level beyond 4.5 divisions of the screen's centre"
             };
-            if pin(level != m.trig_level, why) {
-                m.trig_level = level;
-            }
+            pin(level != m.trig_level && level != asked.level, why);
+            m.trig_level = level;
         }
     }
-    let wider = m.ch.iter().any(|k| k.bw != crate::model::BW_20M);
-    pin(high && !m.bw_held && wider, "wider bandwidth at 1 GSa/s (20 MHz only)");
-    m.bw_held = high;
 }
 
-fn hold_vertical(
+fn resolve_vertical(
     k: &mut crate::model::Channel,
     limits: Option<&OffsetLimits>,
     high: bool,
-    requested: Option<f32>,
+    asked: f32,
     pin: &mut impl FnMut(bool, &'static str) -> bool,
 ) -> Option<(i64, i64, f64)> {
     use crate::model::VSCALES;
@@ -1194,7 +1197,6 @@ fn hold_vertical(
     // A refused calibration remains for the owner to refuse. Never use
     // a nominal limit in place of a missing entry in a unit table.
     let limit = limit.filter(|&v| v >= 0)?;
-    let asked = requested.unwrap_or(k.offset);
     let effective = limited_offset(asked, probe, limit);
     pin(effective != k.offset && effective != asked, "the offset beyond the scale's range");
     k.offset = effective;
@@ -1775,10 +1777,10 @@ mod tests {
     #[test]
     fn nothing_is_held_without_the_own_start() {
         let mut m = Model::default();
-        assert_eq!(Mho.hold_to(&mut m, [None; 4], selection::Start::current()), None);
+        assert_eq!(Mho.hold_to(&mut m, selection::Start::current()), None);
         assert_eq!(m, Model::default());
         m.bw_held = true;
-        assert_eq!(Mho.hold_to(&mut m, [None; 4], selection::Start::current()), None);
+        assert_eq!(Mho.hold_to(&mut m, selection::Start::current()), None);
         assert_eq!(m, Model::default(), "no 20 MHz hold outlasts the own start");
     }
 
@@ -1845,12 +1847,14 @@ mod tests {
             let (mut m, shape) = gigasample(i, [crate::model::BW_AUTO; 4]);
             set_scale(&mut m.ch[i], 50_000_000);
             m.ch[i].offset = -5.;
-            let mut offsets = [None; 4];
-            offsets[i] = Some(-5.);
+            let request = crate::model::MhoRecord::read(&m);
             let mut limits = [None; 4];
             limits[i] = Some(&table);
             for (ready, expected) in [(true, -0.999999), (false, -5.), (true, -0.999999)] {
-                let apply = |m: &mut Model| target_with_offsets(m, limits, shape, ready, own_ceiling(shape), offsets);
+                let apply = |m: &mut Model| {
+                    m.mho_record = Some(request);
+                    own_target_with_stray(m, limits, shape, ready)
+                };
                 apply(&mut m);
                 assert_eq!(m.ch[i].offset, expected);
                 assert!(apply(&mut m).is_empty());

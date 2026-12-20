@@ -37,18 +37,30 @@ pub enum AcqMode {
 
 /// Selectors the MHO own path can displace together. The count and High res
 /// profile stay on the model even when their mode is unavailable.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MhoRecord {
     pub time: usize,
     pub depth: usize,
     pub mode: AcqMode,
     pub segments: usize,
     pub avg_hw: bool,
+    pub offsets: [f32; 4],
+    pub level: f32,
+    pub delay: f32,
 }
 
 impl MhoRecord {
     pub fn read(m: &Model) -> Self {
-        Self { time: m.tscale, depth: m.mdepth, mode: m.acq, segments: m.segments, avg_hw: m.avg_hw }
+        Self {
+            time: m.tscale,
+            depth: m.mdepth,
+            mode: m.acq,
+            segments: m.segments,
+            avg_hw: m.avg_hw,
+            offsets: m.ch.each_ref().map(|k| k.offset),
+            level: m.trig_level,
+            delay: m.delay,
+        }
     }
 }
 

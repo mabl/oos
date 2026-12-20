@@ -240,11 +240,9 @@ impl Ui {
     /// run (`board::mho::own_preview`): not the model's stock-system choice, which differs at many time bases, depths,
     /// modes and layouts (G-ACQ-70). None in a stored-reference or SIM session and where the owner takes nothing.
     #[cfg(oos_board = "mho")]
-    pub(super) fn own_preview(&self) -> Option<crate::board::mho::OwnPreview> {
-        if self.record_mode() || !self.src.mho_own() {
-            return None;
-        }
-        crate::board::mho::own_preview(&self.m)
+    pub(crate) fn own_preview(&self) -> Option<crate::board::mho::OwnPreview> {
+        let (held, start) = self.projected_capture()?;
+        crate::board::mho::preview_at(&held, start)
     }
 
     /// In STOP on the MHO's own path, what the screen states is the live record it accepted and holds, as that record

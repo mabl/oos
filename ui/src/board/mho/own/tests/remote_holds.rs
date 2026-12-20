@@ -297,6 +297,63 @@ fn average_releases_its_bound_and_controls_together() {
 }
 
 #[test]
+fn a_substituted_source_uses_the_active_inputs_level_and_keeps_its_own() {
+    for (mask, source) in layouts().filter(|(mask, _)| matches!(mask.count_ones(), 2 | 3)) {
+        for other in (0..4).filter(|c| mask & (1 << c) == 0) {
+            let out = HwShared::default();
+            let mut s = running(&out, mask, source, 2e-6, 10_000);
+            let n = source + 1;
+            let select = format!(":TRIG:EDGE:SOUR CHAN{}", other + 1);
+            let setup =
+                format!(":CHAN{n}:SCAL 1;{select};:TRIG:EDGE:LEV 0.15;:TRIG:EDGE:SOUR CHAN{n};:TRIG:EDGE:LEV 0.05");
+            let query = ":TRIG:EDGE:SOUR?;:TRIG:EDGE:LEV?";
+            let expected = format!("CHAN{n};5.000000E-02");
+            assert_eq!(q(&mut s, &format!("{setup};{select};{query}")), expected);
+            s.edit(&format!(":TRIG:EDGE:SOUR CHAN{n};:SINGLE"));
+            let shot = s.ui.scpi_operations();
+            let stamp = s.ui.m.hw_stamp;
+            s.scpi_line(&select);
+            for _ in 0..2 {
+                s.ui.step(0.02);
+                assert_eq!(q(&mut s, query), expected);
+                assert_eq!(shot.state(&s.ui), crate::ui::OperationState::Pending);
+                assert_eq!(s.ui.m.hw_stamp, stamp);
+                let asked = s.ui.requested();
+                assert_eq!((asked.trig_src, asked.trig_level), (other, 0.15));
+                let want = lock(&out).want.clone().unwrap();
+                assert_eq!((want.trig.ch, want.trig.level), (n, f64::from(0.05_f32)));
+            }
+            crate::board::mho::test_own_hold(mask | (1 << other), source);
+            s.ui.step(0.02);
+            assert_eq!((s.ui.m.trig_src, s.ui.m.trig_level), (other, 0.15));
+        }
+    }
+}
+
+#[test]
+fn an_inward_level_reply_survives_write_back_and_a_wider_gain() {
+    for mode in ["EDGE", "PULS"] {
+        for sign in [1., -1.] {
+            let out = HwShared::default();
+            let mut s = running(&out, 1, 0, 2e-6, 10_000);
+            s.ui.m.fine_v = true;
+            let level = format!(":TRIG:{mode}:LEV");
+            let offset = -100. * sign;
+            s.edit(&format!(":TRIG:MODE {mode};:CHAN1:PROB 1;:CHAN1:SCAL 2.9;:CHAN1:OFFS {offset};{level} 0"));
+            let expected = sign * 86.95_f32.next_up();
+            assert_eq!(s.ui.m.trig_level, expected);
+            let reply = q(&mut s, &format!("{level}?"));
+            assert_eq!(reply.trim_start_matches('-'), "8.6950005E+01");
+            s.edit(&format!("{level} {reply};:CHAN1:SCAL 3"));
+            assert_eq!(s.ui.m.trig_level, expected, "{mode}: {reply}");
+            assert_eq!(s.ui.requested().trig_level, expected);
+            assert_eq!(reply.parse::<f32>().unwrap(), expected);
+            assert_eq!(q(&mut s, ":SYST:ERR?"), "0,\"No error\"");
+        }
+    }
+}
+
+#[test]
 fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() {
     for (mask, source) in layouts() {
         for split in [false, true] {
@@ -496,7 +553,7 @@ fn held_time(limited: bool) {
     s.edit(":TIM:SCAL 5e-8");
     assert_eq!(tscales()[s.ui.m.tscale], if limited { 100e-9 } else { 50e-9 });
     test_stray_ready(true);
-    assert!(crate::board::mho::own_preview(&s.ui.m).unwrap().rate <= ff::RATE_MAX as f64);
+    assert!(s.ui.own_preview().unwrap().rate <= ff::RATE_MAX as f64);
     s.ui.step(0.02);
     assert_eq!(tscales()[s.ui.requested().tscale], 50e-9);
     let record = (tscales()[s.ui.m.tscale], mdepths()[s.ui.m.mdepth].1);
@@ -526,7 +583,7 @@ fn rate_permission_in_preview_before_the_next_step() {
     let shape = o.scope().shape;
     let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
     assert_eq!(v.rate, ff::RATE_MAX);
-    assert!(crate::board::mho::own_preview(&s.ui.m).unwrap().rate <= ff::RATE_MAX as f64);
+    assert!(s.ui.own_preview().unwrap().rate <= ff::RATE_MAX as f64);
 }
 
 #[test]
@@ -1052,9 +1109,7 @@ fn after_line(
 }
 
 /// A setting limited by another, in both orders: `line` gives the limited setting first, `limiting_first` the same
-/// commands with the limiting one first. Held one command at a time, `line`'s limited setting is held against the
-/// limit in force when it arrives, not against the one the step's view of the whole line found; `limiting_first`
-/// gives what the step gave. `line`'s answer, its answer before (holds at the step only) and `limiting_first`'s.
+/// commands with the limiting one first. Compare command and step resolution in both orders.
 fn both_orders(
     (mask, source): (u32, usize),
     horizontal: (f32, u64),
@@ -1067,7 +1122,7 @@ fn both_orders(
     let first = after_line(mask, source, horizontal, limiting_first, query, true);
     let first_before = after_line(mask, source, horizontal, limiting_first, query, false);
     assert_eq!(first, first_before, "{case}: the limiting setting first gives what the step gave");
-    assert_ne!(held, before, "{case}: held against the limit in force at the command");
+    assert_eq!(held, before, "{case}: the final view applies to either grouping");
     [held, before, first]
 }
 
@@ -1075,8 +1130,7 @@ fn answers(a: [&str; 3]) -> [String; 3] {
     a.map(String::from)
 }
 
-// The offset returns as soon as the gain or probe allows it. Trigger
-// level and horizontal position still take the limit at each command.
+// Each command answers within the current limits. A wider range releases the original request.
 #[test]
 fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
     for (mask, source) in layouts() {
@@ -1101,10 +1155,8 @@ fn a_setting_limited_by_another_is_held_against_the_limit_in_force() {
         let line = ":TIM:OFFS 0.2;:TIM:SCAL 0.02;:ACQ:MDEP 100M";
         let first = ":TIM:SCAL 0.02;:ACQ:MDEP 100M;:TIM:OFFS 0.2";
         let position = both_orders((mask, source), (2e-6, 10_000), (line, first), ":TIM:OFFS?");
-        if mask.count_ones() == 1 {
-            assert_eq!(level, answers(["2.250000E-01", "3.000000E+00", "3.000000E+00"]), "CH{n} alone");
-            assert_eq!(position, answers(["9.998000E-06", "9.9999994E-02", "9.9999994E-02"]), "CH{n} alone");
-        }
+        assert_eq!(level, answers(["3.000000E+00"; 3]), "{mask} CH{n}");
+        assert_eq!(position, answers(["9.9999994E-02"; 3]), "{mask} CH{n}");
     }
 }
 

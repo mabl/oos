@@ -834,7 +834,7 @@ impl Scpi {
             // the channel settings of the table (settings/channel.rs), of channel c
             if let Some(row) = crate::settings::command(&crate::settings::channel::SLICES, &nodes[1..]) {
                 if query {
-                    return Some(t(&row.query(m, c)));
+                    return Some(t(&ui.capture_value(|m| row.query(m, c))));
                 }
                 if !row.take(m, c, arg) {
                     return self.refused(arg);
@@ -884,7 +884,7 @@ impl Scpi {
                 ui.set_vertical_scale(c, v);
             } else if kw(n1, "OFFSet") || kw(n1, "POSition") {
                 if query {
-                    return Some(t(&e(ch.offset as f64)));
+                    return Some(t(&e(ui.capture_value(|m| m.ch[c].offset) as f64)));
                 }
                 let Some(v) = num(arg) else {
                     return self.refused(arg);
@@ -1012,7 +1012,7 @@ impl Scpi {
                     ui.wrote([Field::Source, Field::Line]);
                 } else if kw(last, "LEVel") {
                     if query {
-                        return Some(t(&e(m.trig_level as f64)));
+                        return Some(t(&Self::level_reply(ui)));
                     }
                     let Some(v) = num(arg) else {
                         return self.refused(arg);
@@ -1029,11 +1029,22 @@ impl Scpi {
         self.acquire_cmd(ui, nodes, query, arg)
     }
 
+    fn level_reply(ui: &Ui) -> String {
+        let level = ui.capture_value(|m| m.trig_level);
+        // Seven digits can put an inward-rounded comparator endpoint
+        // outside the range again when the client writes the reply back.
+        #[cfg(oos_board = "mho")]
+        if ui.own_holdoff_active() {
+            return crate::words::e_exact(level);
+        }
+        e(level as f64)
+    }
+
     fn pulse_cmd(&mut self, ui: &mut Ui, leaf: &str, query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
         let m = &mut ui.m;
         if kw(leaf, "LEVel") {
             if query {
-                return Some(t(&e(m.trig_level as f64)));
+                return Some(t(&Self::level_reply(ui)));
             }
             let Some(v) = num(arg) else { return self.refused(arg) };
             m.trig_level = v;
@@ -1102,11 +1113,10 @@ impl Scpi {
         // A panel edit can still be waiting for the screen step. Answer from
         // the same copy as the rate preview, leaving a stopped record intact.
         #[cfg(oos_board = "mho")]
-        let mut held = (query && kw(n0, "ACQuire") && ui.own_holdoff_active() && crate::board::mho::own_seeded())
-            .then(|| crate::board::mho::held_model(&ui.m));
+        let mut held = (query && kw(n0, "ACQuire")).then(|| ui.projected_capture()).flatten();
         let m = &mut ui.m;
         #[cfg(oos_board = "mho")]
-        let m = held.as_mut().unwrap_or(m);
+        let m = held.as_mut().map_or(m, |(model, _)| model);
         #[cfg(oos_board = "mho")]
         let src = &ui.src;
         // a defined header in a state that does not take it is a settings conflict, never an undefined header: off the

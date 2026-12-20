@@ -4,7 +4,7 @@
 //! The own path's admission decision, before publication. Only the caller observes the owner.
 
 use super::{
-    edge_coupling, limited_level, record::Record, screen_delay, screen_nv, screen_position, selection::Start, Chan,
+    edge_coupling, limited_delay, limited_level, record::Record, screen_nv, screen_position, selection::Start, Chan,
     Holdoff, OffsetLimits, Trig, Want,
 };
 use crate::board::evaluate::{Context, Field, Holds, Settings};
@@ -210,8 +210,9 @@ impl Context for Snapshot<'_> {
         let v = self.record(m, holds, &ts, normal_edge && requested_source == Some(source))?;
         let chans = self.inputs(m, gain, v.rate == ff::SINGLE_HIGH_RATE, holds)?;
         let trig = trigger(m, source, gain[source], holds)?;
-        if screen_position(m.delay, v.dt).unsigned_abs() > v.delay_limit() as u64 {
-            m.delay = screen_delay(screen_position(m.delay, v.dt), v.dt, v.delay_limit());
+        let delay = limited_delay(m.delay, &v);
+        if delay != m.delay {
+            m.delay = delay;
             holds.push((Field::Position, "position outside the final record"));
         }
         let h = ff::Horizontal { delay_fs: screen_position(m.delay, v.dt), ..v.h };
