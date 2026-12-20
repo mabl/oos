@@ -484,7 +484,7 @@ trigger source. These rates are bench expectations. See the [SCPI reference](scp
 for segments and FPGA Average during a hold.
 
 The Trigger menu and `:TRIGger:HOLDoff?` show the effective holdoff. The minimum is 8 ns, also selected by
-`:TRIG:HOLD 0`. The screen keeps requests up to 10 s for the live session. It limits holdoff to 990 ms in
+`:TRIG:HOLD 0`. The screen keeps requests up to 10 s. It limits holdoff to 990 ms in
 every sweep so that the setting also fits Auto. The 2 s Auto budget reserves 1 s for the record and Auto
 timeout and 10 ms for a poll. A live Normal sweep can wait longer than 2 s for a trigger.
 From 5 s, three steps down request 2 s, 1 s and 500 ms. The display stays at 990 ms for the
@@ -494,9 +494,14 @@ for range errors. Host-tested only.
 Startup restore and slot recall take `holdoff` in seconds from the setup file. The last valid line wins;
 missing or invalid lines alone leave the 8 ns default. The screen applies the limit before showing the setup
 and reapplies the restored holdoff after the acquisition start seeds the minimum. `:SYST:GET? holdoff` and
-saved setups carry the effective seconds. Saving a 5 s request saves 0.99 s, so restoring that file starts
-the knob at 0.99 s. General request storage and saving requests belong to stages 5 and 13 of
-[ADR 9002](adr/code/9002-the-screen-keeps-requests-and-shows-effective-settings.md).
+saved setups carry the requested seconds. For a unit check, save a 5 s request, recall it and
+turn the knob down three steps. Expect 990 ms, 990 ms and 500 ms. Host-tested only.
+
+The own path reads values from older setups as requests and checks them against the current
+layout, memory and calibration limits. Recall during STOP keeps the scope stopped. A recall
+that leaves the effective settings and capture plan unchanged preserves a waiting Single.
+The saved setup excludes run state, the High res profile and the levels remembered for other
+trigger sources. See [ADR 9002](adr/code/9002-the-screen-keeps-requests-and-shows-effective-settings.md).
 
 Unit 2 has partial signal measurements on CH1 and CH4. CH2, CH3 and grouped layouts other
 than CH1+CH4 have only synthetic signal tests.

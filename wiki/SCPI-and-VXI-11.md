@@ -125,6 +125,11 @@ print(scope.query('*IDN?'))
 
 ## Channels, timebase and trigger
 
+Use `:SYST:GET? ch1.offset` for the requested volts saved in a setup and `:CHAN1:OFFS?`
+for the offset in use. On the MHO900 own path the same distinction applies to acquisition
+and trigger settings. For example, after `:TRIG:HOLD 5`, `:SYST:GET? holdoff` answers `5`
+and `:TRIG:HOLD?` answers `9.900000E-01`.
+
 **Channels** (`<n>` = 1 to 4):
 
 | Command | Values |

@@ -72,11 +72,17 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 On the MHO900 own path, `:CHANnel<n>:DISPlay` and trigger source writes leave the started input set
 unchanged. The screen keeps the requested selections in memory and checks them again at hand-over.
 For example, with CH1 alone, `:TRIG:EDGE:SOUR CHAN2;:TRIG:SOUR?` answers `CHAN1`. Selecting CH1
-explicitly replaces the pending CH2 choice. Setup files still save the effective selections.
+explicitly replaces the pending CH2 choice. `:SYST:GET? trig_src` returns the requested channel
+index, starting at zero. Setup files keep that index and the level requested for that source.
+On a grouped start, if the requested source is unavailable, recall keeps the substitute
+input's live level when known. The source and level queries report that input immediately.
+The setup keys `trig_ref` and `trig_la` select alternative sources. Set one to `none` before
+selecting the other. A conflicting `:SYST:SET` queues `-224` and keeps the first choice.
 
 An accepted trigger type outside Edge and Pulse uses Edge. Pulse uses DC trigger coupling and takes
 `GRE` for a stored Off or Outside condition. Switching back to Edge restores its coupling. Edits to
 inactive input bands or coupling and unused Pulse controls leave a waiting Single and statistics intact.
+During Pulse, `:TRIGger:COUPling?` answers `DC` and `:SYST:GET? trig_coup` reports the Edge choice.
 A substitution that changes the [record](protocols/mho-acquisition.md#single-input-normal-acquisition-at-1-gsas)
 rearms Single and clears statistics.
 
@@ -173,8 +179,8 @@ holdoff immediately: `:TRIG:HOLD 1;:TRIG:HOLD?` returns `9.900000E-01` without a
 
 The case-sensitive setup key `holdoff` has no aliases. The separate key `hold` sets the data hold time for
 the setup/hold trigger. On this path `:SYST:SET holdoff = 5` applies the same
-checks and wait limit as `:TRIG:HOLD 5`. `:SYST:GET? holdoff` returns `0.99`, the effective seconds written
-to setup files. The larger request lasts for the live session only.
+checks and wait limit as `:TRIG:HOLD 5`. The setup file and `:SYST:GET? holdoff` keep `5`.
+Use `:TRIGger:HOLDoff?` for the effective seconds (`9.900000E-01`).
 
 <!-- settings:trigger:begin -->
 | Command | Takes | Setup key | Trigger menu | What it does |

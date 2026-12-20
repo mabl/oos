@@ -464,6 +464,13 @@ OOS therefore programs the DAC and trigger exactly as for an explicit choice of 
 the captured codes to volts at that scale and applies the probe factor once. NORM describes the
 screen encoding, so its increment follows the display.
 
+The setup keeps the requested connector step and fine factor separately from the probe ratio.
+At 1x, a request for 100 V/div saves the last step (10 V/div) and a factor of 10.
+Recall restores the 100 V/div request and the screen stays at 10 V/div.
+The setup stores the offset and selected trigger level in volts at the probe tip. Recall selects the
+gain again and checks the voltages against the current limits. During STOP the setup describes
+the next capture. Use `:WAV:PRE?` for the samples on screen.
+
 At 50.65 mV/div with a 1x probe the expected gain is 51 mV/div. The frame conversion uses that gain
 once. A saved reference keeps its samples in volts and the display scale at save time. For BYTE data
 the expected `:WAV:PRE?` Y increment is 0.0016208 V per code in NORM and 0.001632 V per code in RAW.
