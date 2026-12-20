@@ -16,6 +16,9 @@
 
 #[cfg(oos_board = "dho")]
 pub mod dho;
+// Exercise the request evaluator beside both live paths before routing edits to it (ADR 9002).
+#[cfg(test)]
+pub(crate) mod evaluate;
 #[cfg(oos_board = "mho")]
 pub mod mho;
 pub mod pipe;

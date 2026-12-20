@@ -1704,6 +1704,7 @@ mod tests {
     mod candidates;
     mod depth_ceiling;
     mod effective;
+    mod evaluation;
     mod lifecycle;
     mod native_record;
     mod position;
@@ -1926,13 +1927,17 @@ mod tests {
     }
 
     fn book_for(channel: usize) -> ff::Book {
+        book_with_input(channel, |_, key| input_at(key))
+    }
+
+    fn book_with_input(channel: usize, selector: impl Fn(usize, i64) -> i32) -> ff::Book {
         use oos_hal::mho::calfiles;
         let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
         let mut v = vec![0u8; f("cal_vertical.hex")];
         for bank in [0, 3] {
             for (slot, key) in oos_hal::dho::afe::scale_ladder().iter().enumerate() {
                 let o = calfiles::vertical_offset(bank, channel, slot).unwrap();
-                let input = input_at(*key);
+                let input = selector(bank, *key);
                 let g = [input, if input == 0 { 1 } else { 2 }, 1, 1, 0, 3, 0];
                 v[o..o + 8].copy_from_slice(&key.to_le_bytes());
                 for (k, x) in g.iter().enumerate() {

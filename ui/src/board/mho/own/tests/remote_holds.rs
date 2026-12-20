@@ -18,7 +18,7 @@ fn layouts() -> impl Iterator<Item = (u32, usize)> {
 
 /// The screen running on the inputs of `mask`, triggered by `source`, at `tdiv` and `depth` points, its request
 /// published by one step.
-fn running(out: &HwShared, mask: u32, source: usize, tdiv: f32, depth: u64) -> Screen {
+pub(super) fn running(out: &HwShared, mask: u32, source: usize, tdiv: f32, depth: u64) -> Screen {
     crate::board::mho::test_own_hold(mask, source);
     let mut s = unstepped(out, Kind::Edge);
     let m = &mut s.ui.m;

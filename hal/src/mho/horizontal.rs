@@ -348,10 +348,16 @@ fn auto_depth_rate(s: i64, lane_max: u64) -> (u32, u64) {
 /// Auto's record per lane at the time base in Normal with `cells`, after the stock rate substitution and before any
 /// admission (the screen and the read are judged by `view_at`); 0 for a time base that is not positive.
 pub fn auto_depth(timebase_fs: i64, layout: LaneMode, cells: RateCells) -> u32 {
+    prepared_auto_depth(timebase_fs, layout, Processing::Normal, cells)
+}
+
+/// Auto's points per lane before rate and transfer admission. A unit memory ceiling can
+/// replace an overlong record with an explicit selector even when Auto's rate is refused.
+pub fn prepared_auto_depth(timebase_fs: i64, layout: LaneMode, mode: Processing, cells: RateCells) -> u32 {
     if timebase_fs <= 0 {
         return 0;
     }
-    auto_record(timebase_fs, layout, Processing::Normal, cells).0
+    auto_record(timebase_fs, layout, mode, cells).0
 }
 
 /// Auto's depth and rate: the selection rule from the highest rate admitted (`RateCells::rate_max`) in Normal, Average
@@ -879,6 +885,17 @@ mod tests {
             .check(10_000)
             .unwrap_err()
             .contains("10k points per channel"));
+    }
+
+    #[test]
+    fn peak_auto_exposes_the_prepared_size_even_when_the_rate_is_refused() {
+        let s = 2 * US;
+        let lanes = LaneMode::Single;
+        let cells = RateCells::STANDARD;
+        assert_eq!(auto_depth(s, lanes, cells), 10_000);
+        assert_eq!(prepared_auto_depth(s, lanes, Processing::Peak, cells), 80_000);
+        assert!(view_at(&h(s, AUTO_DEPTH, 0), lanes, Processing::Peak, cells).is_err());
+        assert_eq!(view_at(&h(s, 10_000, 0), lanes, Processing::Peak, cells).unwrap().rate, 500_000_000);
     }
 
     // Break it catches: Auto's record taken from an admitted view only (none where its rate is above the covered

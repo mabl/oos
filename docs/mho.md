@@ -440,6 +440,14 @@ acquisition mode. For example, with one input, Stray ready, Normal and a fixed 1
 200 ns/div at 500 MSa/s for Edge or a Slope trigger held to Edge. Pulse keeps its trigger and takes 100 ns/div
 at 500 MSa/s. Selecting 100 ns/div directly with Edge still gives 1 GSa/s.
 
+The [ADR 9002 evaluator tests](../ui/src/board/mho/own/tests/evaluation.rs) reserve 1 GSa/s for a direct
+Normal request with Edge on the requested source, at the requested time base and depth. The live screen
+still uses the rules above. With one input, Stray ready and a 10k ceiling, a request for Average at
+1 us/div and 10k falls back to Normal. The evaluator keeps 1 us/div and selects 1k at 50 MSa/s:
+keeping 10k would let the owner select 1 GSa/s. For Peak with Auto depth at 2 us/div, the evaluator
+checks the prepared 80k against the ceiling before testing its rate. The 10k selector fits at
+500 MSa/s, so Peak stays selected.
+
 The Trigger menu and `:TRIGger:HOLDoff?` show the effective holdoff. The minimum is 8 ns, also selected by
 `:TRIG:HOLD 0`. The screen keeps requests up to 10 s for the live session. It limits holdoff to 990 ms in
 every sweep so that the setting also fits Auto. The 2 s Auto budget reserves 1 s for the record and Auto

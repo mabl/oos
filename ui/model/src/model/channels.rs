@@ -98,8 +98,12 @@ impl Channel {
     /// Largest offset of the scale at the probe tip: the input gain path has its own range (afe-settings.md 3.2), the
     /// file's limits vary a little from block to block.
     pub fn offset_max(&self) -> f32 {
-        let bnc = VSCALES[self.vscale] * self.vfine;
-        self.probe
+        Self::dho_offset_max(VSCALES[self.vscale] * self.vfine, self.probe)
+    }
+
+    /// DHO offset range at the probe tip for the effective connector scale in V/div.
+    pub fn dho_offset_max(bnc: f32, probe: f32) -> f32 {
+        probe
             * if bnc < 0.06 {
                 2.0
             } else if bnc < 0.26 {

@@ -10,6 +10,8 @@
 //! offers neither (`oos_hal::mho::identity::settle`). Of the front panel it reads the keys and sets the LEDs. Here are
 //! the UI's terms of the board: channels, scales, couplings, depths, and the SoC's temperatures.
 
+#[cfg(test)]
+pub(crate) mod evaluate;
 #[cfg(target_os = "linux")]
 mod frames;
 #[cfg(target_os = "linux")]
