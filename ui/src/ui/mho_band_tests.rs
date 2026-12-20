@@ -123,6 +123,8 @@ fn a_band_pick_the_hold_resolves_to_the_same_band_keeps_a_waiting_single() {
             };
             let (receipt, before) = (ui.ops.single, published(&shared));
             assert!(before.0.as_ref().unwrap().single, "{case}");
+            ui.results.rows.push(Default::default());
+            ui.results.rows[0].n = 7;
             match edit {
                 "menu 20 MHz" => ui.select_option(Item::ChBw(i), "20 MHz"),
                 "menu Full" => ui.select_option(Item::ChBw(i), "Full"),
@@ -131,11 +133,261 @@ fn a_band_pick_the_hold_resolves_to_the_same_band_keeps_a_waiting_single() {
                 }
             }
             assert_ne!(ui.m.ch[i].bw, BW_AUTO, "{case}: the request changed");
+            assert_eq!(ui.results.rows[0].n, 7, "{case}: immediately");
             ui.step(0.02);
+            assert_eq!(ui.results.rows[0].n, 7, "{case}: after the hold");
             assert!(ui.m.bw_held, "{case}");
             assert_eq!(operation.state(&ui), OperationState::Pending, "{case}");
             assert_eq!((ui.ops.single, published(&shared)), (receipt, before), "{case}");
             assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none(), "{case}");
         }
     }
+}
+
+// A selection outside a one-input start used to restart the Single before
+// the board resolved it. Exercise the guard both before and after the step.
+#[test]
+fn a_held_source_or_channel_key_keeps_the_armed_single() {
+    for c in 0..NCH {
+        // The fixture remembers the initial level on the first input.
+        // Give every selector the same level for this comparison.
+        let other = (c + 1) % NCH;
+        for edit in ["menu", "key", "command", "setup"] {
+            let (mut ui, shared, mut scpi, cv) = screen(c);
+            ui.m.trig_kept = Default::default();
+            scpi.exec_line(&mut ui, &cv, ":SINGLE");
+            ui.step(0.02);
+            let mut fence = Program::new("*OPC?");
+            assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            let state =
+                |ui: &Ui| (ui.ops.single, ui.m.hw_stamp, ui.m.hw_avg_clear, shared.lock().unwrap().mho_raw.revision);
+            let before = state(&ui);
+            ui.results.rows.push(Default::default());
+            ui.results.rows[0].n = 7;
+            match edit {
+                "menu" => ui.adjust(Item::TrigSrc, 1),
+                "key" => {
+                    ui.panel_key(key::CH1 + other as u8);
+                    ui.panel_key(0);
+                }
+                "command" => {
+                    scpi.exec_line(&mut ui, &cv, &format!(":TRIG:EDGE:SOUR CHAN{}", other + 1));
+                }
+                _ => {
+                    scpi.exec_line(&mut ui, &cv, &format!(":SYST:SET trig_src = {other}"));
+                }
+            }
+            for step in [false, true] {
+                if step {
+                    ui.step(0.02);
+                    assert_eq!(ui.m.trig_src, c);
+                    assert!(!ui.m.ch[other].on);
+                }
+                let requested = ui.requested();
+                if edit == "key" {
+                    assert!(requested.ch[other].on);
+                } else {
+                    assert_eq!(requested.trig_src, other);
+                }
+                assert!(ui.single_armed, "{c} {edit} step={step}");
+                assert_eq!(state(&ui), before, "{c} {edit} step={step}");
+                assert_eq!(ui.results.rows[0].n, 7);
+                assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_real_source_change_on_a_pair_starts_over() {
+    for c in 0..NCH {
+        let other = c ^ 1;
+        let (mut ui, _, mut scpi, cv) = screen(c);
+        crate::board::mho::test_own_hold((1 << c) | (1 << other), c);
+        ui.step(0.02);
+        scpi.exec_line(&mut ui, &cv, ":SINGLE");
+        ui.step(0.02);
+        let old = ui.scpi_operations();
+        ui.results.rows.push(Default::default());
+        scpi.exec_line(&mut ui, &cv, &format!(":TRIG:EDGE:SOUR CHAN{}", other + 1));
+        assert_eq!(ui.m.trig_src, other);
+        assert!(ui.results.rows.is_empty());
+        assert_eq!(old.state(&ui), OperationState::Cancelled);
+    }
+}
+
+#[test]
+fn steps_beyond_the_level_limit_keep_statistics_until_the_effective_level_moves() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 100");
+    let limit = ui.m.trig_level;
+    assert!(limit < 100.0);
+    ui.results.rows.push(Default::default());
+    ui.adjust(Item::TrigLevel, 1);
+    ui.step(0.02);
+    let request = ui.requested().trig_level;
+    assert!(request > 100.0);
+    ui.panel_key(0xea);
+    ui.step(0.02);
+    assert!(ui.requested().trig_level > request);
+    assert_eq!(ui.m.trig_level, limit);
+    assert_eq!(ui.results.rows.len(), 1);
+    scpi.exec_line(&mut ui, &cv, ":TRIG:EDGE:LEV 0");
+    assert!(ui.results.rows.is_empty());
+}
+
+#[test]
+fn a_held_segment_pick_keeps_average_but_clear_and_single_still_act() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-4;:ACQ:TYPE AVER;:ACQ:AVER 2;:SINGLE");
+    ui.step(0.02);
+    assert_eq!(ui.m.acq, AcqMode::Average);
+    let before = (ui.m.hw_avg_clear, ui.m.hw_stamp, ui.ops.single);
+    let revision = shared.lock().unwrap().mho_raw.revision;
+    ui.results.rows.push(Default::default());
+    ui.adjust(Item::AcqSeg, 1);
+    ui.step(0.02);
+    assert!(ui.requested().segments > 0);
+    assert_eq!(ui.m.segments, 0);
+    assert_eq!((ui.m.hw_avg_clear, ui.m.hw_stamp, ui.ops.single), before);
+    assert_eq!(shared.lock().unwrap().mho_raw.revision, revision);
+    assert_eq!(ui.results.rows.len(), 1);
+    ui.panel_key(key::SINGLE);
+    assert_ne!(ui.ops.single, before.2);
+    ui.step(0.02);
+    let clears = ui.m.hw_avg_clear;
+    scpi.exec_line(&mut ui, &cv, ":CLE");
+    assert!(ui.m.hw_avg_clear > clears);
+    assert!(ui.results.rows.is_empty());
+}
+
+#[test]
+fn a_held_switch_does_not_hide_another_effective_change() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    ui.results.rows.push(Default::default());
+    let old = ui.scpi_operations();
+    ui.request_edit(|ui| {
+        ui.m.ch[0].on = false;
+        ui.wrote([requests::Field::Enabled(0)]);
+        ui.m.zones[0].src = (ui.m.zones[0].src + 1) % NCH;
+        ui.settings_changed();
+    });
+    assert!(ui.results.rows.is_empty());
+    assert_eq!(old.state(&ui), OperationState::Cancelled);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_plan_change_between_a_held_pick_and_the_step_resets_statistics() {
+    let (mut ui, _, _, _) = screen(0);
+    ui.results.rows.push(Default::default());
+    ui.select_option(Item::ChBw(0), "20 MHz");
+    assert_eq!(ui.results.rows.len(), 1);
+    crate::board::mho::test_stray_ready(false);
+    ui.step(0.02);
+    crate::board::mho::test_stray_ready(true);
+    assert!(!ui.m.bw_held);
+    assert!(ui.results.rows.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn successive_no_ops_keep_the_first_plan_until_the_step() {
+    for ready in [true, false] {
+        let (mut ui, _, _, _) = screen(0);
+        ui.results.rows.push(Default::default());
+        ui.select_option(Item::ChBw(0), "20 MHz");
+        crate::board::mho::test_stray_ready(ready);
+        ui.adjust(Item::HDelay, 0);
+        ui.step(0.02);
+        crate::board::mho::test_stray_ready(true);
+        assert_eq!(ui.m.bw_held, ready);
+        assert_eq!(ui.results.rows.len(), usize::from(ready));
+    }
+}
+
+#[test]
+fn vertical_only_zoom_reset_is_an_action() {
+    for workspace in [true, false] {
+        let (mut ui, ..) = screen(0);
+        ui.set_zoom(true);
+        ui.m.zscale = ui.m.tscale;
+        ui.m.zdelay = ui.m.delay;
+        ui.zoom_view.vfactor = 4.0;
+        ui.zoom_view.vcenter = 1.0;
+        ui.results.rows.push(Default::default());
+        ui.dirty_map = false;
+        if workspace {
+            ui.workspace_action(workspace::Action::ZoomReset);
+        } else {
+            ui.reset_zoom();
+        }
+        assert_eq!((ui.zoom_view.vfactor, ui.zoom_view.vcenter), (1.0, 0.0));
+        assert!(ui.dirty_map && ui.results.rows.is_empty(), "workspace={workspace}");
+    }
+}
+
+#[test]
+fn accepted_run_forms_keep_the_action_reset() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    for cmd in [":RUN", ":RUN 1", "run 0"] {
+        ui.results.rows.push(Default::default());
+        let reply = scpi.exec_line(&mut ui, &cv, &format!("{cmd};:SYST:ERR?"));
+        assert!(reply.starts_with(b"0,"), "{cmd}: {}", String::from_utf8_lossy(&reply));
+        assert!(ui.results.rows.is_empty(), "{cmd}");
+    }
+}
+
+#[test]
+fn equal_zoom_enable_keeps_statistics_on_the_own_path() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    for (on, keep) in [(false, true), (true, false), (true, true), (false, false)] {
+        ui.results.rows.clear();
+        ui.results.rows.push(Default::default());
+        scpi.exec_line(&mut ui, &cv, &format!(":TIM:DEL:ENAB {}", u8::from(on)));
+        assert_eq!(ui.m.zoom, on);
+        assert_eq!(ui.results.rows.len(), usize::from(keep), "on={on}");
+    }
+}
+
+#[test]
+fn a_deferred_source_hold_does_not_mask_a_later_qualifier_edit() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    let receipt = ui.scpi_operations();
+    let stamp = ui.m.hw_stamp;
+    ui.results.rows.push(Default::default());
+    ui.adjust(Item::TrigSrc, 1);
+    assert_eq!(receipt.state(&ui), OperationState::Pending);
+    assert_eq!(ui.results.rows.len(), 1);
+    // The panel draws a zone before the step applies the source hold.
+    ui.m.zones[0].src = (ui.m.zones[0].src + 1) % NCH;
+    ui.step(0.02);
+    assert_eq!(receipt.state(&ui), OperationState::Cancelled);
+    assert_eq!(ui.m.trig_src, 0);
+    assert_eq!(ui.m.hw_stamp, stamp + 1);
+    assert!(ui.results.rows.is_empty());
+}
+
+#[test]
+fn an_equal_setter_keeps_the_fence_but_a_real_edit_and_back_cancels_it() {
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0;:SINGLE");
+    ui.step(0.02);
+    let mut fence = Program::new("*OPC?");
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    ui.results.rows.push(Default::default());
+    scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0;:CHAN1:COUP DC50");
+    assert_eq!(ui.m.ch[0].coupling, Coupling::Dc);
+    assert_eq!(ui.requested().ch[0].coupling, Coupling::Dc);
+    assert_eq!(ui.results.rows.len(), 1);
+    assert!(scpi.poll_program(&mut ui, &cv, &mut fence).is_none());
+    scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 1e-6;:TIM:OFFS 0");
+    assert_eq!(ui.m.delay, 0.0);
+    assert!(ui.results.rows.is_empty());
+    assert_eq!(scpi.poll_program(&mut ui, &cv, &mut fence), Some(Vec::new()));
+    assert!(scpi.exec_line(&mut ui, &cv, ":SYST:ERR?").starts_with(b"-410,"));
 }

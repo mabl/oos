@@ -60,6 +60,25 @@ fn stop(s: &mut Screen, panel: bool) -> Fence {
     command(s, panel, ":STOP;*OPC?")
 }
 
+#[test]
+fn a_held_edit_waits_for_the_original_stop_acknowledgement() {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+    let out: HwShared = Default::default();
+    let s = screen(&out, Kind::Edge, false);
+    let mut o = owner(Kind::Edge);
+    let mut b = Board::default();
+    let mut screen = s.borrow_mut();
+    let mut fence = stop(&mut screen, false);
+    let request = lock(&out).final_req;
+    screen.edit(":CHAN4:DISP OFF");
+    assert_eq!(lock(&out).final_req, request);
+    assert_eq!(fence.state(&mut screen), OperationState::Pending);
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+    screen.ui.step(0.02);
+    assert_eq!(lock(&out).final_ack, request);
+    assert_eq!(fence.state(&mut screen), OperationState::Complete);
+}
+
 /// Whether the board was started (SCU RUN written) in the log from `from` on.
 fn armed(b: &Board, from: usize) -> bool {
     b.log[from..].iter().any(|&(op, r, v)| op == 'w' && r == 0x4004 && v & ff::SCU_RUN != 0)

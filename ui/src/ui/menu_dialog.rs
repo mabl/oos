@@ -250,6 +250,10 @@ impl Ui {
     /// options moves by index, cycling or clamped), else stepping until it shows `want`. The trigger source list of the
     /// LA goes to its entry directly (`la_pick`).
     pub(super) fn select_option(&mut self, it: Item, want: &str) {
+        self.request_edit(|ui| ui.choose_option(it, want));
+    }
+
+    fn choose_option(&mut self, it: Item, want: &str) {
         if it == Item::DecCphyRate {
             if let Some(rate) =
                 crate::decode::CPHY_RATES.into_iter().find(|&rate| crate::decode::cphy_rate_label(rate) == want)

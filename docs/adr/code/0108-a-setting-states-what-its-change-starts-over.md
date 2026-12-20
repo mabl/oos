@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-12-07
 - Category: code
+- Amended by ADR 9002 (2026-12-20) for acquisition requests on the MHO900
 
 ## Context
 
@@ -23,6 +24,22 @@ the picture and an armed Single, the statistics stay) or `nothing`; the two that
 Each table names its default (`RESETS`, with its reason) and its rows take it explicitly or state their own. The menu
 row and the SCPI command of a row both pass the row's scope (`Ui::settings_changed_by`, `Ui::mark_changed_by`);
 there are no lists of exceptions beside the table.
+
+### MHO900 acquisition requests (ADR 9002)
+
+On the live MHO900 own path, apply the scope once the edit changes effective settings. Compare the whole
+effective setup, including the acquisition plan, trigger source, segments and zones. Leave out request history,
+hold notices, receipts and acquisition counters. A menu choice, panel step or SCPI setter can replace a request
+while the same limit still applies. Keep the statistics, Average accumulation and any armed Single, including
+its receipt, generation and counted claim. A pending `*OPC?` still waits for the same Single or STOP acknowledgement.
+
+For example, picking Full at 1 GSa/s while the input stays at 20 MHz used to clear statistics. It now keeps
+them. A time-base change that releases the limit still uses the setting's scope. Choosing a source that the
+start holds on the same input used to cancel Single. It now keeps Single if the restored levels and all other
+effective settings stay the same. A change between active trigger inputs still starts a new Single.
+
+Compare successive commands separately. Explicit actions such as CLEAR, RUN, STOP, Single and Force retain
+their effects. The rule leaves DHO reset behavior unchanged.
 
 ## Alternatives
 
@@ -49,8 +66,8 @@ there are no lists of exceptions beside the table.
   (`Statistics`).
 - A command that sets a row another way than its own command (`:HISTogram:ENABle` beside `:HISTogram:TYPE`) passes
   that row's scope too (`Scpi::set_arg_by`).
-- The settings that are not rows yet (V/div, time/div, sources and the like) still call `settings_changed` and clear
-  the statistics; they get a scope when they become rows. Their SCPI paths in `model_cmd` mark every change as
+- The settings that are not rows yet (V/div, time/div, sources and the like) still call `settings_changed` and use
+  the Statistics scope; they get a scope when they become rows. Their SCPI paths in `model_cmd` mark every change as
   `Statistics`, which the agreement test holds true for the rows routed there.
 - A view switch is no row: it keeps the statistics when the view shows the same measurements over the same stretch of
   the record, because the statistics rows are by position of the measurements shown, and a view's zoom window is what

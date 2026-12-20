@@ -249,6 +249,10 @@ impl Ui {
 
     /// A long press of a channel key: AC or DC coupling.
     fn toggle_ac_dc(&mut self, c: usize) {
+        self.request_edit(|ui| ui.change_coupling(c));
+    }
+
+    fn change_coupling(&mut self, c: usize) {
         let to = if self.requested().ch[c].coupling == Coupling::Ac { Coupling::Dc } else { Coupling::Ac };
         if !board().couplings().contains(&to) {
             return self.toast(&format!("CH{}: no {} coupling on this scope", c + 1, to.name()));
@@ -307,7 +311,7 @@ impl Ui {
                 let name = &oos_hal::model::platform().caps.name;
                 self.toast(&format!("CH{}: the {} has {} channels", k - 0x14, name, n_ch()));
             }
-            0x15..=0x18 => self.channel_key(k),
+            0x15..=0x18 => self.request_edit(|ui| ui.channel_key(k)),
             key::RUNSTOP => {
                 m.run = if m.run == RunState::Run { RunState::Stop } else { RunState::Run };
                 if m.run == RunState::Run {
@@ -383,8 +387,11 @@ impl Ui {
                     self.history_step(0);
                 }
             }
-            key::LA | key::GI => self.aux_key(k),
+            key::LA | key::GI => self.request_edit(|ui| ui.aux_key(k)),
             0xf1..=0xf4 => self.toast(&format!("CH{} overload", k - 0xf0)),
+            // Only the two zero pushes write directly. Turns go through
+            // adjust; scrolling a menu needs no acquisition snapshot.
+            0x8c | 0x9c => self.request_edit(|ui| ui.knob(k)),
             _ => self.knob(k),
         }
     }
@@ -1048,6 +1055,19 @@ impl Ui {
 
     /// The drag under way follows the finger at (`x`, `y`).
     fn touch_drag_to(&mut self, x: i32, y: i32) {
+        match self.touch.drag {
+            Drag::Overview
+            | Drag::ZoomLeft
+            | Drag::ZoomRight
+            | Drag::Offset(_)
+            | Drag::Delay
+            | Drag::Level
+            | Drag::Level2 => self.request_edit(|ui| ui.move_drag(x, y)),
+            _ => self.move_drag(x, y),
+        }
+    }
+
+    fn move_drag(&mut self, x: i32, y: i32) {
         let t = &self.touch;
         let (dx, dy) = (x - t.x0, y - t.y0);
         let ppx = self.plot.area.w as f32 / HDIV;
@@ -1536,9 +1556,11 @@ impl Ui {
         for (c, r) in chs.iter().enumerate() {
             if r.contains(x, y) {
                 if !self.m.ch[c].on {
-                    self.m.ch[c].on = true;
-                    self.wrote([super::requests::Field::Enabled(c)]);
-                    self.settings_changed();
+                    self.request_edit(|ui| {
+                        ui.m.ch[c].on = true;
+                        ui.wrote([super::requests::Field::Enabled(c)]);
+                        ui.settings_changed();
+                    });
                 } else if self.m.n_on() > 1 && self.m.active != c {
                     // as the channel key: with several channels on, the first tap only selects; the next opens the
                     // menu. Another channel's menu would show the wrong channel: it closes.

@@ -25,6 +25,10 @@ pub(crate) enum OperationToken {
 /// The numbers of the jobs and the receipts of the finished ones (ADR 0062).
 #[derive(Default)]
 pub(super) struct Ledger {
+    #[cfg(oos_board = "mho")]
+    pub(super) edit: Option<super::request_reset::Edit>,
+    #[cfg(oos_board = "mho")]
+    pub(super) pending_hold: Option<super::request_reset::Effective>,
     /// the last number given to a job (an autoset or a SINGLE)
     pub serial: u64,
     /// the number of the SINGLE capture armed last

@@ -745,12 +745,12 @@ impl Scpi {
             self.push_err(format!("-224,\"SIM generation failed\" {error}"));
         }
         let before = self.error_serial;
-        let r = self.exec_cmd(ui, cv, cmd);
-        // a query with no payload would leave the client blocked on the next line: answer with the error instead
         let query = cmd.split_whitespace().next().unwrap_or("").ends_with('?');
+        let r = self.exec_cmd(ui, cv, cmd);
         if !query && self.error_serial == before {
             ui.hold_remote_setting();
         }
+        // a query with no payload would leave the client blocked on the next line: answer with the error instead
         let r = if query && r.is_none() {
             if self.error_serial == before {
                 self.push_err(format!("-113,\"Undefined header\" {}", cmd));

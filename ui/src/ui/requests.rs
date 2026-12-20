@@ -270,6 +270,10 @@ impl Ui {
         }
         let mut next = self.requested();
         change(&mut next);
+        #[cfg(oos_board = "mho")]
+        if let Some(edit) = &mut self.ops.edit {
+            edit.written |= !fields.is_empty();
+        }
         self.requests.edit(&next, fields.iter().copied());
         for &field in fields {
             self.requests.apply(field, &mut self.m);
@@ -306,9 +310,15 @@ impl Ui {
     pub(crate) fn wrote(&mut self, fields: impl IntoIterator<Item = Field>) {
         if !self.record_mode() {
             let mut order = false;
+            #[cfg(oos_board = "mho")]
+            let edit = &mut self.ops.edit;
             self.requests.edit(
                 &self.m,
                 fields.into_iter().inspect(|field| {
+                    #[cfg(oos_board = "mho")]
+                    if let Some(edit) = edit.as_mut() {
+                        edit.written = true;
+                    }
                     order |= matches!(field, Field::Trigger | Field::Level | Field::Lower);
                 }),
             );
@@ -335,6 +345,20 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_equal_write_outside_the_own_path_keeps_the_legacy_reset() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0;:SINGLE");
+        let old = ui.ops.single;
+        ui.results.rows.push(Default::default());
+        scpi.exec_line(&mut ui, &cv, ":TIM:OFFS 0");
+        assert!(ui.results.rows.is_empty());
+        assert_ne!(ui.ops.single, old);
+        ui.results.rows.push(Default::default());
+        scpi.exec_line(&mut ui, &cv, ":TIM:DEL:ENAB OFF");
+        assert!(ui.results.rows.is_empty());
+    }
 
     #[test]
     fn a_scripted_knob_steps_past_a_held_time_and_a_push_replaces_a_held_delay() {

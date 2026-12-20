@@ -125,6 +125,10 @@ impl Ui {
 
     /// Sets row `it` to `v` (in its unit), as SCPI would.
     fn numpad_set(&mut self, it: Item, v: f64) {
+        self.request_edit(|ui| ui.apply_number(it, v));
+    }
+
+    fn apply_number(&mut self, it: Item, v: f64) {
         // the amplitude is kept as f64 in Vpp, not rounded to f32 as the rows below, within the generator's range
         if it == Item::BodeAmp {
             use crate::settings::bode::{AMP_RANGE, VPP_PER_VRMS};

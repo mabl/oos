@@ -50,6 +50,25 @@ impl Scpi {
         if let Some(r) = self.run_state_cmd(ui, &nodes, query, arg) {
             return r;
         }
+        // RUN, STOP and SINGLE can fall through to model_cmd even with
+        // an argument. Only subsystem writes can be acquisition edits.
+        let setting = !query && nodes.len() > 1;
+        let dispatch = |ui: &mut Ui| self.subsystem_cmd(ui, cv, cmd, nodes, query, arg);
+        if setting {
+            return ui.request_edit(dispatch);
+        }
+        dispatch(ui)
+    }
+
+    fn subsystem_cmd(
+        &mut self,
+        ui: &mut Ui,
+        cv: &Canvas,
+        cmd: &str,
+        nodes: Vec<&str>,
+        query: bool,
+        arg: &str,
+    ) -> Option<Vec<u8>> {
         if let Some(r) = self.trigger_source_cmd(ui, &nodes, query, arg) {
             return r;
         }

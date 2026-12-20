@@ -85,6 +85,12 @@ impl Ui {
             self.choose_primary(id);
         }
         if !secondary && (primary_changed || previous_context != self.record_mode()) {
+            // The own start can pin the selector back to this same input.
+            // Leave any change of the restored levels to the row's reset.
+            #[cfg(oos_board = "mho")]
+            if !previous_context && self.own_holdoff_active() && self.source_stays() {
+                return true;
+            }
             // Choosing the acquisition source preserves the user's Run/Stop
             // intent. It never turns a stopped source choice into an acquisition.
             self.sim_cancel_generation();

@@ -362,6 +362,10 @@ impl Ui {
                 let i = o.iter().position(|&n| n >= cur).unwrap_or(o.len() - 1);
                 self.m.segments = o[cycle(i, o.len(), d)];
                 self.wrote([super::requests::Field::Segments]);
+                #[cfg(oos_board = "mho")]
+                if self.ops.edit.is_some() {
+                    self.settings_changed();
+                }
             }
             Item::AcqSegIvl => {
                 let i = SEG_IVLS.iter().position(|&x| x >= self.m.seg_ivl).unwrap_or(0);
@@ -373,6 +377,10 @@ impl Ui {
     }
 
     pub(super) fn adjust(&mut self, it: Item, d: i32) {
+        self.request_edit(|ui| ui.adjust_item(it, d));
+    }
+
+    fn adjust_item(&mut self, it: Item, d: i32) {
         if matches!(it, Item::CatSourceC | Item::CatSourceD) {
             if it == Item::CatSourceC {
                 self.cat.c = self.step_wave(self.cat.c, d);
@@ -832,6 +840,10 @@ impl Ui {
         }
         // whatever moved the upper level (50 %, SCPI's LEVel, a fit) leaves the two levels in order
         self.m.order_trigger_levels();
+        #[cfg(oos_board = "mho")]
+        if !explicit_single && self.defer_request_reset(resets) {
+            return;
+        }
         self.cancel_bus_candidate(true);
         if !explicit_single && self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run {
             self.single_request_edited(true);
@@ -936,11 +948,11 @@ impl Ui {
                 self.dialog = None;
                 self.power.open = true;
             }
-            Item::HZero => {
-                self.m.delay = 0.0;
-                self.wrote([super::requests::Field::Delay]);
-                self.settings_changed();
-            }
+            Item::HZero => self.request_edit(|ui| {
+                ui.m.delay = 0.0;
+                ui.wrote([super::requests::Field::Delay]);
+                ui.settings_changed();
+            }),
             Item::AutoDeskew => self.auto_deskew(),
             Item::ClearDeskew => self.clear_deskew(),
             Item::Trig50 => self.level_50(),
@@ -1206,12 +1218,14 @@ impl Ui {
             Item::AcqSegTable => self.table_toggle(tables::TableKind::Segments),
             Item::SrcOn => {
                 let v = self.off_sources(self.menu);
-                for &c in &v {
-                    self.m.ch[c].on = true;
-                    self.wrote([super::requests::Field::Enabled(c)]);
-                }
-                self.focus = 0;
-                self.settings_changed();
+                self.request_edit(|ui| {
+                    for &c in &v {
+                        ui.m.ch[c].on = true;
+                        ui.wrote([super::requests::Field::Enabled(c)]);
+                    }
+                    ui.focus = 0;
+                    ui.settings_changed();
+                });
                 let names: Vec<String> = v.iter().map(|c| format!("CH{}", c + 1)).collect();
                 self.toast(&format!("{} on", names.join(", ")));
             }

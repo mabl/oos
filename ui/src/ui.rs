@@ -107,6 +107,7 @@ mod reference_decode;
 mod reference_search;
 mod remote;
 pub mod report;
+mod request_reset;
 #[cfg(test)]
 mod session_tests;
 mod setting_items;
@@ -1032,6 +1033,10 @@ impl Ui {
     }
 
     fn level_50(&mut self) {
+        self.request_edit(Self::set_level_50);
+    }
+
+    fn set_level_50(&mut self) {
         if self.m.trig_ref.is_some() {
             self.fit_reference_trigger_levels();
             self.settings_changed();

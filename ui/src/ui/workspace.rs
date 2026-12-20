@@ -1244,6 +1244,15 @@ impl Ui {
     }
     pub(super) fn workspace_action(&mut self, action: Action) {
         match action {
+            Action::Source(WaveId::Ch(_)) | Action::Trigger(_) => {
+                self.request_edit(|ui| ui.apply_workspace_action(action));
+            }
+            _ => self.apply_workspace_action(action),
+        }
+    }
+
+    fn apply_workspace_action(&mut self, action: Action) {
+        match action {
             Action::Overlay => self.trace_mode(false),
             Action::Stacked => self.trace_mode(true),
             Action::Sources => self.open_sources(self.sources_btn().x, self.frame().bottom.y),

@@ -588,6 +588,10 @@ impl Ui {
     }
 
     pub(super) fn main_horizontal_step(&mut self, direction: i32, fraction: f32) {
+        self.request_edit(|ui| ui.step_at_anchor(direction, fraction));
+    }
+
+    fn step_at_anchor(&mut self, direction: i32, fraction: f32) {
         let divisions = (fraction as f64 - 0.5) * HDIV as f64;
         let old = self.requested();
         let anchor = old.delay as f64 + divisions * old.time_per_div() as f64;
@@ -598,6 +602,10 @@ impl Ui {
     }
 
     pub(super) fn zoom_horizontal_step(&mut self, direction: i32, _area: Rect, fraction: f32) {
+        self.request_edit(|ui| ui.zoom_at_anchor(direction, fraction));
+    }
+
+    fn zoom_at_anchor(&mut self, direction: i32, fraction: f32) {
         let divisions = (fraction as f64 - 0.5) * HDIV as f64;
         let old = self.requested();
         let anchor = old.zdelay as f64 + divisions * tscales()[old.zscale] as f64;

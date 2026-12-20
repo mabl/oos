@@ -944,6 +944,12 @@ impl Ui {
     }
 
     pub(crate) fn zoom_set_remote(&mut self, on: bool) {
+        // ENABle is an accepted setting even when set_zoom only updates
+        // the layout. It has no separate held request to store.
+        #[cfg(oos_board = "mho")]
+        if let Some(edit) = &mut self.ops.edit {
+            edit.written = true;
+        }
         self.set_zoom(on);
     }
 

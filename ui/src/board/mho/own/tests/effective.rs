@@ -180,16 +180,51 @@ fn a_claimed_counted_single_survives_only_an_unchanged_effective_request() {
     }
 }
 
-// Break it catches: an edit to the same effective request taken as a reason to keep what must start again: a Single
-// given again in the same line (with the edit after it, before the screen's step), the trigger source changed (by its
-// command or as a setup key, both put back to CH4 by the step), the segments changed by command or with a
-// same-request edit, a zone changed with one, the segments changed and back before the step; the `*OPC?` taken before
-// not cancelled at the command, or the one taken with it cancelled at the next step; a board correction of the pending
-// arm arming it a second time (a second stamp, the first capture after it left out); the capture of the old Single
-// completing the new one.
+// A held edit after the first counted read must let the original shot finish.
+#[test]
+fn a_held_edit_keeps_the_counted_claim_and_the_original_fence() {
+    crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
+    for line in [":CHAN4:DISP OFF", ":ACQ:SEGM 2", ":TRIG:EDGE:SOUR CHAN2"] {
+        let out: HwShared = Default::default();
+        let s = screen(&out, Kind::Counted, true);
+        let mut o = owner(Kind::Counted);
+        let mut fence = opc(&mut s.borrow_mut(), "*OPC?");
+        let receipt = s.borrow().ui.scpi_operations();
+        let edit = s.clone();
+        let shared = out.clone();
+        let mut b = Board {
+            ready: 1,
+            counted_gate: true,
+            after_read: Some(Box::new(move || {
+                let mut screen = edit.borrow_mut();
+                let claim = || {
+                    let g = lock(&shared);
+                    (g.stamp, g.mho_raw.revision, g.mho_raw.average_generation, g.mho_raw.average_stop)
+                };
+                let before = claim();
+                assert_eq!(before.2, Some(before.0));
+                let clears = screen.ui.m.hw_avg_clear;
+                screen.edit(line);
+                assert_eq!(claim(), before, "{line}");
+                assert_eq!(screen.ui.m.hw_avg_clear, clears);
+            })),
+            ..Default::default()
+        };
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{line}");
+        assert_eq!(b.reads.len(), 2);
+        let mut screen = s.borrow_mut();
+        screen.ui.step(0.02);
+        assert_eq!(receipt.state(&screen.ui), Complete);
+        assert_eq!(answer(&mut screen, &mut fence).as_deref(), Some(&b"1"[..]));
+    }
+}
+
+// A new Single or a change to the segments or zones cancels the old fence at
+// the command. The new receipt must survive the next step, even if a board
+// correction follows. Only a capture of the new arm can complete it.
 #[test]
 fn a_new_single_a_source_or_a_qualifier_still_starts_again() {
-    for how in ["single", "source", "setup source", "segments", "segments command", "segments back", "zone"] {
+    for how in ["single", "source", "segments", "segments command", "segments back", "zone"] {
         let out: HwShared = Default::default();
         let s = single_at(&out, 2e-6, 1000, -4e-6);
         let mut o = owner(Kind::Edge);
@@ -201,9 +236,9 @@ fn a_new_single_a_source_or_a_qualifier_still_starts_again() {
         let stamp = screen.ui.m.hw_stamp;
         let line = match how {
             "single" => ":SINGLE;:TIM:OFFS -4.009e-6;*OPC?",
-            // the level the trigger takes with the source, back on the board's ramp
+            // The fixture kept the initial 1.5 V on CH1. Even though the
+            // source stays pinned, restoring that level changes the shot.
             "source" => ":TRIG:EDGE:SOUR CHAN1;:TRIG:EDGE:LEV 0;*OPC?",
-            "setup source" => ":SYST:SET trig_src = 0;*OPC?",
             "segments command" => ":ACQ:SEGM 2;*OPC?",
             "segments back" => {
                 screen.scpi_line(":ACQ:SEGM 2");
@@ -339,6 +374,8 @@ fn an_explicit_single_before_its_first_step_takes_no_capture_of_the_run() {
 fn an_edit_the_screens_holds_put_back_keeps_the_single() {
     for (line, same) in [
         (":CHAN4:DISP OFF", true),
+        (":TRIG:EDGE:SOUR CHAN2", true),
+        (":SYST:SET trig_src = 0", true),
         (":CHAN4:COUP DC50", true),
         (":CHAN4:BWL 250M", true),
         (":CHAN4:BWL 200M", true),

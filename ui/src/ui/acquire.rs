@@ -618,12 +618,20 @@ impl Ui {
         if self.src.is_hw() {
             #[cfg(all(oos_board = "mho", target_os = "linux"))]
             crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
-            if let Some(why) = board().hold_to(&mut self.m) {
+            let notice = board().hold_to(&mut self.m);
+            #[cfg(oos_board = "mho")]
+            let reset = {
+                self.apply_own_holdoff();
+                self.hold_needs_reset(notice.is_some())
+            };
+            #[cfg(not(oos_board = "mho"))]
+            let reset = notice.is_some();
+            if reset {
                 self.mark_changed();
+            }
+            if let Some(why) = notice {
                 self.toast(&why);
             }
-            #[cfg(oos_board = "mho")]
-            self.apply_own_holdoff();
         }
     }
 
@@ -718,7 +726,9 @@ impl Ui {
         let edited = self.ops.single_qualifiers.as_ref().is_some_and(|q| {
             q.stamp == now.stamp && (q.segments != now.segments || q.zones != now.zones || q.source != now.source)
         });
-        if single && self.single_armed && edited {
+        // A panel edit can still show its raw selector here. The board
+        // correction follows this guard in the same step.
+        if single && self.single_armed && edited && !self.expected_hold() {
             self.single_settings_edited();
         }
     }

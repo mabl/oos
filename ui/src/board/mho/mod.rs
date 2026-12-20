@@ -567,9 +567,48 @@ pub(crate) fn own_preview(m: &Model) -> Option<OwnPreview> {
 /// The request `m` gives once the screen's holds have run (`own_hold` on a copy): what an edit of a running Single
 /// asks the owner for (`Source::mho_single_edit`). Nothing shared, nor `m`, changes.
 pub(crate) fn own_held_want(m: &Model) -> Want {
+    Mho.want(&held_model(m))
+}
+
+/// Apply the same limits as the next screen step without committing a mode entry.
+pub(crate) fn held_model(m: &Model) -> Model {
     let mut held = m.clone();
-    own_hold(&mut held);
-    Mho.want(&held)
+    apply_holds(&mut held);
+    held
+}
+
+pub(crate) fn apply_holds(m: &mut Model) {
+    own_hold(m);
+}
+
+fn trigger_input(shape: oos_hal::mho::first_frame::AcquisitionShape, source: usize) -> usize {
+    if source < 4 && shape.mask() & (1 << source) != 0 {
+        source
+    } else {
+        shape.trigger().index()
+    }
+}
+
+/// The source guard needs only the started layout. The edit still
+/// compares the levels restored by the full hold.
+pub(crate) fn same_trigger_input(before: &Model, after: &Model) -> bool {
+    own_started()
+        .is_some_and(|(shape, _)| trigger_input(shape, before.trig_src) == trigger_input(shape, after.trig_src))
+}
+
+/// The complete capture view for an already held screen. In STOP this is
+/// the next acquisition, independent of the retained record.
+pub(crate) fn held_view(m: &Model) -> Option<oos_hal::mho::first_frame::View> {
+    #[cfg(target_os = "linux")]
+    {
+        let (shape, _) = own_started()?;
+        own::preview(shape, &Mho.want(m), own_ceiling(shape), stray_ready())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = m;
+        None
+    }
 }
 
 /// The own path's generation after the screen wrote its request under the shared lock (`own::sync`); nothing where
@@ -923,14 +962,13 @@ fn own_target_within(
         }
         differs
     };
-    let channel = shape.trigger().index();
     let active = |c: usize| c < 4 && shape.mask() & (1 << c) != 0;
     if pin(!active(m.trig_src) || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
+        let source = trigger_input(shape, m.trig_src);
         if shape.lanes() != 1 {
-            let source = if active(m.trig_src) { m.trig_src } else { channel };
             m.set_trigger_wave(crate::model::WaveId::Ch(source), false);
         } else {
-            (m.trig_src, m.trig_ref, m.trig_la) = (channel, None, None);
+            (m.trig_src, m.trig_ref, m.trig_la) = (source, None, None);
         }
     }
     for (c, k) in m.ch.iter_mut().enumerate() {
@@ -981,18 +1019,20 @@ fn own_target_within(
         shape.view(&ff::Horizontal { timebase_fs, depth, delay_fs: 0 }, ff::Processing::Normal, cells).ok()
     };
     let mut step = m.tscale;
-    if at(step).is_none() {
+    let mut view = at(step);
+    if view.is_none() {
         // An unsupported setting must not select the unqualified high-rate cell by fallback.
         let fallback = |i| at(i).is_some_and(|v| v.rate <= ff::RATE_MAX);
         if let Some(i) = nearest_timebase(&ts, m.tscale, fallback) {
             step = i;
+            view = at(i);
         }
     }
     // A rejected mode can change the rate cells and the depth bound. Judge Normal from the original step
     // and depth: a provisional fallback must never become a direct request for 1 GSa/s.
     let processing = own_processing(m);
     let covered =
-        processing != ff::Processing::Normal && at(step).is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
+        processing != ff::Processing::Normal && view.is_some_and(|v| shape.view(&v.h, processing, cells).is_ok());
     if pin(m.acq != AcqMode::Normal && !covered, "the acquisition mode") {
         m.acq = AcqMode::Normal;
         m.mdepth = before_bound;
@@ -1003,13 +1043,13 @@ fn own_target_within(
     if pin(step != m.tscale, "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
         m.tscale = step;
     }
-    if pin(at(m.tscale).is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
+    if pin(view.is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
         m.mdepth = selector.unwrap_or(m.mdepth);
     }
     // The effective band follows the time base; the offset and level limits follow the band.
-    let high = at(m.tscale).is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
+    let high = view.is_some_and(|v| v.rate == ff::SINGLE_HIGH_RATE);
     hold_inputs(m, limits, active, high, &mut pin);
-    if let Some(v) = at(m.tscale) {
+    if let Some(v) = view {
         let limit = v.delay_limit();
         let delay = screen_position(m.delay, v.dt);
         if pin(delay.unsigned_abs() > limit as u64, "the horizontal position (the trigger point inside the record)") {
