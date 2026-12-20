@@ -27,15 +27,6 @@ pub(crate) struct Plan {
     pub ticks: i64,
 }
 
-fn processing(m: &Settings) -> ff::Processing {
-    match m.mode {
-        AcqMode::Normal => ff::Processing::Normal,
-        AcqMode::Peak => ff::Processing::Peak,
-        AcqMode::HiRes => ff::Processing::HighRes(if m.eight { ff::HighRes::Eight } else { ff::HighRes::Six }),
-        AcqMode::Average => ff::Processing::Average(m.count),
-    }
-}
-
 fn layout(m: &mut Settings, start: ff::AcquisitionShape, holds: &mut Holds) -> usize {
     let selected = super::Selection::resolve(start, m.source, m.trigger, m.when);
     for (i, k) in m.inputs.iter_mut().enumerate() {
@@ -95,17 +86,12 @@ impl Snapshot<'_> {
             ready: self.stray,
         };
         let r = Record { time: m.time, depth: m.depth, edge: m.trigger == TrigType::Edge, direct: direct_normal_edge };
-        let (time, v) = match start.candidate(r, processing(m), ts) {
-            Some(result) => result,
-            None if m.mode != AcqMode::Normal => {
-                let normal = start.candidate(Record { direct: false, ..r }, ff::Processing::Normal, ts);
-                let normal = normal.ok_or("no covered record")?;
-                m.mode = AcqMode::Normal;
-                holds.push((Field::Mode, "mode not covered on this layout and record"));
-                normal
-            }
-            None => return Err("no covered record"),
-        };
+        let mode = super::record::processing(m.mode, m.count, m.eight);
+        let (time, v) = start.resolve(r, mode, ts).ok_or("no covered record")?;
+        if v.processing != mode {
+            m.mode = AcqMode::Normal;
+            holds.push((Field::Mode, "mode not covered on this layout and record"));
+        }
         if m.depth != v.h.depth {
             holds.push((Field::Depth, "nearest record within layout, memory, mode and time limits"));
             m.depth = v.h.depth;
@@ -235,12 +221,13 @@ impl Context for Snapshot<'_> {
             m.logic = false;
             holds.push((Field::Logic, "logic acquisition unavailable"));
         }
-        if m.segments != 0 && matches!(m.mode, AcqMode::HiRes | AcqMode::Average) {
-            m.segments = 0;
+        let (segments, avg_hw) = super::record::controls(m.mode, m.segments, m.avg_hw);
+        if m.segments != segments {
+            m.segments = segments;
             holds.push((Field::Segments, "mode requires an unsegmented record"));
         }
-        if m.mode == AcqMode::Average && !m.avg_hw {
-            m.avg_hw = true;
+        if m.avg_hw != avg_hw {
+            m.avg_hw = avg_hw;
             holds.push((Field::Average, "Average requires FPGA processing"));
         }
         let request = Holdoff::new(m.holdoff).ok_or("invalid holdoff")?;

@@ -542,6 +542,8 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
         trig_type: r.trigger,
         acq: r.mode,
         avg_count: r.count,
+        avg_hw: r.avg_hw,
+        segments: r.segments,
         mho_hires_eight: r.eight,
         ..Model::default()
     };
@@ -551,6 +553,7 @@ fn check_live_record(r: Settings, ctx: Snapshot<'_>, got: &Evaluation<Plan>) {
     let view = got.plan.view;
     assert_eq!(m.tscale, got.effective.time);
     assert_eq!(m.acq, got.effective.mode);
+    assert_eq!((m.segments, m.avg_hw), (got.effective.segments, got.effective.avg_hw));
     assert_eq!(want.high_rate, view.rate == ff::SINGLE_HIGH_RATE);
     assert_eq!(crate::model::mdepths()[m.mdepth].1, u64::from(view.h.depth));
     let actual = preview(ctx.start, &want, limit, ctx.stray).unwrap();
@@ -902,6 +905,10 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
             let desired = answer(expected.effective);
             if actual != desired {
                 seen.push((line, actual, desired));
+                // The live screen still loses the mode. Its rejected Average
+                // leaves the FPGA preference at the original setting.
+                assert_eq!(observed.avg_hw, base.avg_hw);
+                observed.avg_hw = expected.effective.avg_hw;
                 observed.mode = expected.effective.mode;
                 observed.depth = expected.effective.depth;
                 observed.time = expected.effective.time;

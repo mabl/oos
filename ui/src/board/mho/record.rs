@@ -1,7 +1,7 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Time base and depth selection for one candidate mode (ADR 9002).
+//! Time base, depth and processing on the own path (ADR 9002).
 
 use super::{nearest_timebase, selection::Start};
 use crate::model::{mdepths, tscales, AcqMode, Model, TrigType};
@@ -15,6 +15,24 @@ pub(super) struct Record {
     pub direct: bool,
 }
 
+pub(super) fn processing(mode: AcqMode, count: u32, eight: bool) -> ff::Processing {
+    match mode {
+        AcqMode::Normal => ff::Processing::Normal,
+        AcqMode::Peak => ff::Processing::Peak,
+        AcqMode::HiRes => ff::Processing::HighRes(if eight { ff::HighRes::Eight } else { ff::HighRes::Six }),
+        AcqMode::Average => ff::Processing::Average(count),
+    }
+}
+
+/// Only the admitted mode can suppress segments or require FPGA Average.
+pub(super) fn controls(mode: AcqMode, segments: usize, avg_hw: bool) -> (usize, bool) {
+    match mode {
+        AcqMode::Average => (0, true),
+        AcqMode::HiRes => (0, avg_hw),
+        _ => (segments, avg_hw),
+    }
+}
+
 impl Start {
     pub(super) fn select(&self, m: &mut Model, pin: &mut impl FnMut(bool, &'static str) -> bool) -> Option<ff::View> {
         let ts = tscales();
@@ -25,14 +43,10 @@ impl Start {
         let direct = !m.mho_rate_held && m.acq == AcqMode::Normal && edge;
         let r = Record { time, depth, edge, direct };
         let mode = super::own_processing(m);
-        let (step, view) = self.candidate(r, mode, &ts).or_else(|| {
-            if mode == ff::Processing::Normal {
-                return None;
-            }
-            pin(true, "the acquisition mode");
+        let (step, view) = self.resolve(r, mode, &ts)?;
+        if pin(view.processing != mode, "the acquisition mode") {
             m.acq = AcqMode::Normal;
-            self.candidate(r, ff::Processing::Normal, &ts)
-        })?;
+        }
         let selected = depths.iter().position(|d| d.1 == u64::from(view.h.depth))?;
         m.mho_rate_held = !direct || selected != asked || step != time;
         pin(step != m.tscale && step != time, "the time base");
@@ -46,9 +60,9 @@ impl Start {
             pin(bound, super::AVERAGE_BOUND_HOLD);
             pin(memory, super::DEPTH_CEILING_HOLD);
             if !above && !bound && !memory {
-                let cells = ff::RateCells::when(self.ready, edge, super::own_processing(m));
+                let cells = ff::RateCells::when(self.ready, edge, view.processing);
                 let over = depth == ff::AUTO_DEPTH
-                    && ff::prepared_auto_depth(view.h.timebase_fs, lanes, super::own_processing(m), cells)
+                    && ff::prepared_auto_depth(view.h.timebase_fs, lanes, view.processing, cells)
                         > self.ceiling.points();
                 pin(true, if over { super::AUTO_CEILING_HOLD } else { "the memory depth at this time base" });
             }
@@ -57,9 +71,20 @@ impl Start {
         Some(view)
     }
 
+    /// A rejected candidate leaves no cuts behind. Start Normal once from the same
+    /// selectors, with its own cells and without permission for the high rate.
+    pub(super) fn resolve(&self, r: Record, mode: ff::Processing, ts: &[f32]) -> Option<(usize, ff::View)> {
+        match self.candidate(r, mode, ts) {
+            None if mode != ff::Processing::Normal => {
+                self.candidate(Record { direct: false, ..r }, ff::Processing::Normal, ts)
+            }
+            result => result,
+        }
+    }
+
     /// Explore only Normal coverage here. An explicit selector stays explicit. For Auto, first
     /// judge the prepared record, then try the selectors nearest its size if the floor does not fit.
-    pub(super) fn candidate(&self, r: Record, mode: ff::Processing, ts: &[f32]) -> Option<(usize, ff::View)> {
+    fn candidate(&self, r: Record, mode: ff::Processing, ts: &[f32]) -> Option<(usize, ff::View)> {
         let shape = self.shape;
         if !shape.supports_processing(mode) || r.time >= ts.len() {
             return None;

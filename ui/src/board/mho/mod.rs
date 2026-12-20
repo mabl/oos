@@ -96,31 +96,6 @@ pub struct NoGen;
 /// The argument with which `oos-mho-live` starts oos-ui after the own start (`own`).
 pub const OWN_ARG: &str = "--mho-own";
 
-/// What `hold_to` keeps for its next look: of the one screen of the process, of each test thread's own screen in the
-/// tests (`held`).
-struct Held {
-    acq: std::sync::atomic::AtomicU8,
-}
-
-impl Held {
-    const fn new() -> Self {
-        Held { acq: std::sync::atomic::AtomicU8::new(AcqMode::Normal as u8) }
-    }
-}
-
-#[cfg(not(test))]
-static HELD: Held = Held::new();
-
-fn held() -> &'static Held {
-    #[cfg(test)]
-    {
-        thread_local!(static HELD: &'static Held = Box::leak(Box::new(Held::new())));
-        HELD.with(|h| *h)
-    }
-    #[cfg(not(test))]
-    &HELD
-}
-
 /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
 const ROLL_TDIV: f64 = 0.2;
 
@@ -242,7 +217,6 @@ impl Board for Mho {
     /// Apply the own path's limits after the screen has merged the hand-over with its requests.
     fn hold_to(&self, m: &mut Model, offsets: [Option<f32>; 4], start: Option<selection::Start>) -> Option<String> {
         let (back, shape, channel) = own_hold(m, offsets, start)?;
-        held().acq.store(m.acq as u8, std::sync::atomic::Ordering::Relaxed);
         (!back.is_empty()).then(|| {
             let inputs = if shape.lanes() == 1 {
                 format!("CH{} alone", channel + 1)
@@ -469,7 +443,6 @@ impl Board for Mho {
 pub(crate) fn seed_screen(m: &mut Model, merge: impl FnOnce(&mut Model)) {
     if own_active() && test_own_hold_get().is_none() && own::seed(&own::START, m) {
         merge(m);
-        held().acq.store(AcqMode::Normal as u8, std::sync::atomic::Ordering::Relaxed);
         own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -483,7 +456,7 @@ fn own_active() -> bool {
 }
 
 /// The screen's holds of `Mho::hold_to` on `m` without the seed and without keeping anything for the next look: the
-/// mode entry, `target_with_offsets` and the holdoff. What was put
+/// record, `target_with_offsets` and the holdoff. What was put
 /// back, the started layout and its first source; None (the band hold released) where no own path acquires.
 fn own_hold(
     m: &mut Model,
@@ -494,11 +467,6 @@ fn own_hold(
         m.bw_held = false;
         return None;
     };
-    if m.acq as u8 != held().acq.load(std::sync::atomic::Ordering::Relaxed)
-        && shape.supports_processing(own_processing(m))
-    {
-        own_mode_entry(m);
-    }
     #[cfg(target_os = "linux")]
     let tables = test_own_hold_get().is_none().then(|| crate::board::lock(&own::LIMITS));
     #[cfg(target_os = "linux")]
@@ -582,7 +550,7 @@ pub(crate) fn own_held_want(m: &Model) -> Want {
     Mho.want(&held_model(m))
 }
 
-/// Apply the same limits as the next screen step without committing a mode entry.
+/// Apply the same limits as the next screen step.
 pub(crate) fn held_model(m: &Model) -> Model {
     let mut held = m.clone();
     apply_holds(&mut held);
@@ -1025,11 +993,12 @@ fn target_with_offsets(
     if pin(m.la.on, "the logic analyser") {
         m.la.on = false;
     }
-    if pin(m.segments != 0 && matches!(m.acq, AcqMode::Average | AcqMode::HiRes), "segmented acquisition") {
-        m.segments = 0;
+    let (segments, avg_hw) = record::controls(m.acq, m.segments, m.avg_hw);
+    if pin(m.segments != segments, "segmented acquisition") {
+        m.segments = segments;
     }
-    if m.acq == AcqMode::Average && pin(!m.avg_hw, "disabling FPGA Average") {
-        m.avg_hw = true;
+    if pin(m.avg_hw != avg_hw, "disabling FPGA Average") {
+        m.avg_hw = avg_hw;
     }
     back
 }
@@ -1051,28 +1020,8 @@ fn own_pulse(m: &Model) -> Result<oos_hal::mho::first_frame::Pulse, &'static str
     Pulse::new(polarity, when, bounds)
 }
 
-/// What entering a mode sets: Average is the FPGA's. The depth stays as it is in every mode: Auto takes Auto's own
-/// record at the time base, and an explicit depth stays (Average's provisional bound, `average_depth_bound`, then holds
-/// a deeper one as a setting not applied while Average is applied, `own_target_within`). The stock application has
-/// three entry rules here that OOS does not copy, since each makes the result depend on the order of the depth and the
-/// mode, and none is a hardware limit: it takes 1k on entering High res from Auto and 10k on entering Average from Auto
-/// (entry defaults, where Auto set in the mode keeps Auto; High res at 200 us/div then ran at 500 kSa/s instead of
-/// Auto's 500 MSa/s), and it caps an explicit depth on entering Average at 10M (one input) or 1M (a pair), where its
-/// setter in Average admits more.
-fn own_mode_entry(m: &mut Model) {
-    if m.acq == AcqMode::Average {
-        m.avg_hw = true;
-    }
-}
-
 fn own_processing(m: &Model) -> oos_hal::mho::first_frame::Processing {
-    use oos_hal::mho::first_frame::{HighRes, Processing};
-    match m.acq {
-        AcqMode::Peak => Processing::Peak,
-        AcqMode::HiRes => Processing::HighRes(if m.mho_hires_eight { HighRes::Eight } else { HighRes::Six }),
-        AcqMode::Average => Processing::Average(m.avg_count),
-        _ => Processing::Normal,
-    }
+    record::processing(m.acq, m.avg_count, m.mho_hires_eight)
 }
 
 fn edge_coupling(coupling: crate::model::TrigCoup) -> oos_hal::mho::first_frame::EdgeCoupling {
@@ -1478,11 +1427,10 @@ mod tests {
         own_target(&mut m, None);
         m.mdepth = 0;
         m.acq = AcqMode::HiRes;
-        own_mode_entry(&mut m);
-        assert_eq!(m.mdepth, 0, "Auto stays");
         for (eight, profile) in [(false, HighRes::Six), (true, HighRes::Eight)] {
             m.mho_hires_eight = eight;
             assert!(!own_target(&mut m, None).contains(&"the acquisition mode"));
+            assert_eq!(m.mdepth, 0, "Auto stays");
             assert_eq!(own_processing(&m), Processing::HighRes(profile));
         }
     }
@@ -1723,8 +1671,6 @@ mod tests {
         // Average's entry from Auto keeps Auto; Auto's record above a 1k limit takes 1k, as in Normal
         for (points, depth) in [(100_000_000, 0), (1000, 1000)] {
             let mut m = Model { tscale: step(200e-6), mdepth: 0, acq: AcqMode::Average, ..Model::default() };
-            own_mode_entry(&mut m);
-            assert_eq!(m.mdepth, 0, "the entry keeps Auto");
             let held = own_target_within(&mut m, [None; 4], single, false, ceiling(1, points));
             assert_eq!(
                 (depths[m.mdepth].1, m.acq, held.contains(&AUTO_CEILING_HOLD)),
@@ -1744,12 +1690,16 @@ mod tests {
             (pair, 2, 50_000_000, 25_000_000, Some(BOUND)),
             (pair, 2, 100_000_000, 25_000_000, Some(LANES)),
         ] {
-            let mut m = Model { tscale: step(20e-3), mdepth: at(asked), acq: AcqMode::Average, ..Model::default() };
+            let mut m = Model {
+                tscale: step(20e-3),
+                mdepth: at(asked),
+                acq: AcqMode::Average,
+                avg_hw: true,
+                ..Model::default()
+            };
             for (c, k) in m.ch.iter_mut().enumerate() {
                 k.on = shape.mask() & (1 << c) != 0;
             }
-            own_mode_entry(&mut m);
-            assert_eq!(depths[m.mdepth].1, asked, "the entry keeps {asked}");
             let held = own_target_within(&mut m, [None; 4], shape, false, ceiling(lanes, 100_000_000));
             assert_eq!((depths[m.mdepth].1, m.acq), (depth, AcqMode::Average), "{asked}: {held:?}");
             assert!(why.map_or(held.is_empty(), |w| held.contains(&w)), "{asked}: {held:?}");
