@@ -70,7 +70,37 @@ pub fn set(m: &mut Model, k: &str, v: &str) -> Result<(), String> {
 
 /// A setup file on top of the default set-up, with the lines it could not take (`oos_store::parse_setup_lenient`).
 pub fn parse_setup_lenient(text: &str) -> (Model, Vec<String>) {
+    #[cfg(oos_board = "mho")]
+    return parse_setup_with(text, set);
+    #[cfg(not(oos_board = "mho"))]
     oos_store::parse_setup_lenient(text, &Modules)
+}
+
+/// No saved MHO setup can authorize low impedance, even for an input that is off.
+#[cfg(oos_board = "mho")]
+pub fn setup_text(m: &Model) -> String {
+    use crate::model::Coupling;
+    if !m.ch.iter().any(|k| k.coupling == Coupling::Dc50) {
+        return oos_store::setup_text(m);
+    }
+    let mut safe = m.clone();
+    for k in &mut safe.ch {
+        if k.coupling == Coupling::Dc50 {
+            k.coupling = Coupling::Dc;
+        }
+    }
+    oos_store::setup_text(&safe)
+}
+
+#[cfg(oos_board = "mho")]
+fn setup_lines(
+    text: &str,
+    mut take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,
+) -> (Model, Vec<(String, String)>) {
+    oos_store::parse_setup_with(text, &Modules, |m, k, v| {
+        let dc50 = k.starts_with("ch") && k.ends_with(".coupling") && v.eq_ignore_ascii_case("Dc50");
+        take(m, k, if dc50 { "Dc" } else { v })
+    })
 }
 
 #[cfg(oos_board = "mho")]
@@ -78,7 +108,7 @@ pub fn parse_setup_with(
     text: &str,
     take: impl FnMut(&mut Model, &str, &str) -> Result<(), String>,
 ) -> (Model, Vec<String>) {
-    let (m, bad) = oos_store::parse_setup_with(text, &Modules, take);
+    let (m, bad) = setup_lines(text, take);
     (m, bad.into_iter().map(|(_, e)| e).collect())
 }
 
@@ -86,7 +116,7 @@ pub fn parse_setup_with(
 /// (`oos_store::parse_setup_keyed`).
 #[cfg(oos_board = "mho")]
 pub fn parse_setup_keyed(text: &str) -> (Model, Vec<(String, String)>) {
-    oos_store::parse_setup_keyed(text, &Modules)
+    setup_lines(text, set)
 }
 
 /// Parses a setup file on top of the default set-up (keys missing in the file keep their defaults). Errors name the

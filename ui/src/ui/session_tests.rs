@@ -4,6 +4,69 @@
 //! and holds nothing of it for a later Live.
 use super::*;
 
+#[cfg(oos_board = "mho")]
+#[test]
+fn rejected_coupling_aliases_leave_the_previous_setting_on_every_input() {
+    let (mut scpi, mut ui, cv) = testkit::scpi_session();
+    for n in 1..=4 {
+        for alias in [format!("ch0{n}"), format!("ch+{n}")] {
+            let line = format!(":CHAN{n}:COUP AC;:SYST:SET {alias}.coupling=Dc50;:CHAN{n}:COUP?;:SYST:ERR?");
+            let reply = String::from_utf8(scpi.exec_line(&mut ui, &cv, &line)).unwrap();
+            assert!(reply.starts_with("AC;-224,"), "{reply}");
+            assert_eq!(ui.m.ch[n - 1].coupling, Coupling::Ac);
+        }
+        let line = format!(":SYST:SET ch{n}.coupling=Dc50;:CHAN{n}:COUP?;:SYST:ERR?");
+        assert_eq!(scpi.exec_line(&mut ui, &cv, &line), b"DC;0,\"No error\"");
+        assert!(testkit::toast_text(&ui).unwrap().contains("50 Ohm"));
+    }
+}
+
+#[cfg(oos_board = "mho")]
+#[test]
+fn the_coupling_menu_cycles_both_ways_without_dc50() {
+    let mut ui = testkit::demo_ui();
+    for c in 0..4 {
+        let item = Item::ChCoupling(c);
+        for (dir, cycle) in [(-1, ["GND", "AC", "DC"]), (1, ["AC", "GND", "DC"])] {
+            for value in cycle {
+                ui.adjust(item, dir);
+                assert_eq!(ui.value(item), value);
+            }
+        }
+        assert_eq!(ui.options(item), ["DC", "AC", "GND"]);
+    }
+}
+
+#[cfg(oos_board = "mho")]
+#[test]
+fn startup_and_slot_recall_discard_dc50_even_before_a_step() {
+    use crate::model::Coupling;
+    let (mut ui, shared, ..) = super::mho_band_tests::screen(0);
+    let dir = std::env::temp_dir().join(format!("oos-mho-coupling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ui.files.dir = dir.clone();
+    for k in &mut ui.m.ch {
+        k.coupling = Coupling::Dc50;
+    }
+    let legacy = oos_store::setup_text(&ui.m);
+    assert!(!crate::startup_text(&ui).contains("Dc50"));
+    ui.activate(Item::StoreSaveSetup);
+    assert!(!std::fs::read_to_string(ui.setup_path()).unwrap().contains("Dc50"));
+    let (boot, bad) = ui.live_setup(&legacy);
+    assert!(bad.is_empty());
+    assert!(boot.ch.iter().all(|k| k.coupling == Coupling::Dc));
+    std::fs::write(ui.setup_path(), legacy).unwrap();
+    ui.recall_setup();
+    assert!(ui.m.ch.iter().all(|k| k.coupling == Coupling::Dc));
+    for i in 0..4 {
+        assert!(!ui.options(Item::ChCoupling(i)).iter().any(|v| v == "DC50"));
+        assert_eq!(ui.m.ch[i].coupling, Coupling::Dc);
+    }
+    ui.step(0.02);
+    assert!(shared.lock().unwrap().want.as_ref().unwrap().chans.iter().all(|k| !k.fifty));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn square_ref() -> RefWave {
     let v = (0..1000).map(|i| (i % 50) as f32 / 50.0).collect::<Vec<_>>();
     RefWave { input: Default::default(), src: 1, label: "r".into(), ..RefWave::test(v, 1e-9, 0.0) }

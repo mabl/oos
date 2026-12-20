@@ -90,9 +90,11 @@ pub(super) fn seed(start: &Mutex<Option<Start>>, m: &mut Model) -> bool {
     let channel = s.channel.index();
     for (i, c) in m.ch.iter_mut().enumerate() {
         c.on = s.mask & (1 << i) != 0;
+        if c.on || c.coupling == crate::model::Coupling::Dc50 {
+            c.coupling = crate::model::Coupling::Dc;
+        }
         if c.on {
             super::set_scale(c, s.scale_nv);
-            c.coupling = crate::model::Coupling::Dc;
             c.offset = (s.offset_nv as f64 / 1e9 * c.probe as f64) as f32;
             if s.mask.count_ones() > 1 {
                 c.bw = crate::model::BW_AUTO;
@@ -1715,6 +1717,35 @@ mod tests {
     const FIXTURE_MASK: u32 = 1 << FIXTURE_CHANNEL;
     const PAIR_MASK: u32 = 1 | FIXTURE_MASK;
     use super::*;
+
+    #[test]
+    fn no_input_keeps_a_termination_request_through_the_hand_over() {
+        use crate::model::Coupling;
+        for (mask, source, shape) in window::layouts() {
+            let start = Mutex::new(Some(Start {
+                channel: shape.trigger(),
+                mask,
+                scale_nv: ff::SCALE_NV,
+                offset_nv: 0,
+                level_nv: 0,
+                horizontal: ff::FIRST_HORIZONTAL,
+            }));
+            let mut m = Model::default();
+            for k in &mut m.ch {
+                k.coupling = Coupling::Dc50;
+            }
+            assert!(seed(&start, &mut m));
+            assert_eq!(m.trig_src, source);
+            assert!(m.ch.iter().all(|k| k.coupling == Coupling::Dc));
+            assert!(!seed(&start, &mut m));
+            for k in &mut m.ch {
+                k.coupling = Coupling::Dc50;
+            }
+            let held = super::super::own_target_shape(&mut m, [None; 4], shape);
+            assert!(held.contains(&"50 Ohm"));
+            assert!(m.ch.iter().all(|k| k.coupling == Coupling::Dc));
+        }
+    }
 
     #[test]
     fn single_channel_seed_and_frame_agree() {

@@ -73,7 +73,7 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | --- | --- |
 | `:CHANnel<n>:SCALe[?]` | Volts/div; setter chooses the nearest supported scale. Probe factor applies. |
 | `:CHANnel<n>:OFFSet[?]` | Volts; kept within what the vertical scale can reach (2, 12, 56 or 550 V at the BNC, by scale), also when `:SCALe` gets smaller. |
-| `:CHANnel<n>:COUPling[?]` | `DC|AC|GND`; `DC50` only on a board supporting it. |
+| `:CHANnel<n>:COUPling[?]` | `DC|AC|GND`. On MHO900 `DC50` displays a refusal and selects DC at 1 MOhm, even on an inactive input. The next query returns `DC`. `:SYST:SET ch1.coupling=Dc50` does the same. A misspelled key such as `ch01.coupling` gives -224 and leaves the coupling unchanged. `:CHAN:IMP FIFT` and `:CHAN1:IMP FIFT` give -113. |
 | `:CHANnel<n>:PROBe[?]` | Positive attenuation factor. |
 | `:CHANnel<n>:CLIPping?` | OOS extension, query only: `1` while channel n is on and its record reaches an end of the range its samples can read (the clipping that spoils measurements, under `:MEASure`), else `0`. `0` without such a range (demo, replay) and in record mode. The plot names the channel in red while it answers `1`. |
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |

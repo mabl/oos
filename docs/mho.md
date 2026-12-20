@@ -305,7 +305,10 @@ OOS starts acquisition on the MHO900 through its own path (ADR 9001). The follow
 - Roll: the own path has no Roll mode; it holds the time base from 50 ms/div to 20 ms/div;
 - the self-calibration: the own path does not run it (`Board::selfcal`), so the Self-calibration page is not offered,
   and `:CALibrate:STARt`, `:CANCel` and `:STATus?` are refused with `-241,"Hardware missing"`;
-- 50 ohm: the own path holds the input at 1 MOhm and says so (a supervised 50 ohm mode is to come);
+- 50 ohm: the menu cycles through DC, AC and GND. Over SCPI the screen refuses DC50 and
+  selects DC at 1 MOhm, even on an input that is off.
+  Startup and slot setups save DC and read older `Dc50` entries as DC. The hand-over also
+  discards the setting. Turning the input on later cannot restore it. Host tests only;
 - rates above 1 GSa/s, and several inputs above 500 MSa/s: where the stock rate is higher than the own path takes, it
   runs at 500 MSa/s with the same depth and time base (a longer record than the stock system's).
 

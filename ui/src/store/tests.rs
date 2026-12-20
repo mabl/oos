@@ -11,6 +11,39 @@ use crate::wave::Record;
 use oos_dsp::decode::Parity;
 use std::path::Path;
 
+#[test]
+fn termination_in_a_setup_follows_the_board() {
+    let mut m = Model::default();
+    for k in &mut m.ch {
+        k.coupling = Coupling::Dc50;
+    }
+    let legacy = oos_store::setup_text(&m);
+    let saved = setup_text(&m);
+    #[cfg(oos_board = "dho")]
+    {
+        assert_eq!(saved, legacy);
+        assert_eq!(parse_setup(&saved).unwrap(), m);
+    }
+    #[cfg(oos_board = "mho")]
+    {
+        assert!(m.ch.iter().all(|k| k.coupling == Coupling::Dc50));
+        for k in &mut m.ch {
+            k.coupling = Coupling::Dc;
+        }
+        assert_eq!(saved, oos_store::setup_text(&m));
+        for text in [legacy.clone(), legacy.replace("Dc50", "DC50"), saved] {
+            assert_eq!(parse_setup(&text).unwrap(), m);
+            assert_eq!(parse_setup_keyed(&text), (m.clone(), Vec::new()));
+        }
+        let mixed = "ch1.coupling = Ac\nch2.coupling = Gnd\nch3.coupling = Dc50\nch4.coupling = bad";
+        let (read, bad) = parse_setup_lenient(mixed);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(read.ch[0].coupling, Coupling::Ac);
+        assert_eq!(read.ch[1].coupling, Coupling::Gnd);
+        assert_eq!(read.ch[2].coupling, Coupling::Dc);
+    }
+}
+
 // Break it catches: an importer that indexes past the end of a damaged file and panics (the UI thread with it)
 // instead of refusing it. Random bodies behind each recognised header, some with small numbers where counts and
 // offsets are read.

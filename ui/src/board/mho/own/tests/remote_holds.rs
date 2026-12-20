@@ -38,6 +38,34 @@ fn q(s: &mut Screen, line: &str) -> String {
     String::from_utf8(s.scpi.exec_line(&mut s.ui, &s.cv, line)).unwrap().trim().to_owned()
 }
 
+#[test]
+fn dc50_is_refused_before_the_first_step_and_on_inactive_inputs() {
+    let out = HwShared::default();
+    let check = |s: &mut Screen| {
+        for n in 1..=4 {
+            let alias = format!(":CHAN{n}:COUP AC;:SYST:SET ch0{n}.coupling=Dc50;:CHAN{n}:COUP?;:SYST:ERR?");
+            assert!(q(s, &alias).starts_with("AC;-224,"));
+            for command in [format!(":CHAN{n}:COUP DC50"), format!(":SYST:SET ch{n}.coupling=Dc50")] {
+                let line = format!(":CHAN{n}:COUP AC;{command};:CHAN{n}:COUP?;:SYST:ERR?");
+                assert_eq!(q(s, &line), "DC;0,\"No error\"");
+                assert!(crate::ui::testkit::toast_text(&s.ui).unwrap().contains("50 Ohm"));
+            }
+        }
+    };
+    let mut first = requests::unseeded(&out, Kind::Edge);
+    check(&mut first);
+    for header in [":CHAN:IMP", ":CHAN1:IMP"] {
+        assert!(q(&mut first, &format!("{header} FIFT;:SYST:ERR?")).starts_with("-113,"));
+    }
+    for (mask, source) in layouts() {
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000);
+        check(&mut s);
+        s.ui.step(0.02);
+        assert!(lock(&out).want.as_ref().unwrap().chans.iter().all(|ch| !ch.fifty && !ch.vertical.ac));
+    }
+}
+
 // Break it catches: a holdoff beyond the wait budget restoring the last accepted time, varying by sweep or
 // layout, or reaching the owner before the cap. A zero write is the minimum, including after a held request.
 #[test]

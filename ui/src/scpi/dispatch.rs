@@ -15,7 +15,6 @@ use super::display::bmp;
 use super::math::math_index;
 use super::ser;
 use super::{arg_item, arg_rest, block, e, kw, num, num64, parse_bool, parse_ch, parse_wave, suffix, t, Scpi};
-use crate::board::{board, Board};
 use crate::gfx::Canvas;
 use crate::model::*;
 use crate::ui::Ui;
@@ -91,7 +90,7 @@ impl Scpi {
         let errors = self.error_serial;
         #[cfg(oos_board = "mho")]
         let was_running = ui.m.run == RunState::Run;
-        let r = self.model_cmd(&mut ui.m, &ui.src, &nodes, query, arg);
+        let r = self.model_cmd(ui, &nodes, query, arg);
         if let Some(resp) = r {
             if !query && self.error_serial == errors {
                 #[cfg(oos_board = "mho")]
@@ -787,14 +786,8 @@ impl Scpi {
     /// The commands that set or read the model alone: `:RUN`, `:STOP`, `:SINGle`, the channels, the trigger and the
     /// acquisition. None when `nodes` is none of them (the next branch of `exec_cmd` gets it), else its answer; a
     /// value a known header does not take is `refused`, never None.
-    fn model_cmd(
-        &mut self,
-        m: &mut Model,
-        src: &crate::wave::Source,
-        nodes: &[&str],
-        query: bool,
-        arg: &str,
-    ) -> Option<Option<Vec<u8>>> {
+    fn model_cmd(&mut self, ui: &mut Ui, nodes: &[&str], query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+        let m = &mut ui.m;
         let n0 = nodes.first().copied().unwrap_or("");
         let (k0, sfx) = suffix(n0);
         if !query && nodes.len() == 1 {
@@ -888,7 +881,13 @@ impl Scpi {
                     "DC" => Coupling::Dc,
                     "AC" => Coupling::Ac,
                     "GND" => Coupling::Gnd,
-                    "DC50" if board().couplings().contains(&Coupling::Dc50) => Coupling::Dc50,
+                    #[cfg(oos_board = "mho")]
+                    "DC50" => {
+                        ch.coupling = Coupling::Dc;
+                        m.clamp_offsets();
+                        ui.dc50_notice();
+                        return Some(None);
+                    }
                     _ => return self.refused(arg),
                 };
             } else if kw(n1, "PROBe") {
@@ -931,7 +930,7 @@ impl Scpi {
             m.clamp_offsets();
             return Some(None);
         }
-        self.trigger_acquire_cmd(m, src, nodes, query, arg)
+        self.trigger_acquire_cmd(m, &ui.src, nodes, query, arg)
     }
 
     /// `model_cmd` of the trigger, then of the acquisition (`acquire_cmd`): None when `nodes` is neither, else its

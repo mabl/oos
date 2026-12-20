@@ -568,6 +568,10 @@ difference ends it with the failure cleanup. The hand-over (format 8) also carri
 FPGA's version word as the start's first reads after PCIe gave it (`bringup::FPGA_VERSION`, 0x0004, read once).
 The screen does not read either from the board. Host tests only.
 
+The hand-over accepts only DC, AC and GND. When seeding the screen, the owner sets the started
+inputs to DC and clears any DC50 selection on inactive inputs. The owner still refuses a request
+that carries the 50 Ohm flag. No setup or restart can authorize that termination. Host tests only.
+
 **The request and its generation.** The screen publishes its request after the settings are held to what the own
 path covers and before either display path takes a frame; releasing STOP publishes it under the same lock. A
 stored-reference or SIM session takes no live record and keeps the own path held. The screen and the owner derive

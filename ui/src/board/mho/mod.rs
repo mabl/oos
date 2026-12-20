@@ -335,8 +335,8 @@ impl Board for Mho {
     }
 
     fn couplings(&self) -> &'static [Coupling] {
-        // 1 Mohm and 50 ohm inputs (data sheet)
-        &[Coupling::Dc, Coupling::Ac, Coupling::Gnd, Coupling::Dc50]
+        // The menu cycles only through settings that can stay selected.
+        &[Coupling::Dc, Coupling::Ac, Coupling::Gnd]
     }
 
     // The generators and the logic analyser are not offered on the MHO900 until they are rebuilt on OOS's own source:
@@ -1175,7 +1175,13 @@ fn hold_inputs(
     pin: &mut impl FnMut(bool, &'static str) -> bool,
 ) {
     let trig_coup = m.trig_coupling();
-    for (c, k) in m.ch.iter_mut().enumerate().filter(|(c, _)| active(*c)) {
+    for (c, k) in m.ch.iter_mut().enumerate() {
+        if pin(k.coupling == Coupling::Dc50, "50 Ohm") {
+            k.coupling = Coupling::Dc;
+        }
+        if !active(c) {
+            continue;
+        }
         let (offset, scale, probe) = hold_vertical(k, limits[c], high, pin);
         if c == m.trig_src {
             let (lo, hi) = edge_coupling(trig_coup).level_limits(offset, scale);
@@ -1218,9 +1224,6 @@ fn hold_vertical(
         set_scale(k, nv);
         nv
     });
-    if pin(k.coupling == Coupling::Dc50, "50 Ohm") {
-        k.coupling = Coupling::Dc;
-    }
     let bw = crate::model::BWS.get(k.bw).map_or(0, |b| b.1);
     if pin(bw != 0 && bw != 20, "the bandwidth limit (20 MHz only)") {
         k.bw = crate::model::BW_AUTO;

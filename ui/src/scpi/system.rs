@@ -14,6 +14,53 @@ use crate::model::*;
 use crate::ui::Ui;
 
 impl Scpi {
+    /// The file reader accepts channel numbers such as 01. Check the key the writer
+    /// emits for the candidate before changing the MHO screen or arming a Single.
+    fn set_setup_key(&mut self, ui: &mut Ui, arg: &str) {
+        let single = |m: &Model| m.trig_mode == TrigMode::Single && m.run == RunState::Run;
+        let entered = !single(&ui.m);
+        #[cfg(oos_board = "mho")]
+        let mut candidate = ui.m.clone();
+        #[cfg(oos_board = "mho")]
+        let target = &mut candidate;
+        #[cfg(not(oos_board = "mho"))]
+        let target = &mut ui.m;
+        let r = arg
+            .split_once('=')
+            .ok_or("no '='".to_string())
+            .and_then(|(k, v)| crate::store::set(target, k.trim(), v.trim()));
+        // Optional keys can disappear on a write of the default.
+        let k = arg.split('=').next().unwrap_or("").trim();
+        let optional = ["vfine", "unit", "bias", "skew", "label", "tfine"].iter().any(|s| k.ends_with(s))
+            || k.starts_with("math_expr")
+            || k == "cat";
+        let known =
+            optional || crate::store::setup_text(target).lines().any(|l| l.split('=').next().unwrap_or("").trim() == k);
+        if let Err(e) = r {
+            self.push_err(format!("-224,\"Illegal parameter value\" {}", e));
+        } else if known || cfg!(oos_board = "dho") {
+            #[cfg(oos_board = "mho")]
+            {
+                for ch in &mut candidate.ch {
+                    if ch.coupling == Coupling::Dc50 {
+                        ch.coupling = Coupling::Dc;
+                        ui.dc50_notice();
+                    }
+                }
+                ui.m = candidate;
+            }
+            if entered && single(&ui.m) {
+                ui.scpi_arm_operation();
+                ui.settings_changed_after_single();
+            } else {
+                ui.mark_changed();
+            }
+        }
+        if !known {
+            self.push_err(format!("-224,\"Illegal parameter value\" unknown key {}", k));
+        }
+    }
+
     /// `:SYSTem` (`nodes` with the root).
     pub(super) fn system_cmd(
         &mut self,
@@ -49,32 +96,7 @@ impl Scpi {
                         return None;
                     }
                 }
-                let single = |m: &Model| m.trig_mode == TrigMode::Single && m.run == RunState::Run;
-                let entered = !single(&ui.m);
-                let r = arg
-                    .split_once('=')
-                    .ok_or("no '='".to_string())
-                    .and_then(|(k, v)| crate::store::set(&mut ui.m, k.trim(), v.trim()));
-                match r {
-                    // a key that starts a Single arms it as `:SINGle` does, with a receipt of its own
-                    Ok(()) if entered && single(&ui.m) => {
-                        ui.scpi_arm_operation();
-                        ui.settings_changed_after_single();
-                    }
-                    Ok(()) => ui.mark_changed(),
-                    Err(e) => self.push_err(format!("-224,\"Illegal parameter value\" {}", e)),
-                }
-                // a setup file may hold keys of newer versions, here a typo must not pass for a setting; the keys that
-                // are only written when they differ from their default do not show
-                let k = arg.split('=').next().unwrap_or("").trim();
-                let optional = ["vfine", "unit", "bias", "skew", "label", "tfine"].iter().any(|s| k.ends_with(s))
-                    || k.starts_with("math_expr")
-                    || k == "cat";
-                if !optional
-                    && !crate::store::setup_text(&ui.m).lines().any(|l| l.split('=').next().unwrap_or("").trim() == k)
-                {
-                    self.push_err(format!("-224,\"Illegal parameter value\" unknown key {}", k));
-                }
+                self.set_setup_key(ui, arg);
                 return None;
             }
             if kw(nodes[1], "GET") && query {

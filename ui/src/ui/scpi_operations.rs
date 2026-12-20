@@ -169,6 +169,11 @@ impl QueryFence {
 }
 
 impl Ui {
+    #[cfg(oos_board = "mho")]
+    pub(crate) fn dc50_notice(&mut self) {
+        self.toast("MHO900: not applied: 50 Ohm (DC, 1 MOhm)");
+    }
+
     /// Runs a remote query that may read a result still to come for its record: what it reads says so
     /// (`query_awaits`), the result is asked of its worker here, and the fence the query can wait on comes back with
     /// the answer. `before`: the fence it waited on, whose record the query keeps (`query_asked`) and whose deadline a

@@ -557,8 +557,8 @@ fn a_bad_value_of_a_known_header_is_224_and_an_unknown_header_113() {
         (":TRIGger:RS232:WIDTh", "9", ":TRIGger:RS232:WIDTh?"),
         (":TRIGger:IIC:DBYTes", "6", ":TRIGger:IIC:DBYTes?"),
     ];
-    // the demo board has no 50 ohm input
-    if !crate::board::Board::couplings(crate::board::board()).contains(&Coupling::Dc50) {
+    // MHO accepts the compatibility spelling and answers DC with a refusal notice.
+    if cfg!(oos_board = "dho") {
         bad.push((":CHANnel1:COUPling", "DC50", ":CHANnel1:COUPling?"));
     }
     for (header, value, query) in bad {

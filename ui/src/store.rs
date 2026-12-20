@@ -23,7 +23,7 @@ pub use modules::{parse_ff, parse_setup_lenient, set};
 #[cfg(test)]
 pub use modules::{parse_setup, parse_wave_bin};
 #[cfg(oos_board = "mho")]
-pub use modules::{parse_setup_keyed, parse_setup_with};
+pub use modules::{parse_setup_keyed, parse_setup_with, setup_text};
 pub use oos_store::*;
 
 /// `write` for the files a slot keeps on the card or a stick (setups, masks): a temporary file, fsync, rename, the
