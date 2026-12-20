@@ -130,6 +130,10 @@ for the offset in use. On the MHO900 own path the same distinction applies to ac
 and trigger settings. For example, after `:TRIG:HOLD 5`, `:SYST:GET? holdoff` answers `5`
 and `:TRIG:HOLD?` answers `9.900000E-01`.
 
+Ask `:SYST:HELD?` for all differences. With only that holdoff limited, the answer is
+`":TRIG:HOLD,5,0.99"`. In STOP this describes the next capture. The amber mark beside a
+setting stays visible after the notice expires. Focus the row to see why it is held.
+
 **Channels** (`<n>` = 1 to 4):
 
 | Command | Values |

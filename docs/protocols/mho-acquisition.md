@@ -471,6 +471,11 @@ The setup stores the offset and selected trigger level in volts at the probe tip
 gain again and checks the voltages against the current limits. During STOP the setup describes
 the next capture. Use `:WAV:PRE?` for the samples on screen.
 
+For a unit check, stop on a 10k record. On a layout limited to 1M points at 200 µs/div,
+request 100M. Expect `:SYST:HELD?` to include `:ACQ:MDEP,100000000,1000000` while
+`:ACQ:MDEP?` still reports 10k. Repeat the request and check that the notice appears
+only once. The depth mark and its reason should remain after the notice disappears.
+
 At 50.65 mV/div with a 1x probe the expected gain is 51 mV/div. The frame conversion uses that gain
 once. A saved reference keeps its samples in volts and the display scale at save time. For BYTE data
 the expected `:WAV:PRE?` Y increment is 0.0016208 V per code in NORM and 0.001632 V per code in RAW.

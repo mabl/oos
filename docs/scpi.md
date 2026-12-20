@@ -585,6 +585,17 @@ timeouts enter recovery. Other I/O errors do not increment this counter.
 `play whole refused <count>` before the first one; `refused` counts the crops `seq::crop_ok` turned down since the
 start, each read as the whole record.
 
+`:SYSTem:HELD?` lists the settings held for the next capture. The answer is one quoted ASCII
+string, `""` when none differ. For example, `":ACQ:TYPE,HRES,NORM;:CHAN1:OFFS,5,1"` means
+the screen kept High res and 5 V but the next capture uses Normal and 1 V. The MHO900 own
+path reports acquisition, trigger and input limits. DHO and demo report input offsets.
+
+Split the text inside the quotes at semicolons. Each row has three comma-separated fields:
+short absolute header without `?`, request, effective value. Rows sort by header and each
+setting occurs once. A setting without a header uses `@` followed by its setup key. Values
+are scalar tokens in base units. `AUTO` identifies the depth selector. A held request alone
+queues no error. In STOP the sample rate and depth queries still describe the retained record.
+
 `:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
 `observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing
 was stopped or polled; always so in roll, scan and hardware segments, which the thread does not track as armed, and
