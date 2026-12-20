@@ -805,6 +805,13 @@ it (above). For an overlong record the screen takes the deepest safe selector wi
 (`2.5k` gives 1k, `5M` gives at most 1M). Auto stays where its record fits. The standard limits are
 the caps above (the build's gap G-ACQ-65). Host tests only.
 
+**Mode coverage.** The screen retries Peak, Average or High res on each hold. If the layout or
+record excludes the mode, `ui/src/board/mho/record.rs` selects Normal once from the original
+time base and depth. Normal uses its own rate cells and depth limits. A fallback cannot authorize
+1 GSa/s. Only the final mode determines whether segments and FPGA Average are held
+([SCPI](../scpi.md#acquisition-settings)). If a change of limits rearms a waiting Single,
+the screen publishes the new stamp and Average reset with the new record.
+
 **Average's depth.** Entering Average keeps the depth request. Where it fits, Auto takes Auto's own
 record at the time base, by the rule Normal's Auto follows (stock's rate where it is admitted, else 500 MSa/s, never the
 1 GSa/s cell; the time base stays): at 2 us/div 10k at 500 MSa/s, at 20 us/div 100k at 500 MSa/s, at 200 us/div 1M at
@@ -815,9 +822,8 @@ depth takes the bound if the unit allows it; where Average is then not covered a
 is held to Normal, the bound does not apply. Normal selects within the lane and unit limits and excludes
 1 GSa/s by fallback (one input at 2 ms/div: 25M becomes 10M at 500 MSa/s). On a pair at 20 ms/div
 with standard limits, 100M gives 50M in Normal and 25M in Average. A depth and Average end alike in either
-order, Auto included. One exception remains while remote commands are held one at a time: Average sent first is held
-against the depth in force when it arrives, so from a depth Average does not cover at the time base (10M at 200 us/div)
-it is not applied, and the depth sent after it is Normal's. The stock application has two entry rules here that OOS
+order, Auto included. From 10M at 200 us/div, `:ACQ:TYPE AVER;:ACQ:MDEP 10K` gives Average
+at 10k and 5 MSa/s on one input or a pair. The stock application has two entry rules here that OOS
 copies neither of: it takes 10k on entering Average from Auto, where Auto set in Average keeps Auto, and it caps an
 explicit depth harder on entering Average (10M on one input, 1M on a pair) than its setter in Average does (50M, 25M);
 the order dependence follows from these two rules and has not been observed on the stock system. The own
@@ -835,8 +841,8 @@ MSa/s). High res has no depth bound of its own. The stock application takes 1k o
 High res from Auto, an entry default where Auto set in High res keeps Auto, so its result depends on the order of the
 depth and the mode and High res at 200 us/div ran at 500 kSa/s; OOS does not copy it. The profile alone selects the
 filter's taps; no rate or depth selects another design. Where High res does not cover a setting (three or four inputs,
-a rate above 500 MSa/s, a fraction of a sample per pixel) it is held to Normal, as before, and one held when it arrives
-against the depth in force keeps the exception Average has. Host tests only: High res records have run on a unit only
+a rate above 500 MSa/s, a fraction of a sample per pixel) the screen uses Normal and keeps the requested
+profile for High res. Host tests only: High res records have run on a unit only
 at 5 MSa/s and 10k and at 500 kSa/s and 1k, so Auto's records at 500 MSa/s are not yet shown on the bench.
 
 **Stopped deep pages** use the ordinary framed reader, not the headerless export with separate delay programming.

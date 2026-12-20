@@ -464,6 +464,14 @@ keeps 1 us/div and selects 1k at 50 MSa/s. For Peak with Auto depth at 2 us/div,
 checks the prepared 80k against the ceiling before testing its rate. The 10k selector fits at
 500 MSa/s, so Peak stays selected.
 
+**A held acquisition mode returns when the record allows it.** On a pair at 10M and
+200 us/div, request Average. The screen shows Normal at 500 MSa/s. At 5 ms/div it shows
+Average at 125 MSa/s. Returning to 200 us/div gives Normal at 500 MSa/s again. Select
+Normal explicitly there and the next move to 5 ms/div keeps Normal at 125 MSa/s.
+The [host test](../ui/src/board/mho/own/tests/remote_holds.rs) checks every pair and
+trigger source. These rates are bench expectations. See the [SCPI reference](scpi.md#acquisition-settings)
+for segments and FPGA Average during a hold.
+
 The Trigger menu and `:TRIGger:HOLDoff?` show the effective holdoff. The minimum is 8 ns, also selected by
 `:TRIG:HOLD 0`. The screen keeps requests up to 10 s for the live session. It limits holdoff to 990 ms in
 every sweep so that the setting also fits Auto. The 2 s Auto budget reserves 1 s for the record and Auto

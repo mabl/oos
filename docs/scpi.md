@@ -218,6 +218,20 @@ a command does not take is refused with `-224`. The memory depth
 | `:ACQuire:MDEPth:AUTO[?]` | `EXTended`, `SCReen` | `auto_depth` | Auto memory | The record of Auto memory depth on the hardware (docs/adr/code/0104). Extended (the default): the record the time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu offers it with a hardware source while Memory is Auto, on a board whose Auto record takes it (the MHO900's does not). Not yet verified on the unit. |
 <!-- settings:acquisition:end -->
 
+On the [MHO900 own path](mho.md), `:ACQuire:TYPE?` returns the effective mode. When Peak,
+Average or High res cannot run, the query returns `NORM`. The requested mode returns as
+soon as the layout and record allow it. Sending `:ACQ:TYPE NORM` while the query answers
+`NORM` replaces the pending request.
+
+The following MHO900 own-path rules apply to the table above:
+
+- `:ACQuire:AVERages` accepts powers of two from 2 through 65536. Other counts queue `-224`.
+- `:ACQuire:AVERages:HARDware OFF` sets a preference. During Average the FPGA always averages and
+  `:ACQuire:AVERages:HARDware?` answers `1`. Outside Average the query answers the stored preference.
+- `:ACQuire:SEGMents?` answers `0` during Average and High res. Normal and Peak restore the
+  requested segment count. Sending `:ACQ:SEGM OFF` during a hold keeps segments off
+  when the mode changes.
+
 On the MHO900 own acquisition path only, `:ACQuire:HRESolution:PROFile[?]` selects or queries filter profile
 6 or 8. It is taken in any acquisition mode and applies while High res is in force, so a profile sent before
 `:ACQuire:TYPE HRESolution` and one sent after it end alike (the stock application takes it only in High res). The
