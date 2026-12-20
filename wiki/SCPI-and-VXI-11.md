@@ -158,6 +158,10 @@ print(scope.query('*IDN?'))
 
 **Trigger:**
 
+On the MHO900, choosing a trigger input leaves the started channels unchanged. Read `:TRIG:SOUR?`
+to check which input the scope uses. See [channels, timebase and trigger](../docs/scpi.md#channels-timebase-and-trigger)
+for how the scope handles a pending choice.
+
 | Command | Values |
 |---|---|
 | `:TRIGger:MODE[?]` (= `:TYPe[?]`) | `EDGE`, `PULSE`, `SLOPE`, `VIDEO`, `PATTERN`, `DURATION`, `TIMEOUT`, `RUNT`, `WINDOW`, `DELAY`, `SETUPHOLD`, `NTHEDGE`, `BUS`. MODE answers the short token (`EDGE`, `PULS`, `SLOP`, ...), TYPE the menu's name |

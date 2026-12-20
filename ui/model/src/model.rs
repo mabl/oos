@@ -637,6 +637,8 @@ pub struct Model {
     /// hardware source: every input held at 20 MHz by the board (`Board::hold_to`, the MHO900 at 1 GSa/s);
     /// `ch[n].bw` keeps the request (`effective_bw`); not stored, a replacing set-up keeps it (`keep_session`)
     pub bw_held: bool,
+    /// A retained selector prevents 1 GSa/s when previewing this held screen. Never saved.
+    pub mho_rate_held: bool,
     /// built-in generator: output on, frequency (Hz), amplitude (Vpp), offset (V); sine
     /// bandwidth test (Analysers > Bandwidth): source, signal frequency hint (0 = Auto), bins per period
     pub bw_src: usize,

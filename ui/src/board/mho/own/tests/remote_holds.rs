@@ -71,6 +71,183 @@ fn every_layout_keeps_a_refused_input_and_source_until_an_explicit_write_back() 
     }
 }
 
+#[test]
+fn each_source_and_pulse_selection_reaches_the_owner_in_either_order() {
+    use crate::model::{Coupling, TrigType, WhenKind, BWS, BW_AUTO};
+    for (mask, start) in layouts() {
+        let o = super::native_record::owner(mask);
+        let shape = o.scope().shape;
+        for source in 0..4 {
+            let n = source + 1;
+            let acquired = mask & (1 << source) != 0;
+            let actual = if acquired { source } else { start };
+            for reverse in [false, true] {
+                let out = HwShared::default();
+                let mut s = running(&out, mask, start, 200e-6, 10_000);
+                let choose = format!(":TRIG:EDGE:SOUR CHAN{n};:CHAN{n}:DISP ON");
+                let pulse = ":SYST:SET trig_type=Pulse;:SYST:SET trig_when=Out";
+                let setup = format!(":CHAN{n}:COUP AC;:CHAN{n}:BWL 250M");
+                let line = if reverse {
+                    format!("{setup};{pulse};{choose}")
+                } else {
+                    format!("{choose};:SYST:SET trig_when=Out;:SYST:SET trig_type=Pulse;{setup}")
+                };
+                let reply = q(&mut s, &format!("{line};:TRIG:SOUR?;:TRIG:PULS:WHEN?;:SYST:ERR?"));
+                assert_eq!(reply, format!("CHAN{};GRE;0,\"No error\"", actual + 1), "{mask} {start} {line}");
+                s.ui.step(0.02);
+                let r = s.ui.requested();
+                assert_eq!((r.trig_src, r.trig_type, r.trig_when), (source, TrigType::Pulse, WhenKind::Out));
+                assert!(r.ch[source].on);
+                assert_eq!(r.ch[source].coupling, Coupling::Ac);
+                assert_eq!(BWS[r.ch[source].bw].1, 250);
+                let m = &s.ui.m;
+                assert_eq!((m.trig_src, m.trig_when), (actual, WhenKind::Gt));
+                assert_eq!(m.ch[source].bw, if acquired { BW_AUTO } else { r.ch[source].bw });
+                assert_eq!(m.ch.each_ref().map(|k| k.on), std::array::from_fn(|i| mask & (1 << i) != 0));
+                let want = lock(&out).want.clone().unwrap();
+                assert_eq!(want.trig.ch, actual + 1);
+                assert!(matches!(want.trig.pulse, Some(Ok(_))));
+                assert!(want.chans.iter().all(|k| !k.fifty && k.vertical.bw_mhz == 0));
+                assert_eq!(want.chans.iter().any(|k| k.ch == n && k.vertical.ac), acquired);
+                let asked = effective(shape, &want, 0, false).unwrap();
+                o.check_request(&asked).unwrap();
+                assert_eq!(asked.shape.trigger().index(), actual);
+                assert!(preview(shape, &want, shape.depth_ceiling(&o.unit_limits), true).is_some());
+                q(&mut s, ":SYST:SET trig_type=Edge");
+                assert_eq!(s.ui.m.trig_when, WhenKind::Out);
+                q(&mut s, ":SYST:SET trig_type=Pulse;:TRIG:PULS:WHEN GRE;:SYST:SET trig_type=Edge");
+                assert_eq!(s.ui.requested().trig_when, WhenKind::Gt);
+                assert_eq!(s.ui.m.trig_when, WhenKind::Gt);
+            }
+        }
+    }
+}
+
+#[test]
+fn pulse_conditions_are_dormant_on_edge_and_held_only_on_pulse() {
+    use crate::model::{TrigCoup, WhenKind};
+    for (mask, source) in layouts() {
+        let out = HwShared::default();
+        let mut s = running(&out, mask, source, 200e-6, 10_000);
+        for condition in [WhenKind::Off, WhenKind::Out] {
+            for first in [true, false] {
+                let when = format!(":SYST:SET trig_when={condition:?}");
+                let mut commands = [when.as_str(), ":TRIG:MODE PULS"];
+                if !first {
+                    commands.reverse();
+                }
+                q(&mut s, ":TRIG:COUP AC");
+                for cmd in commands {
+                    q(&mut s, cmd);
+                }
+                assert_eq!(q(&mut s, ":TRIG:PULS:WHEN?;:SYST:ERR?"), "GRE;0,\"No error\"");
+                assert_eq!(s.ui.requested().trig_when, condition);
+                assert_eq!(s.ui.m.trig_coupling(), TrigCoup::Dc);
+                s.ui.step(0.02);
+                let want = lock(&out).want.clone().unwrap();
+                assert_eq!(want.trig.filter.coupling, ff::EdgeCoupling::Dc);
+                assert_eq!(want.trig.pulse.unwrap().unwrap().parts().1, 0);
+                q(&mut s, ":TRIG:MODE EDGE");
+                assert_eq!(s.ui.m.trig_when, condition);
+                assert_eq!(s.ui.m.trig_coupling(), TrigCoup::Ac);
+                q(&mut s, ":SYST:SET trig_when=Lt");
+            }
+        }
+    }
+}
+
+#[test]
+fn rate_permission_after_repeating_a_depth_with_average_held() {
+    held_average(true);
+}
+
+#[test]
+fn rate_permission_when_stray_arrives_with_average_held() {
+    held_average(false);
+}
+
+fn held_average(ready: bool) {
+    use crate::board::mho::test_stray_ready;
+    use crate::model::AcqMode;
+    test_stray_ready(ready);
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 2e-3, 25_000_000);
+    s.edit(":ACQ:TYPE AVER");
+    assert_eq!(s.ui.m.acq, AcqMode::Normal);
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, if ready { 10_000_000 } else { 25_000_000 });
+    if ready {
+        s.edit(":ACQ:MDEP 25M");
+    } else {
+        test_stray_ready(true);
+        s.ui.step(0.02);
+    }
+    assert_eq!(s.ui.requested().acq, AcqMode::Average);
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, 10_000_000);
+    assert!(!s.ui.m.bw_held);
+    s.edit(":ACQ:TYPE NORM;:ACQ:MDEP 25M");
+    assert!(s.ui.m.bw_held);
+}
+
+#[test]
+fn rate_permission_after_a_time_edit_with_depth_held() {
+    held_depth(true);
+}
+
+#[test]
+fn rate_permission_when_stray_arrives_with_depth_held() {
+    held_depth(false);
+}
+
+fn held_depth(ready: bool) {
+    use crate::board::mho::{test_own_memory, test_stray_ready};
+    test_own_memory(Some([10_000; 3]));
+    test_stray_ready(ready);
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 2e-6, 10_000);
+    s.edit(":ACQ:MDEP 100000");
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, 10_000);
+    s.edit(":TIM:SCAL 1e-6");
+    test_stray_ready(true);
+    s.ui.step(0.02);
+    assert_eq!(mdepths()[s.ui.requested().mdepth].1, 100_000);
+    assert_eq!(mdepths()[s.ui.m.mdepth].1, 1_000);
+    assert!(!s.ui.m.bw_held);
+    for ready in [true, false, true] {
+        test_stray_ready(ready);
+        s.ui.step(0.02);
+        assert_eq!(mdepths()[s.ui.m.mdepth].1, if ready { 1_000 } else { 10_000 });
+        assert_eq!(mdepths()[s.ui.requested().mdepth].1, 100_000);
+    }
+    s.edit(":ACQ:MDEP 10K");
+    assert!(s.ui.m.bw_held);
+}
+
+#[test]
+fn rate_permission_when_stray_arrives_with_time_held() {
+    for memory in [None, Some([1_000; 3])] {
+        crate::board::mho::test_own_memory(memory);
+        held_time(memory.is_some());
+    }
+}
+
+fn held_time(limited: bool) {
+    use crate::board::mho::test_stray_ready;
+    test_stray_ready(false);
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 200e-9, 1_000);
+    s.edit(":TIM:SCAL 5e-8");
+    assert_eq!(tscales()[s.ui.m.tscale], 100e-9);
+    test_stray_ready(true);
+    assert!(crate::board::mho::own_preview(&s.ui.m).unwrap().rate <= ff::RATE_MAX as f64);
+    s.ui.step(0.02);
+    assert_eq!(tscales()[s.ui.requested().tscale], 50e-9);
+    let record = (tscales()[s.ui.m.tscale], mdepths()[s.ui.m.mdepth].1);
+    assert_eq!(record, if limited { (200e-9, 1_000) } else { (100e-9, 10_000) });
+    assert!(!s.ui.m.bw_held);
+    s.edit(":TIM:SCAL 1e-7;:ACQ:MDEP 1K");
+    assert!(s.ui.m.bw_held);
+}
+
 fn published_substitute() -> (Screen, crate::board::Want, Own) {
     use crate::board::mho::test_stray_ready;
     test_stray_ready(false);
@@ -83,6 +260,15 @@ fn published_substitute() -> (Screen, crate::board::Want, Own) {
     super::valid_stray(&mut o);
     test_stray_ready(true);
     (s, w, o)
+}
+
+#[test]
+fn rate_permission_in_preview_before_the_next_step() {
+    let (s, w, o) = published_substitute();
+    let shape = o.scope().shape;
+    let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+    assert_eq!(v.rate, ff::RATE_MAX);
+    assert!(crate::board::mho::own_preview(&s.ui.m).unwrap().rate <= ff::RATE_MAX as f64);
 }
 
 #[test]
@@ -101,6 +287,102 @@ fn rate_permission_at_the_ready_owner_before_the_next_step() {
     assert!(o.check_request(&effective(shape, &w, 0, false).unwrap()).is_err());
     w.own_seeded = false;
     assert!(effective(shape, &w, 0, false).is_none());
+}
+
+#[test]
+fn rate_permission_follows_the_requested_source_at_each_hand_over() {
+    use crate::board::mho::test_own_hold;
+    let out = HwShared::default();
+    let mut s = running(&out, 1, 0, 1e-6, 10_000);
+    s.edit(":ACQ:MDEP 10K;:TIM:SCAL 1e-6;:TRIG:EDGE:SOUR CHAN2");
+    for source in [0, 1, 0] {
+        let mask = 1 << source;
+        let mut o = super::native_record::owner(mask);
+        valid_stray(&mut o);
+        let shape = o.scope().shape;
+        let start = Mutex::new(Some(Start {
+            channel: shape.trigger(),
+            mask,
+            scale_nv: ff::SCALE_NV,
+            offset_nv: 0,
+            level_nv: 0,
+            horizontal: ff::FIRST_HORIZONTAL,
+        }));
+        test_own_hold(mask, source);
+        assert!(seed(&start, &mut s.ui.m));
+        s.ui.requests.seed(&mut s.ui.m);
+        s.ui.step(0.02);
+        let w = lock(&out).want.clone().unwrap();
+        assert_eq!(s.ui.requested().trig_src, 1);
+        assert_eq!((w.trig.ch, w.high_rate), (source + 1, source == 1));
+        let v = preview(shape, &w, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+        assert_eq!(v.rate, if source == 1 { ff::SINGLE_HIGH_RATE } else { 50_000_000 });
+        o.check_request(&effective(shape, &w, 0, false).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_held_source_borrows_only_the_time_at_a_1k_ceiling() {
+    use crate::board::mho::{test_own_memory, test_stray_ready};
+    test_own_memory(Some([1_000; 3]));
+    for source in 0..4 {
+        let out = HwShared::default();
+        let mut s = running(&out, 1 << source, source, 100e-9, 1_000);
+        s.edit(&format!(":TRIG:EDGE:SOUR CHAN{}", (source + 1) % 4 + 1));
+        for ready in [true, false, true] {
+            test_stray_ready(ready);
+            s.ui.step(0.02);
+            assert_eq!(tscales()[s.ui.requested().tscale], 100e-9);
+            assert_eq!(tscales()[s.ui.m.tscale], if ready { 200e-9 } else { 100e-9 });
+            assert!(!s.ui.m.bw_held);
+        }
+        s.edit(&format!(":TRIG:EDGE:SOUR CHAN{}", source + 1));
+        assert_eq!(tscales()[s.ui.m.tscale], 100e-9);
+        assert!(s.ui.m.bw_held);
+    }
+}
+
+#[test]
+fn a_substituted_edge_never_promotes_the_record_at_the_owner() {
+    for source in 0..4 {
+        let mask = 1 << source;
+        let mut o = super::native_record::owner(mask);
+        super::valid_stray(&mut o);
+        let shape = o.scope().shape;
+        let other = (source + 1) % 4;
+        for substitute in [format!(":TRIG:EDGE:SOUR CHAN{}", other + 1), ":TRIG:MODE WIND".into()] {
+            for reverse in [false, true] {
+                let out = HwShared::default();
+                let mut s = running(&out, mask, source, 2e-6, 10_000);
+                let mut commands = [substitute.as_str(), ":TIM:SCAL 1e-6"];
+                if reverse {
+                    commands.reverse();
+                }
+                for cmd in commands {
+                    q(&mut s, cmd);
+                    s.ui.step(0.02);
+                }
+                for ready in [true, false, true] {
+                    crate::board::mho::test_stray_ready(ready);
+                    s.ui.step(0.02);
+                    let want = lock(&out).want.clone().unwrap();
+                    let view = preview(shape, &want, shape.depth_ceiling(&o.unit_limits), ready).unwrap();
+                    assert_eq!(view.rate, if ready { 50_000_000 } else { 500_000_000 });
+                    assert_eq!(view.h.depth, if ready { 1_000 } else { 10_000 });
+                    assert!(!s.ui.m.bw_held);
+                    if ready {
+                        o.check_request(&effective(shape, &want, 0, false).unwrap()).unwrap();
+                    }
+                }
+                q(&mut s, &format!(":TRIG:MODE EDGE;:TRIG:EDGE:SOUR CHAN{}", source + 1));
+                s.ui.step(0.02);
+                let want = lock(&out).want.clone().unwrap();
+                let view = preview(shape, &want, shape.depth_ceiling(&o.unit_limits), true).unwrap();
+                assert_eq!((view.h.depth, view.rate), (10_000, ff::SINGLE_HIGH_RATE));
+                o.check_request(&effective(shape, &want, 0, false).unwrap()).unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -679,7 +961,8 @@ fn type_depth_rate(answer: &str) -> (String, u64, f64) {
 // 20 ms/div), a starting depth (10k, 10M), a layout or a layout of three or four inputs left in Average. Held one
 // command at a time, Average sent first is held against the depth in force when it arrives: from 10M at 20 or 200
 // us/div, which Average does not cover, it is not applied, and the depth sent after it is Normal's (as that depth sent
-// alone gives); the holds at the step only end as the holds at the command from 10k.
+// alone gives, except where that would select 1 GSa/s); the holds at the step only end as the holds at the command
+// from 10k.
 #[test]
 fn an_explicit_depth_and_average_end_alike_in_either_order() {
     let bound = |shape: ff::AcquisitionShape| Some(u64::from(ff::average_depth_bound(shape.is_pair())));
@@ -741,7 +1024,11 @@ fn a_depth_and_a_mode_end_alike_in_either_order(
                     if takes && mode_named[0].contains(&MODE) {
                         // the mode held against the starting depth when it arrived: the depth is Normal's
                         assert_eq!(start, 10_000_000, "{case}: the mode held at its arrival from 10k");
-                        assert_eq!(mode_first, sent(mask, source, at, &[&set]).0, "{case}: the depth in Normal");
+                        if shape.lanes() == 1 && tdiv == 20e-6 && asked == "AUTO" {
+                            assert_eq!(type_depth_rate(&mode_first), ("NORM".into(), 100_000, 500e6), "{case}");
+                        } else {
+                            assert_eq!(mode_first, sent(mask, source, at, &[&set]).0, "{case}: the depth in Normal");
+                        }
                         continue;
                     }
                     assert_eq!(depth_first, mode_first, "{case}: both orders");

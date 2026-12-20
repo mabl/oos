@@ -620,6 +620,10 @@ impl Ui {
             crate::board::mho::seed_screen(&mut self.m, |m| self.requests.seed(m));
             #[cfg(oos_board = "mho")]
             let start = crate::board::mho::selection::Start::current();
+            #[cfg(oos_board = "mho")]
+            if let Some(start) = start {
+                self.restore_selection(start);
+            }
             let offsets = self.requested_offsets();
             #[cfg(oos_board = "mho")]
             let notice = board().hold_to(&mut self.m, offsets, start);
@@ -691,6 +695,13 @@ impl Ui {
             self.owner_ended();
         }
         self.hold_to_board();
+        #[cfg(all(oos_board = "mho", target_os = "linux"))]
+        if let Source::Hw { shared, .. } = &self.src {
+            let live = self.m.run == RunState::Run && !self.record_mode();
+            if live && crate::board::mho::record_changed(shared, &self.m) {
+                self.mark_changed();
+            }
+        }
         #[cfg(oos_board = "mho")]
         {
             self.ops.single_before_step = false;

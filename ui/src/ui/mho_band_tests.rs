@@ -204,6 +204,141 @@ fn a_held_source_or_channel_key_keeps_the_armed_single() {
 }
 
 #[test]
+fn panel_source_and_type_steps_keep_the_started_inputs_in_either_order() {
+    for mask in 1u32..16 {
+        for start in (0..NCH).filter(|c| mask & (1 << c) != 0) {
+            for source_first in [true, false] {
+                let (mut ui, shared, mut scpi, cv) = screen(start);
+                crate::board::mho::test_own_hold(mask, start);
+                scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-6");
+                ui.m.trig_kept = Default::default();
+                for step in 1..=NCH {
+                    let requested = (start + step) % NCH;
+                    let effective = if mask & (1 << requested) != 0 { requested } else { start };
+                    if source_first {
+                        ui.adjust(Item::TrigSrc, 1);
+                        ui.step(0.02);
+                    }
+                    ui.select_option(Item::TrigType, "Pulse");
+                    ui.step(0.02);
+                    if !source_first {
+                        ui.adjust(Item::TrigSrc, 1);
+                        ui.step(0.02);
+                    }
+                    assert_eq!((ui.requested().trig_src, ui.m.trig_src), (requested, effective));
+                    let want = shared.lock().unwrap().want.clone().unwrap();
+                    assert_eq!(want.trig.ch, effective + 1);
+                    assert!(matches!(want.trig.pulse, Some(Ok(_))));
+                    let applied = want.chans.iter().fold(0u32, |bits, k| bits | (1 << (k.ch - 1)));
+                    assert_eq!(applied, mask);
+                    assert!(want.chans.iter().all(|k| !k.fifty));
+                    ui.select_option(Item::TrigType, "Edge");
+                    ui.step(0.02);
+                    assert_eq!(ui.m.trig_src, effective);
+                    assert_eq!(ui.m.trig_type, TrigType::Edge);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rate_permission_change_without_an_edit_rearms_single_and_clears_statistics() {
+    let (mut ui, shared, mut scpi, cv) = screen(0);
+    crate::board::mho::test_stray_ready(false);
+    scpi.exec_line(&mut ui, &cv, ":CHAN1:BWL 20M;:TRIG:EDGE:SOUR CHAN2;:SINGLE");
+    ui.step(0.02);
+    let old = ui.scpi_operations();
+    let depth = || shared.lock().unwrap().want.as_ref().unwrap().depth.unwrap().1;
+    assert_eq!(depth(), 10_000);
+    ui.results.rows.push(Default::default());
+    crate::board::mho::test_stray_ready(true);
+    ui.step(0.02);
+    assert_eq!(depth(), 1_000);
+    assert_eq!(old.state(&ui), OperationState::Cancelled);
+    assert!(ui.results.rows.is_empty());
+    let current = ui.scpi_operations();
+    ui.results.rows.push(Default::default());
+    ui.step(0.02);
+    assert_eq!(current.state(&ui), OperationState::Pending);
+    assert_eq!(ui.results.rows.len(), 1);
+}
+
+#[test]
+fn a_substituted_source_changes_the_shot_only_when_the_record_moves() {
+    for c in 0..NCH {
+        for panel in [false, true] {
+            let (mut ui, shared, mut scpi, cv) = screen(c);
+            ui.m.trig_kept = Default::default();
+            scpi.exec_line(&mut ui, &cv, ":SINGLE");
+            ui.step(0.02);
+            let old = ui.scpi_operations();
+            ui.results.rows.push(Default::default());
+            let other = (c + 1) % NCH;
+            let line = format!(":TRIG:EDGE:SOUR CHAN{}", other + 1);
+            if panel {
+                ui.adjust(Item::TrigSrc, 1);
+            } else {
+                scpi.exec_line(&mut ui, &cv, &line);
+            }
+            ui.step(0.02);
+            assert_eq!(old.state(&ui), OperationState::Cancelled);
+            assert!(ui.results.rows.is_empty());
+            assert_eq!((ui.requested().trig_src, ui.m.trig_src), (other, c));
+            assert_eq!(mdepths()[ui.requested().mdepth].1, 10_000);
+            assert_eq!(mdepths()[ui.m.mdepth].1, 1_000);
+            assert!(!ui.m.bw_held);
+            let current = ui.scpi_operations();
+            let stamp = ui.m.hw_stamp;
+            let revision = shared.lock().unwrap().mho_raw.revision;
+            ui.results.rows.push(Default::default());
+            scpi.exec_line(&mut ui, &cv, &line);
+            ui.step(0.02);
+            assert_eq!(current.state(&ui), OperationState::Pending);
+            assert_eq!(ui.results.rows.len(), 1);
+            assert_eq!((ui.m.hw_stamp, shared.lock().unwrap().mho_raw.revision), (stamp, revision));
+            scpi.exec_line(&mut ui, &cv, &format!(":TRIG:EDGE:SOUR CHAN{}", c + 1));
+            ui.step(0.02);
+            assert_eq!(current.state(&ui), OperationState::Cancelled);
+            assert!(ui.m.bw_held);
+            assert_eq!(mdepths()[ui.m.mdepth].1, 10_000);
+        }
+    }
+}
+
+#[test]
+fn inactive_input_and_pulse_settings_wait_for_their_consumer() {
+    for c in 0..NCH {
+        let (mut ui, shared, mut scpi, cv) = screen(c);
+        let other = (c + 1) % NCH;
+        scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 2e-6;:SINGLE");
+        ui.step(0.02);
+        let old = ui.scpi_operations();
+        let before = shared.lock().unwrap().mho_raw.revision;
+        ui.results.rows.push(Default::default());
+        ui.adjust(Item::ChCoupling(other), 1);
+        ui.select_option(Item::ChBw(other), "20 MHz");
+        scpi.exec_line(&mut ui, &cv, ":SYST:SET trig_when=Out");
+        ui.step(0.02);
+        assert_eq!(ui.m.trig_when, WhenKind::Out);
+        assert_eq!(ui.requested().ch[other].bw, BW_20M);
+        assert_ne!(ui.requested().ch[other].coupling, Coupling::Dc50);
+        assert_eq!(ui.results.rows.len(), 1);
+        assert_eq!(old.state(&ui), OperationState::Pending);
+        assert_eq!(shared.lock().unwrap().mho_raw.revision, before);
+        ui.select_option(Item::TrigType, "Pulse");
+        ui.step(0.02);
+        assert_eq!(ui.m.trig_type, TrigType::Pulse);
+        assert_eq!((ui.requested().trig_when, ui.m.trig_when), (WhenKind::Out, WhenKind::Gt));
+        assert_eq!(old.state(&ui), OperationState::Cancelled);
+        assert!(ui.results.rows.is_empty());
+        ui.adjust(Item::TrigWhen, 1);
+        ui.step(0.02);
+        assert_eq!(ui.requested().trig_when, WhenKind::Gt);
+    }
+}
+
+#[test]
 fn a_real_source_change_on_a_pair_starts_over() {
     for c in 0..NCH {
         let other = c ^ 1;

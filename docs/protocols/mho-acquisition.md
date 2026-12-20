@@ -1179,15 +1179,18 @@ accumulator headroom.
 
 #### Single-input Normal acquisition at 1 GSa/s
 
-Only a direct Normal Edge request on the acquired input can select this rate. If the screen substitutes
-the source, trigger type, mode or depth, it checks the resulting record with the owner's rate cells.
+Only a direct Normal Edge request on the acquired input can select this rate. At each edit and step
+the screen checks the requested source, trigger type, mode, time base and depth. A repeated depth
+write cannot turn a rejected Average into a request for Normal. At 2 ms/div, 25M with Average held
+to Normal still takes 10M at 500 MSa/s. The screen checks substitutions with the owner's rate cells.
 Where that record would run at 1 GSa/s, it chooses the closest safe depth in points at the same time base,
 preferring the shorter record on a tie. With one input at 1 us/div, 10k becomes 1k at 50 MSa/s. If only
 1k fits in memory, 100 ns/div moves to 200 ns/div at 500 MSa/s.
 
 The published request authorizes 1 GSa/s only when the screen selects that rate. The preview and
 owner both check this permission and Stray readiness. A new Stray table cannot promote an earlier
-publication.
+publication. When the next step changes the record, statistics start over and a waiting Single gets
+a new receipt. A pending STOP still waits for the owner's original acknowledgement.
 
 The own path admits exactly 1 GSa/s above 500 MSa/s, with one active input,
 1 MΩ, an edge trigger and the analogue 20 MHz limit. The hardware lane maximum

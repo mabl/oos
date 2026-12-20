@@ -158,6 +158,16 @@ impl Ui {
         if self.m.take_kept_trig_type() {
             entering.take_kept_trig_type();
             if !self.record_mode() {
+                // On the own path Edge and Pulse each consume their own
+                // controls. A type change must not undo an intervening
+                // edit of a dormant control, including a held condition.
+                #[cfg(oos_board = "mho")]
+                if self.own_holdoff_active() {
+                    for field in [Field::Edge, Field::Polarity, Field::Condition, Field::Width, Field::Width2] {
+                        self.requests.apply(field, &mut entering);
+                        self.requests.apply(field, &mut self.m);
+                    }
+                }
                 self.requests.edit(
                     &entering,
                     [Field::Edge, Field::Polarity, Field::Condition, Field::Width, Field::Width2, Field::Lower],
@@ -325,9 +335,13 @@ impl Ui {
     }
 
     fn finish_trigger_switch(&mut self, demo: bool) {
+        #[cfg(oos_board = "mho")]
+        let keep_condition = self.own_holdoff_active();
+        #[cfg(oos_board = "dho")]
+        let keep_condition = false;
         let m = &mut self.m;
         let t = m.trig_type;
-        let reset_condition = t != TrigType::Runt && m.trig_when == WhenKind::Off;
+        let reset_condition = !keep_condition && t != TrigType::Runt && m.trig_when == WhenKind::Off;
         if reset_condition {
             m.trig_when = WhenKind::Lt;
         }

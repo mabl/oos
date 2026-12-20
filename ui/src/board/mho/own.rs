@@ -1761,6 +1761,65 @@ mod tests {
     }
 
     #[test]
+    fn a_new_hand_over_reconsiders_the_source_and_bands_without_changing_the_started_mask() {
+        use crate::model::{Coupling, TrigType, WhenKind, BWS, BW_AUTO};
+        use crate::ui::requests::Field;
+        for (mask, source, shape) in window::layouts() {
+            let out = HwShared::default();
+            let mut s = remote_holds::running(&out, mask, source, 200e-6, 10_000);
+            let other = (source + 1) % 4;
+            let band = BWS.iter().position(|b| b.1 == 250).unwrap();
+            let mut requested = s.ui.m.clone();
+            requested.ch[other].on = true;
+            requested.ch[other].bw = band;
+            requested.ch[other].coupling = Coupling::Ac;
+            requested.ch[source].coupling = Coupling::Dc50;
+            requested.trig_src = other;
+            requested.trig_type = TrigType::Pulse;
+            requested.trig_when = WhenKind::Out;
+            s.ui.requests.edit(
+                &requested,
+                [
+                    Field::Enabled(other),
+                    Field::Band(other),
+                    Field::Coupling(other),
+                    Field::Coupling(source),
+                    Field::Source,
+                    Field::Trigger,
+                    Field::Condition,
+                ],
+            );
+            for next in [mask, mask | (1 << other), mask] {
+                let start = Mutex::new(Some(Start {
+                    channel: shape.trigger(),
+                    mask: next,
+                    scale_nv: ff::SCALE_NV,
+                    offset_nv: 0,
+                    level_nv: 0,
+                    horizontal: ff::FIRST_HORIZONTAL,
+                }));
+                super::super::test_own_hold(next, source);
+                assert!(seed(&start, &mut s.ui.m));
+                s.ui.requests.seed(&mut s.ui.m);
+                s.ui.step(0.02);
+                let acquired = next & (1 << other) != 0;
+                let m = &s.ui.m;
+                assert_eq!(m.ch.each_ref().map(|k| k.on), std::array::from_fn(|i| next & (1 << i) != 0));
+                assert_eq!(m.trig_src, if acquired { other } else { source });
+                assert_eq!((m.trig_type, m.trig_when), (TrigType::Pulse, WhenKind::Gt));
+                assert_eq!(m.ch[other].bw, if acquired { BW_AUTO } else { band });
+                assert_eq!(m.ch[other].coupling, Coupling::Ac);
+                let r = s.ui.requested();
+                assert_eq!((r.trig_src, r.trig_when, r.ch[other].bw), (other, WhenKind::Out, band));
+                assert!(r.ch[other].on);
+                assert_eq!((m.ch[source].coupling, r.ch[source].coupling), (Coupling::Dc, Coupling::Dc));
+                assert!(!crate::store::setup_text(&r).contains("Dc50"));
+                assert!(lock(&out).want.as_ref().unwrap().chans.iter().all(|k| !k.fifty));
+            }
+        }
+    }
+
+    #[test]
     fn no_input_keeps_a_termination_request_through_the_hand_over() {
         use crate::model::Coupling;
         for (mask, source, shape) in window::layouts() {

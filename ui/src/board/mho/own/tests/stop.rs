@@ -61,6 +61,31 @@ fn stop(s: &mut Screen, panel: bool) -> Fence {
 }
 
 #[test]
+fn rate_permission_changes_leave_the_original_stop_fence_in_place() {
+    use crate::board::mho::test_stray_ready;
+    for panel in [false, true] {
+        test_stray_ready(false);
+        let out = HwShared::default();
+        let mut s = super::remote_holds::running(&out, FIXTURE_MASK, FIXTURE_CHANNEL, 1e-6, 10_000);
+        s.edit(":TRIG:EDGE:SOUR CHAN1;:SINGLE");
+        let mut fence = stop(&mut s, panel);
+        let request = lock(&out).final_req;
+        let mut o = owner(Kind::Edge);
+        valid_stray(&mut o);
+        test_stray_ready(true);
+        s.ui.step(0.02);
+        assert_eq!(lock(&out).final_req, request);
+        assert_eq!(fence.state(&mut s), OperationState::Pending);
+        let mut b = Board::default();
+        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
+        s.ui.step(0.02);
+        assert_eq!(fence.state(&mut s), OperationState::Complete);
+        assert_eq!(lock(&out).final_ack, request);
+        assert!(!armed(&b, 0));
+    }
+}
+
+#[test]
 fn a_held_edit_waits_for_the_original_stop_acknowledgement() {
     crate::board::mho::test_own_hold(FIXTURE_MASK, FIXTURE_CHANNEL);
     let out: HwShared = Default::default();
@@ -70,13 +95,16 @@ fn a_held_edit_waits_for_the_original_stop_acknowledgement() {
     let mut screen = s.borrow_mut();
     let mut fence = stop(&mut screen, false);
     let request = lock(&out).final_req;
-    screen.edit(":CHAN4:DISP OFF");
-    assert_eq!(lock(&out).final_req, request);
-    assert_eq!(fence.state(&mut screen), OperationState::Pending);
+    for edit in [":CHAN4:DISP OFF", ":TRIG:EDGE:SOUR CHAN1", ":TRIG:MODE WIND", ":SYST:SET trig_when=Out"] {
+        screen.edit(edit);
+        assert_eq!(lock(&out).final_req, request, "{edit}");
+        assert_eq!(fence.state(&mut screen), OperationState::Pending, "{edit}");
+    }
     assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
     screen.ui.step(0.02);
     assert_eq!(lock(&out).final_ack, request);
     assert_eq!(fence.state(&mut screen), OperationState::Complete);
+    assert!(!armed(&b, 0));
 }
 
 /// Whether the board was started (SCU RUN written) in the log from `from` on.
@@ -762,11 +790,14 @@ fn a_request_without_a_record_states_the_owners_record() {
                 crate::board::mho::test_own_hold(mask, channel);
                 let out: HwShared = Default::default();
                 let mut s = unstepped(&out, Kind::Edge);
+                // Each grid point below is a fresh direct request on this layout.
+                s.ui.m.set_trigger_wave(crate::model::WaveId::Ch(channel), false);
                 s.ui.step(0.02);
                 for acq in [AcqMode::Normal, AcqMode::Peak, AcqMode::Average, AcqMode::HiRes] {
                     for depth in [0, 1000, 10_000, 1_000_000, 10_000_000] {
                         for tdiv in [2e-6, 20e-6, 200e-6, 2e-3, 20e-3] {
                             let m = &mut s.ui.m;
+                            m.mho_rate_held = false;
                             m.acq = acq;
                             m.mdepth = mdepths().iter().position(|d| d.1 == depth).unwrap();
                             m.tscale = tscales().iter().position(|&t| t == tdiv).unwrap();

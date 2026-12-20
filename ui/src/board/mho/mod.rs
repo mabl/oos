@@ -191,7 +191,7 @@ impl Board for Mho {
             holdoff: m.holdoff as f64,
             delay: m.delay as f64,
             own_seeded: own_seeded(),
-            high_rate: m.bw_held,
+            high_rate: m.bw_held && !m.mho_rate_held,
             depth: (m.mdepth != 0).then(|| {
                 let (rate, depth) = m.srate_depth();
                 let depth = if own_seeded() { crate::model::mdepths()[m.mdepth].1 } else { depth };
@@ -618,6 +618,27 @@ pub(crate) fn held_view(m: &Model) -> Option<oos_hal::mho::first_frame::View> {
     }
 }
 
+/// A change of rate cells can move the record without a command or a hold notice.
+/// Compare against the publication with its own cell, even if Stray has since changed.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_changed(shared: &super::HwShared, m: &Model) -> bool {
+    let Some(start) = selection::Start::current().filter(|s| s.shape.lanes() == 1) else { return false };
+    let old = {
+        let g = super::lock(shared);
+        let Some(w) = g.want.as_ref().filter(|w| w.own_seeded && !g.hold && g.mho_raw.own) else { return false };
+        let depth = crate::model::mdepths()[m.mdepth].1;
+        if w.high_rate == m.bw_held
+            && w.tdiv == f64::from(m.hw_time_per_div())
+            && u64::from(w.depth.map_or(0, |d| d.1)) == depth
+        {
+            return false;
+        }
+        w.clone()
+    };
+    let plan = |w: &Want| own::preview(start.shape, w, start.ceiling, w.high_rate);
+    plan(&old) != plan(&Mho.want(m))
+}
+
 /// The own path's generation after the screen wrote its request under the shared lock (`own::sync`); nothing where
 /// no own path runs.
 pub(crate) fn sync_own(g: &mut super::Shared) {
@@ -974,7 +995,7 @@ fn target_with_offsets(
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
     offsets: [Option<f32>; 4],
 ) -> Vec<&'static str> {
-    let direct = selection(shape, m).direct_edge && m.acq == AcqMode::Normal;
+    let direct = !m.mho_rate_held && selection(shape, m).direct_edge && m.acq == AcqMode::Normal;
     resolve_target(m, limits, shape, stray_ready, ceiling, offsets, direct)
 }
 
@@ -1050,7 +1071,9 @@ fn resolve_target(
     let replaced_auto = m.mdepth == 0
         && ff::timebase_key(ts[m.tscale].into())
             .is_some_and(|fs| auto_within(ff::AUTO_DEPTH, fs, shape, cells, ceiling) != ff::AUTO_DEPTH);
-    if !direct || m.mdepth != requested_depth || replaced_auto {
+    // Keep the decision for previews made before the next request merge.
+    m.mho_rate_held = !direct || m.mdepth != requested_depth || replaced_auto;
+    if m.mho_rate_held {
         pin(
             selection::guard_high_rate(m, shape, ceiling, stray_ready),
             "1 GSa/s requires a direct Normal Edge request",
@@ -1086,6 +1109,7 @@ fn resolve_target(
         return back;
     }
     if pin(step != m.tscale, "the time base (1k and Auto from 100 ns/div, up to 20 ms/div)") {
+        m.mho_rate_held = true;
         m.tscale = step;
     }
     if pin(view.is_some_and(|v| v.h.depth != depth), AUTO_CEILING_HOLD) {
@@ -1466,6 +1490,7 @@ mod tests {
         for mask in [1u32, 2, 4, 8, 9, 15] {
             let shape = own_shape(mask, mask.trailing_zeros() as usize);
             let mut m = Model {
+                trig_src: shape.trigger().index(),
                 mdepth: crate::model::mdepths().iter().position(|&(_, d)| d == 10_000).unwrap(),
                 ..Model::default()
             };

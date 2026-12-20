@@ -49,7 +49,7 @@ impl Selection {
 /// Only a substitution at the high-rate cell needs another record.
 /// Search with the ready cells so that the selected record also stays
 /// below 1 GSa/s when evaluated without the publication's rate limit.
-pub(super) fn guard_high_rate(
+pub(crate) fn guard_high_rate(
     m: &mut Model,
     start: ff::AcquisitionShape,
     ceiling: ff::DepthCeiling,
@@ -107,4 +107,36 @@ impl Start {
         let (shape, _) = super::own_started()?;
         Some(Self { shape, ceiling: super::own_ceiling(shape), ready: super::stray_ready() })
     }
+}
+
+/// Reconsider a held selection without replaying the source edit.
+/// A board hold must never save a second copy of the source's levels.
+pub(crate) fn restore(
+    start: Start,
+    m: &mut Model,
+    source: Option<usize>,
+    trigger: TrigType,
+    when: WhenKind,
+    bands: [Option<usize>; 4],
+    coupling: [Option<Coupling>; 4],
+) {
+    let selected = Selection::resolve(start.shape, source, trigger, when);
+    if source == Some(selected.source) && m.trig_ref.is_none() && m.trig_la.is_none() {
+        m.trig_src = selected.source;
+    }
+    if trigger == selected.trigger {
+        m.trig_type = trigger;
+    }
+    if when == selected.condition {
+        m.trig_when = when;
+    }
+    for (i, k) in m.ch.iter_mut().enumerate() {
+        if let Some(band) = bands[i].filter(|&b| Selection::band(selected.on[i], b) == b) {
+            k.bw = band;
+        }
+        if let Some(value) = coupling[i] {
+            k.coupling = Selection::coupling(value);
+        }
+    }
+    m.mho_rate_held = !selected.direct_edge;
 }

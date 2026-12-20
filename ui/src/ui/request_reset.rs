@@ -34,7 +34,23 @@ impl Effective {
         // The channel still carries its request during the high-rate hold.
         for c in 0..NCH {
             model.ch[c].bw = model.effective_bw(c);
+            if !model.ch[c].on {
+                model.ch[c].coupling = Coupling::Dc;
+                model.ch[c].bw = BW_AUTO;
+            }
         }
+        // Pulse uses DC and its polarity. Edge does not consume any
+        // width settings. Keep the dormant values on the real screen.
+        if model.trig_type == TrigType::Pulse {
+            model.trig_coup = TrigCoup::Dc;
+            model.slope = Slope::Rise;
+        } else {
+            model.trig_when = WhenKind::Gt;
+            model.trig_pol = Pol::Pos;
+            model.trig_t1 = 0.;
+            model.trig_t2 = 0.;
+        }
+        model.mho_rate_held = false;
         model.trig_kept = Default::default();
         model.sweep_before_single = TrigMode::Auto;
         model.active = 0;
@@ -93,6 +109,11 @@ impl Ui {
         if self.ops.edit.is_none() && mho::own_seeded() && self.own_holdoff_active() {
             self.ops.edit = Some(Edit { before: Box::new(self.m.clone()), written: false, resets: None });
             let result = edit(self);
+            if self.ops.edit.as_ref().is_some_and(|e| e.written) {
+                if let Some(start) = mho::selection::Start::current() {
+                    self.restore_selection(start);
+                }
+            }
             if let Some(Edit { before, resets: Some(scope), .. }) = self.ops.edit.take() {
                 let same = Effective::unchanged(before, &self.m);
                 if let Some(model) = same.filter(|m| self.own_holdoff_active() && self.qualifiers_match(m)) {

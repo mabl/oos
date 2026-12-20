@@ -69,6 +69,17 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 
 ## Channels, timebase and trigger
 
+On the MHO900 own path, `:CHANnel<n>:DISPlay` and trigger source writes leave the started input set
+unchanged. The screen keeps the requested selections in memory and checks them again at hand-over.
+For example, with CH1 alone, `:TRIG:EDGE:SOUR CHAN2;:TRIG:SOUR?` answers `CHAN1`. Selecting CH1
+explicitly replaces the pending CH2 choice. Setup files still save the effective selections.
+
+An accepted trigger type outside Edge and Pulse uses Edge. Pulse uses DC trigger coupling and takes
+`GRE` for a stored Off or Outside condition. Switching back to Edge restores its coupling. Edits to
+inactive input bands or coupling and unused Pulse controls leave a waiting Single and statistics intact.
+A substitution that changes the [record](protocols/mho-acquisition.md#single-input-normal-acquisition-at-1-gsas)
+rearms Single and clears statistics.
+
 | Command | Parameters / reply |
 | --- | --- |
 | `:CHANnel<n>:SCALe[?]` | Volts/div; setter chooses the nearest supported scale. Probe factor applies. |
@@ -79,8 +90,8 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |
 | `:TIMebase[:MAIN]:OFFSet[?]` | Horizontal delay in seconds; `POSition` is an alias. On the MHO900 the query gives up to 9 significant digits where the usual 7 would not read back as the same position. |
 | `:ACQuire:SRATe?` | ADC/model sample rate, not a loaded reference's native rate; on the MHO900's own path in STOP, the rate of the record held, not of a frame the screen did not take, and without a record the rate the own path takes for the request after the screen's holds. |
-| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth; on the MHO900's own path in STOP, the depth of the record held, and without a record the depth it takes for the request. On the DHO800/DHO900 the latest record supplies the depth, or the model before the first record. With Auto and `:ACQuire:MDEPth:AUTO SCReen` the shorter depth applies once the Screen record arrives. On the DHO800/DHO900, in Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). On the MHO900's own path Average keeps an explicit depth up to a provisional bound, 50 M on one input and 25 M on a pair (the stock application's, not a known hardware limit), whether the depth is set before `:ACQuire:TYPE AVERages` or after it; a deeper one takes the bound and is named as not applied while Average is applied (where Average is not, the depth asked stays), and Auto stays Auto, its own record at the time base at the rates the own path takes ([MHO900 acquisition](protocols/mho-acquisition.md)). |
-| `:TRIGger:MODE[?]` | Actual trigger type. Same OOS handler as `:TRIGger:TYPe[?]`. As in the menu, a type chosen again gets back the values it was left with, and the source stays. |
+| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth; on the MHO900's own path in STOP, the depth of the record held, and without a record the depth it takes for the request. On the DHO800/DHO900 the latest record supplies the depth, or the model before the first record. With Auto and `:ACQuire:MDEPth:AUTO SCReen` the shorter depth applies once the Screen record arrives. On the DHO800/DHO900, in Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). On the MHO900's own path Average keeps an explicit depth up to a provisional bound, 50 M on one input and 25 M on a pair (the stock application's, not a known hardware limit), whether the depth is set before `:ACQuire:TYPE AVERages` or after it. While Average runs, a deeper request takes the bound and Auto uses the record at the admitted rate. If Average falls back to Normal, its bound no longer applies. A depth that would select 1 GSa/s by fallback changes to a [safe record](protocols/mho-acquisition.md#single-input-normal-acquisition-at-1-gsas): on one input at 2 ms/div, 25M becomes 10M at 500 MSa/s. |
+| `:TRIGger:MODE[?]` | Actual trigger type. Same OOS handler as `:TRIGger:TYPe[?]`. As in the menu, the source stays. On the MHO900 own path, edits to dormant Edge or Pulse controls take effect when that type returns. Elsewhere a type chosen again gets back the values it was left with. |
 | `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. The screen's run state: STOP also while the hardware has not confirmed the stop; `:SYSTem:STATe?`'s `acq stop` tells. |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn|Rn`; available LA inputs can use `D0` through `D15`. As in the menu, a channel chosen again gets back the level it was left with. |
 | `:TRIGger:EDGE:LEVel[?]` | Volts. |
