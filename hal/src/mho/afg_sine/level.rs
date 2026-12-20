@@ -5,13 +5,19 @@
 
 use super::{Carrier, Channel};
 
-// Preselected for 200 mVpp, zero offset. The first low-frequency interval starts at zero with factor 1.
+mod streams;
+
+const AMPLITUDE: f64 = 200_000_000.0;
+const END_UHZ: i64 = 200_000_000_000;
+
 #[derive(Clone, Copy)]
 struct Corrections {
     channel: Channel,
     nominal_nvpp: [f64; 2],
     measured_nvpp: [f64; 2],
-    factor_at_200_khz: f64,
+    interval_uhz: [f64; 2],
+    predecessor: f64,
+    factor: f64,
     offset_gain: f64,
     bias_nv: f64,
 }
@@ -24,8 +30,6 @@ struct Level {
 
 impl Carrier {
     fn high_z_200_mvpp(&self, cal: Corrections) -> Option<Level> {
-        const AMPLITUDE: f64 = 200_000_000.0;
-        const END_UHZ: i64 = 200_000_000_000;
         if self.request.channel != cal.channel
             || self.request.phase_mdeg != 0
             || !(1_000_000_000..=END_UHZ).contains(&self.effective_uhz)
@@ -35,8 +39,11 @@ impl Carrier {
 
         let [start, end] = cal.nominal_nvpp;
         let [low, high] = cal.measured_nvpp;
-        let factor = cal.factor_at_200_khz;
-        if ![start, end, low, high, factor, cal.offset_gain].iter().all(|&x| x.is_finite() && x > 0.0)
+        let [from, to] = cal.interval_uhz;
+        let f = self.effective_uhz as f64;
+        let p = cal.predecessor;
+        if ![start, end, low, high, p, cal.factor, cal.offset_gain].iter().all(|&x| x.is_finite() && x > 0.0)
+            || !(0.0 <= from && from < f && f <= to && to <= END_UHZ as f64)
             || !cal.bias_nv.is_finite()
             || !(start < AMPLITUDE && AMPLITUDE <= end)
             || !(low..=high).contains(&AMPLITUDE)
@@ -46,7 +53,9 @@ impl Carrier {
         // Bound cancellation in the inverse and the rescaling. At most 20 of the 53 significand
         // bits go to the endpoint/span ratio, leaving headroom over the 17-bit coefficient.
         const MAX_RATIO: f64 = (1 << 20) as f64;
-        if end - start < end / MAX_RATIO || high - low < high / MAX_RATIO {
+        // A falling interpolation subtracts up to p - factor from p. Its smallest exact result
+        // is factor, so p / factor bounds the amplification of rounding in the subtracted term.
+        if end - start < end / MAX_RATIO || high - low < high / MAX_RATIO || p / MAX_RATIO > cal.factor {
             return None;
         }
         let slope = (high - low) / (end - start);
@@ -60,7 +69,7 @@ impl Carrier {
         }
         let scale = 62000.0 / (end - start);
         let ac = ideal * scale + (33000.0 - scale * start);
-        let flatness = 1.0 + (1.0 - factor) * (self.effective_uhz as f64 / -(END_UHZ as f64));
+        let flatness = p + (p - cal.factor) * ((f - from) / (from - to));
         let corrected = ac * flatness;
         // A zero multiplier or a clipped correction cannot represent the requested nonzero amplitude.
         if !(1.0..=100_000.0).contains(&corrected) {
@@ -88,7 +97,9 @@ mod tests {
             channel,
             nominal_nvpp: [100e6, 300e6],
             measured_nvpp: [100e6, 300e6],
-            factor_at_200_khz: 1.0,
+            interval_uhz: [0.0, 200e9],
+            predecessor: 1.0,
+            factor: 1.0,
             offset_gain: 1.0,
             bias_nv: 0.0,
         }
@@ -144,7 +155,7 @@ mod tests {
     fn measured_slope_and_flatness_act_together() {
         for channel in [G1, G2] {
             let mid = carrier(channel, 100_000_000_000, 0);
-            let cal = Corrections { measured_nvpp: [125e6, 425e6], factor_at_200_khz: 0.875, ..identity(channel) };
+            let cal = Corrections { measured_nvpp: [125e6, 425e6], factor: 0.875, ..identity(channel) };
             // Slope 3/2. The target lies one quarter along the measured interval.
             // (33000 + 62000/4) * 15/16 truncates to 45468; floor(45468 * 65535 / 100000) = 0x7465.
             assert_eq!(mid.high_z_200_mvpp(cal), Some(Level { multiplier: 0x7465, offset: 0x0488_1000 }));
@@ -158,7 +169,7 @@ mod tests {
             let mid = carrier(channel, 100_000_000_000, 0);
             let level = |multiplier| Some(Level { multiplier, offset: 0x0488_1000 });
             assert_eq!(mid.high_z_200_mvpp(cal), level(0xa3d6)); // 64000
-            let lf = Corrections { factor_at_200_khz: 0.875, ..cal };
+            let lf = Corrections { factor: 0.875, ..cal };
             assert_eq!(mid.high_z_200_mvpp(lf), level(0x9999)); // 64000 * 15/16
             assert_eq!(carrier(channel, 200_000_000_000, 0).high_z_200_mvpp(lf), level(0x8f5b));
             assert_eq!(carrier(channel, 1_000_000_000, 0).high_z_200_mvpp(cal), level(0xa3d6));
@@ -168,7 +179,7 @@ mod tests {
             let end = Corrections { nominal_nvpp: [100e6, 200e6], measured_nvpp: [100e6, 200e6], ..cal };
             assert_eq!(mid.high_z_200_mvpp(end), level(0xf332));
             // 63999.75 truncates to 63999 before scaling. A single truncation would give 0xa3d6.
-            let fractional = Corrections { factor_at_200_khz: 63999.75 / 64000.0, ..cal };
+            let fractional = Corrections { factor: 63999.75 / 64000.0, ..cal };
             assert_eq!(carrier(channel, 200_000_000_000, 0).high_z_200_mvpp(fractional), level(0xa3d5));
         }
     }
@@ -187,9 +198,9 @@ mod tests {
                 Corrections { measured_nvpp: [300e6, 100e6], ..cal },
                 Corrections { measured_nvpp: [201e6, 301e6], ..cal },
                 Corrections { measured_nvpp: [f64::NAN, 201e6], ..cal },
-                Corrections { factor_at_200_khz: 0.0, ..cal },
-                Corrections { factor_at_200_khz: 3.0, ..cal },
-                Corrections { factor_at_200_khz: f64::MAX, ..cal },
+                Corrections { factor: 0.0, ..cal },
+                Corrections { factor: 3.0, ..cal },
+                Corrections { factor: f64::MAX, ..cal },
                 Corrections { offset_gain: -1.0, ..cal },
                 Corrections { bias_nv: f64::NAN, ..cal },
                 Corrections { bias_nv: -3e9, ..cal },

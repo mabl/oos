@@ -1802,11 +1802,30 @@ rounded sine by 32767 in binary64 and truncate toward zero. Each word holds the 
 the low half and its odd neighbor in the high half.
 
 The [level calculation](../../hal/src/mho/afg_sine/level.rs) covers only 200 mVpp into high impedance,
-zero offset and phase, from 1 kHz through 200 kHz. Host tests supply synthetic operands for the same
-channel, with one AC interval, a low-frequency factor at 200 kHz (unity at zero frequency) and a linear
-offset correction. They assume the correct records have already been selected. Invert the line between
-the measured endpoints, then map the nominal interval linearly to 33000 through 95000. Multiply by the
-interpolated frequency factor and truncate before scaling to 65535. The nominal interval excludes its
+zero offset and phase, from 1 kHz through 200 kHz. The [host tests](../../hal/src/mho/afg_sine/level/streams.rs)
+use synthetic AC, low-frequency and offset streams. Each slice has a separate channel and purpose label
+supplied by the caller. The bytes cannot authenticate these labels. A signed little-endian 32-bit count
+and a state byte precede exactly that many 56-byte records. The tests require state bit 0 and limit each
+scan to 128 records as a host budget. Empty streams cannot supply a level.
+
+Record offsets in bytes: signed ID at 0, inclusion at 4, interval at 8 and 16, results at 24 and 32,
+and selectors at 40, 44 and 48. Numbers are little-endian, binary64 for interval and results, otherwise
+32-bit integers. The last four bytes are unused here. Take the first match in stream order for each
+lookup. Results require inclusion equal to 1. An invalid selected value ends the calculation.
+
+- AC: zone 0 and amplitude in the nominal interval in nVpp. Select bounds separately ignoring inclusion.
+- Offset: selectors (0, 1, 0) for zone, amplitude category and zone again. Ignore the interval.
+- Low frequency: category 1, high impedance (load 0), frequency in microhertz above the lower bound and
+  at or below the upper bound. These predicates select both bounds and factor. Interpolate from unity
+  for IDs below 2. Otherwise take the first result at zero-based index ID minus 2, ignoring that row's
+  selectors. Reject a missing index. The second result is unused. This model requires positive factors
+  and intervals wholly within 0 to 200 kHz. A falling interpolation subtracts a fraction of the
+  difference from the predecessor. Limit the predecessor to 2^20 times the current factor so that
+  cancellation at the upper endpoint leaves headroom for the 17-bit coefficient in binary64.
+
+Invert the line between the measured endpoints, then map the nominal interval linearly to 33000 through
+95000. Multiply by the interpolated frequency factor and truncate before scaling to 65535.
+The nominal interval excludes its
 lower endpoint. The measured interval includes both endpoints. Check coverage before inversion so a
 rounding error in the inverse cannot decide whether the measurement covers the request. As a numerical
 precaution, the model requires each span to be at least 2^-20 of its upper endpoint. This limits the
