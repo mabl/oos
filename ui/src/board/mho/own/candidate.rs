@@ -1,7 +1,10 @@
 // Copyright (C) 2026 NixOOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Host preview only. Entering AFE shadows and ADC replay still need preflight before any application.
+//! Host preview only. Only simulation can take a preview through the stopped HAL preflight.
+
+mod simulation;
+pub(super) use simulation::Shadows;
 
 use super::{calibrated, counter, effective_at, ff, Asked, Own, Sweep};
 use crate::board::evaluate::{evaluate, Evaluation, Settings};
@@ -42,6 +45,7 @@ pub(super) struct Candidate {
     pub evaluated: Evaluation<Plan>,
     pub asked: Asked,
     pub inputs: [Option<(ff::Settings, ff::Cal)>; 4],
+    books: [Option<ff::Book>; 4],
     pub conversion: ff::Conversion,
     pub counter_hold: Option<&'static str>,
 }
@@ -92,13 +96,13 @@ pub(super) struct Generation {
 impl Pending {
     /// Reserve the edit under the request lock before either evaluation can finish.
     pub fn accept(&mut self, g: &Shared, request: Request) -> Edit {
-        self.edits += 1;
+        g.mho_raw.layout_edit.set(g.mho_raw.layout_edit.get() + 1);
         Edit { observed: self.observe(g), request }
     }
 
     fn observe(&self, g: &Shared) -> Generation {
         Generation {
-            edit: self.edits,
+            edit: g.mho_raw.layout_edit.get(),
             revision: g.mho_raw.revision,
             epoch: g.mho_raw.counter_epoch,
             stamp: g.stamp,
@@ -129,8 +133,6 @@ pub(super) struct Proposal {
 
 #[derive(Default)]
 pub(super) struct Pending {
-    // STOP freezes the capture revision, but an older evaluation must not replace a later edit.
-    edits: u64,
     pub next: Option<Proposal>,
 }
 
@@ -163,43 +165,46 @@ impl Pending {
 
     /// Check again at the owner boundary. Even a current plan always returns a qualification hold.
     pub fn hold(&self, g: &Shared, owner: &mut Own, generation: Generation) -> &str {
-        let Some(next) = &self.next else { return "no proposal" };
+        match self.checked(g, owner, generation) {
+            Err(reason) => reason,
+            Ok(_) if owner.session.configured().is_err() => "capture or playback pending",
+            Ok(plan) => plan.qualification_hold(),
+        }
+    }
+
+    fn checked(&self, g: &Shared, owner: &Own, generation: Generation) -> Result<&Candidate, &str> {
+        let Some(next) = &self.next else { return Err("no proposal") };
         if !owner.session.can_request_stop() || !g.mho_raw.own || g.mho_raw.owner != super::retained::Owner::Ready {
-            return "owner unavailable";
+            return Err("owner unavailable");
         }
         if g.hold {
-            return "stopped";
+            return Err("stopped");
         }
         if generation != self.observe(g) || next.observed != generation {
-            return "superseded proposal";
+            return Err("superseded proposal");
         }
-        if g.mho_raw.inflight || g.mho_raw.page.is_some() || owner.session.configured().is_err() {
-            return "capture or playback pending";
+        if g.mho_raw.inflight || g.mho_raw.page.is_some() {
+            return Err("capture or playback pending");
         }
-        let plan = match &next.result {
-            Ok(plan) => plan,
-            Err(reason) => return reason,
-        };
+        let plan = next.result.as_ref().map_err(String::as_str)?;
         if plan.current != owner.scope() {
-            return "applied layout changed";
+            return Err("applied layout changed");
         }
         // A staged trigger or a changed termination can leave every Scope word unchanged.
-        if let Err(reason) = check_applied(owner) {
-            return reason;
-        }
+        check_applied(owner)?;
         if owner
             .session
             .check_layout(plan.channels, &owner.unit_limits, plan.desired.shape, plan.evaluated.plan.view)
             .is_err()
         {
-            return "layout no longer eligible";
+            return Err("layout no longer eligible");
         }
         let trial = generation.trial.filter(|t| t.0 == generation.stamp).map_or(0, |t| t.1);
         let asked = Asked { revision: generation.revision, trial, ..plan.asked };
         if asked.single_arm().is_some_and(|a| owner.single_done.is_some_and(|done| done.answers(&a))) {
-            return "Single already answered";
+            return Err("Single already answered");
         }
-        plan.qualification_hold()
+        Ok(plan)
     }
 }
 
@@ -292,6 +297,7 @@ impl Start {
             evaluated,
             asked,
             inputs,
+            books,
             conversion,
             counter_hold,
         })

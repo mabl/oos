@@ -1974,6 +1974,10 @@ mod tests {
         counted_gate: bool,
         running: bool,
         after_read: Option<Box<dyn FnOnce()>>,
+        after_gear: Option<Box<dyn FnOnce()>>,
+        invalid_clock: bool,
+        fail_gear: bool,
+        fail_dma: bool,
         /// the first reads that answer every sample at code 12000 (a level far below the trigger) instead of the ramp
         flat_reads: usize,
         /// the first lane's code at each frame index, instead of the ramp
@@ -2018,6 +2022,7 @@ mod tests {
             }
             self.log.push(('r', off, 0));
             match off {
+                0x3004 if !self.invalid_clock => 1 << 16 | 1,
                 0x221c..=0x2238 => self.snapshot[((off - 0x221c) / 4) as usize],
                 0x4034 => 1 << 13,
                 0x4080 => {
@@ -2046,6 +2051,8 @@ mod tests {
         }
     }
 
+    impl ff::SimulatedIo for Board {}
+
     impl ff::Io for Board {
         fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
             screen_afe(self.input_mask(), chip, reg)?;
@@ -2057,6 +2064,12 @@ mod tests {
             assert_ne!(self.input_mask() & (1 << chip), 0);
             self.gears.push(code);
             self.log.push(('g', code as u32, 0));
+            if let Some(after) = self.after_gear.take() {
+                after();
+            }
+            if self.fail_gear {
+                return Err("simulated gear failure".into());
+            }
             Ok(())
         }
         fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
@@ -2065,6 +2078,9 @@ mod tests {
             }
             self.reads.push(bytes);
             self.log.push(('c', bytes as u32, 0));
+            if self.fail_dma {
+                return Err("simulated transfer failure".into());
+            }
             if let Some(after) = self.after_read.take() {
                 after();
             }

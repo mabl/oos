@@ -6,6 +6,8 @@ use super::{ff, retained, Asked};
 use crate::board::{evaluate::Field, lock, CounterWant, Frame, Shared};
 use crate::model::{AcqMode, Coupling, TrigMode, TrigType};
 
+mod simulation;
+
 fn fixture() -> (Start, Own) {
     let mut o = native_record::owner(1);
     let mut scope = o.scope();
