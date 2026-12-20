@@ -416,25 +416,7 @@ impl Scpi {
             }
             if nodes.len() == 2 && (kw(last, "TYPe") || kw(last, "MODE")) {
                 if query {
-                    return Some(t(if kw(last, "MODE") {
-                        match ui.m.trig_type {
-                            TrigType::Edge => "EDGE",
-                            TrigType::Pulse => "PULS",
-                            TrigType::Slope => "SLOP",
-                            TrigType::Video => "VID",
-                            TrigType::Pattern => "PATT",
-                            TrigType::Duration => "DUR",
-                            TrigType::Timeout => "TIM",
-                            TrigType::Runt => "RUNT",
-                            TrigType::Window => "WIND",
-                            TrigType::Delay => "DEL",
-                            TrigType::SetupHold => "SET",
-                            TrigType::NthEdge => "NEDG",
-                            TrigType::Bus => "BUS",
-                        }
-                    } else {
-                        ui.m.trig_type.name()
-                    }));
+                    return Some(t(if kw(last, "MODE") { ui.m.trig_type.short_name() } else { ui.m.trig_type.name() }));
                 }
                 let name = arg.trim().to_ascii_uppercase();
                 let kind = match name.as_str() {

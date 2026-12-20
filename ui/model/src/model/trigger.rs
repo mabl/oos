@@ -249,6 +249,24 @@ pub fn bus_what_name(w: BusWhat) -> &'static str {
 }
 
 impl TrigType {
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Edge => "EDGE",
+            Self::Pulse => "PULS",
+            Self::Slope => "SLOP",
+            Self::Video => "VID",
+            Self::Pattern => "PATT",
+            Self::Duration => "DUR",
+            Self::Timeout => "TIM",
+            Self::Runt => "RUNT",
+            Self::Window => "WIND",
+            Self::Delay => "DEL",
+            Self::SetupHold => "SET",
+            Self::NthEdge => "NEDG",
+            Self::Bus => "BUS",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             TrigType::Edge => "Edge",
