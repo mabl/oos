@@ -49,6 +49,9 @@ impl Scpi {
                 }
                 ui.m = candidate;
             }
+            if known {
+                ui.wrote(crate::ui::requests::Field::key(k));
+            }
             if entered && single(&ui.m) {
                 ui.scpi_arm_operation();
                 ui.settings_changed_after_single();

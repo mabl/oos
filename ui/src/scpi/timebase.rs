@@ -8,6 +8,7 @@
 
 use super::{e, kw, nearest, num, parse_bool, parse_ch, t, Scpi};
 use crate::model::*;
+use crate::ui::requests::Field;
 use crate::ui::Ui;
 
 fn chan_token(c: usize) -> String {
@@ -28,10 +29,10 @@ impl Scpi {
                 }
                 return self.set_arg(ui, arg, num(arg), |ui, v| {
                     // as the knob: the expand point of :TIMebase:HREFerence:MODE keeps its place
-                    let old = ui.m.time_per_div();
-                    ui.m.tscale = nearest(&tscales(), v);
-                    ui.m.tfine = 1.0;
-                    ui.m.keep_expand_point(old);
+                    ui.edit_time(|m| {
+                        m.tscale = nearest(&tscales(), v);
+                        m.tfine = 1.0;
+                    });
                 });
             } else if kw(last, "OFFSet") || kw(last, "POSition") {
                 if query {
@@ -42,7 +43,10 @@ impl Scpi {
                     #[cfg(not(oos_board = "mho"))]
                     return t(&e(ui.m.delay as f64));
                 }
-                return self.set_arg(ui, arg, num(arg), |ui, v| ui.m.delay = v);
+                return self.set_arg(ui, arg, num(arg), |ui, v| {
+                    ui.m.delay = v;
+                    ui.wrote([Field::Delay]);
+                });
             }
         }
         if n.len() == 1 && kw(n0, "VERNier") {
@@ -53,6 +57,7 @@ impl Scpi {
                 ui.m.fine_t = on;
                 if !on {
                     ui.m.tfine = 1.0;
+                    ui.wrote([Field::FineTime]);
                 }
             });
         }

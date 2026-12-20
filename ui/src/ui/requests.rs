@@ -57,7 +57,6 @@ macro_rules! fields {
                 }
             }
 
-            #[cfg(test)]
             fn apply(&self, field: Field, m: &mut Model) {
                 match field {
                     $(Field::$id => if let Some(v) = self.$name { m.$name $(.$sub)? = v; },)*
@@ -125,7 +124,6 @@ impl Requests {
         }
     }
 
-    #[cfg(test)]
     fn requested(&self, m: &Model) -> Model {
         let mut old = m.clone();
         for field in Field::all() {
@@ -136,13 +134,54 @@ impl Requests {
 }
 
 impl Ui {
+    /// Evaluate a relative operation against the requests. Copy back only its outputs:
+    /// a time knob must never put a held channel mask into the effective model.
+    pub(crate) fn edit_fields(&mut self, fields: &[Field], change: impl FnOnce(&mut Model)) {
+        if self.record_mode() {
+            change(&mut self.m);
+            return;
+        }
+        let mut next = self.requested();
+        change(&mut next);
+        self.requests.edit(&next, fields.iter().copied());
+        for &field in fields {
+            self.requests.apply(field, &mut self.m);
+        }
+    }
+
+    pub(crate) fn set_vertical_scale(&mut self, c: usize, volts: f32) {
+        self.edit_scale(c, |m| {
+            let ch = &mut m.ch[c];
+            let old = ch.volts_per_div();
+            (ch.vscale, ch.vfine) = Self::vscale_for(volts / ch.probe, m.fine_v);
+            if m.v_expand_gnd && old > 0.0 {
+                ch.offset *= ch.volts_per_div() / old;
+            }
+        });
+    }
+
+    pub(crate) fn edit_scale(&mut self, c: usize, change: impl FnOnce(&mut Model)) {
+        let fields = [Field::Scale(c), Field::Fine(c), Field::Offset(c)];
+        let end = if self.m.v_expand_gnd { 3 } else { 2 };
+        self.edit_fields(&fields[..end], change);
+    }
+
+    pub(crate) fn edit_time(&mut self, change: impl FnOnce(&mut Model)) {
+        let fields = [Field::Time, Field::FineTime, Field::Zoom, Field::Delay];
+        let end = if matches!(self.m.h_expand, HExpand::Center) { 3 } else { 4 };
+        self.edit_fields(&fields[..end], |m| {
+            let old = m.time_per_div();
+            change(m);
+            m.keep_expand_point(old);
+        });
+    }
+
     pub(crate) fn wrote(&mut self, fields: impl IntoIterator<Item = Field>) {
         if !self.record_mode() {
             self.requests.edit(&self.m, fields);
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn requested(&self) -> Model {
         if self.record_mode() {
             self.m.clone()
@@ -155,6 +194,41 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_edits_keep_the_unclamped_volts_and_the_legacy_answer() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        for c in 0..n_ch() {
+            let ch = format!(":CHAN{}", c + 1);
+            let line = format!("{ch}:SCAL 0.05;{ch}:OFFS 5;{ch}:OFFS?");
+            let reply = scpi.exec_line(&mut ui, &cv, &line);
+            let mut legacy = ui.m.clone();
+            legacy.ch[c].offset = 5.0;
+            legacy.clamp_offsets();
+            let limit = legacy.ch[c].offset;
+            assert_eq!(String::from_utf8(reply).unwrap().trim().parse::<f32>().unwrap(), limit);
+            assert_eq!(ui.requests.offset[c], Some(5.0));
+            let before = ui.requests.clone();
+            scpi.exec_line(&mut ui, &cv, &format!("{ch}:OFFS bad;:SYST:ERR?"));
+            assert_eq!(ui.requests, before);
+            scpi.exec_line(&mut ui, &cv, &format!("{ch}:OFFS {limit}"));
+            assert_eq!(ui.requests.offset[c], Some(limit));
+        }
+    }
+
+    #[test]
+    fn expand_uses_requested_volts_without_releasing_an_unrelated_hold() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        ui.m.v_expand_gnd = true;
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.05;:CHAN1:OFFS 5");
+        let old = ui.m.ch[0].volts_per_div();
+        ui.m.delay = 1.0;
+        ui.wrote([Field::Delay]);
+        ui.m.delay = 0.0;
+        scpi.exec_line(&mut ui, &cv, ":CHAN1:SCAL 0.1");
+        assert_eq!(ui.requests.offset[0], Some(5.0 * (ui.m.ch[0].volts_per_div() / old)));
+        assert_eq!(ui.m.delay, 0.0);
+    }
 
     #[test]
     fn setup_presence_follows_accepted_lines_and_recall_replaces_the_set() {

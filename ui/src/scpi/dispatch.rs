@@ -17,6 +17,7 @@ use super::ser;
 use super::{arg_item, arg_rest, block, e, kw, num, num64, parse_bool, parse_ch, parse_wave, suffix, t, Scpi};
 use crate::gfx::Canvas;
 use crate::model::*;
+use crate::ui::requests::Field;
 use crate::ui::Ui;
 
 /// The fourth field of `*IDN?` (ADR 0099): `oos-ui <version> build <build>` with the build of the running image
@@ -816,6 +817,7 @@ impl Scpi {
                 if !row.take(m, c, arg) {
                     return self.refused(arg);
                 }
+                ui.wrote(Field::key(&row.key_at(c)));
                 return Some(None);
             }
             let n1 = nodes[1];
@@ -848,23 +850,16 @@ impl Scpi {
             if nodes.len() != 2 {
                 return None;
             }
-            let expand_gnd = m.v_expand_gnd;
             let slow_deskew = m.time_per_div() > 10e-6;
-            let fine = m.fine_v;
             let ch = &mut m.ch[c];
             if kw(n1, "SCALe") {
                 if query {
                     return Some(t(&e(ch.volts_per_div() as f64)));
                 }
-                let old = ch.volts_per_div();
                 let Some(v) = num(arg).filter(|&v| v > 0.0) else {
                     return self.refused(arg);
                 };
-                let want = v / ch.probe;
-                (ch.vscale, ch.vfine) = Ui::vscale_for(want, fine);
-                if expand_gnd && old > 0.0 {
-                    ch.offset *= ch.volts_per_div() / old;
-                }
+                ui.set_vertical_scale(c, v);
             } else if kw(n1, "OFFSet") || kw(n1, "POSition") {
                 if query {
                     return Some(t(&e(ch.offset as f64)));
@@ -873,6 +868,7 @@ impl Scpi {
                     return self.refused(arg);
                 };
                 ch.offset = v;
+                ui.wrote([Field::Offset(c)]);
             } else if kw(n1, "COUPling") {
                 if query {
                     return Some(t(ch.coupling.name()));
@@ -884,12 +880,14 @@ impl Scpi {
                     #[cfg(oos_board = "mho")]
                     "DC50" => {
                         ch.coupling = Coupling::Dc;
-                        m.clamp_offsets();
+                        ui.wrote([Field::Coupling(c)]);
+                        ui.m.clamp_offsets();
                         ui.dc50_notice();
                         return Some(None);
                     }
                     _ => return self.refused(arg),
                 };
+                ui.wrote([Field::Coupling(c)]);
             } else if kw(n1, "PROBe") {
                 if query {
                     return Some(t(&e(ch.probe as f64)));
@@ -898,6 +896,7 @@ impl Scpi {
                     return self.refused(arg);
                 };
                 ch.probe = p;
+                ui.wrote([Field::Probe(c)]);
             } else if kw(n1, "BIAS") {
                 // The screen's zero correction, subtracted from the channel reading.
                 // The DHO programmer manual has no header for it.
@@ -927,7 +926,7 @@ impl Scpi {
             // the offset within what the scale can reach now, as the next frame would leave it: the result of a
             // line of commands does not depend on whether a frame ran between them, and a query answers the offset
             // in force
-            m.clamp_offsets();
+            ui.m.clamp_offsets();
             return Some(None);
         }
         self.trigger_acquire_cmd(m, &ui.src, nodes, query, arg)
