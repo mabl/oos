@@ -309,7 +309,7 @@ only carries the selected trigger level.
 The owner clears the counter 500 ms after configuration. The nominal gates for 3, 4 and 5 to 7 digits
 are 250 ms, 500 ms and 1 s. The owner polls once per gate plus 100 ms. A change of input, comparator,
 gate or Totalize selection starts a new count. STOP and Single withdraw readings and the owner
-deselects the analog source. RUN remains set in the counter. Whether counting stops is unverified. Check
+selects source code 0. RUN remains set in the counter. The effect on counting is unverified. Check
 [`COUNter:STATus?`](scpi.md#cursors-dvm-and-counter) before using a reading. No gate completion
 indicator is available, so the screen omits frequency statistics.
 

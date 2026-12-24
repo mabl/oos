@@ -48,12 +48,16 @@ impl Config {
     }
 
     pub fn stop(self) -> (u32, u32) {
-        // Source 0 deselects the analog input. RUN stays set; a halt of counting is unverified.
+        // Select source code 0. RUN stays set. The effect on counting is unverified.
         (CONTROL, self.source << 10 | RUN)
     }
 
-    /// A gated period needs two edges and a positive span. Reject impossible distances
-    /// before subtraction. Slow signals can instead supply a complete period across gates.
+    /// Interpret the pairs as the first edge's distance from the gate start, the last edge's
+    /// distance from the gate end, an edge count and a single period, and the top bit of the last
+    /// pair as a new period. These meanings are unverified on hardware. Under them a gated period
+    /// needs two edges and a positive span. Reject impossible distances before subtraction. Slow
+    /// signals can instead supply a complete period across gates. The 250 ps tick is the unit of
+    /// the result, not its resolution.
     pub fn period(self, snapshot: Snapshot) -> Option<f64> {
         let Snapshot([start, end, edges, single]) = snapshot;
         if self.events || single & FLAG == 0 {
@@ -91,7 +95,8 @@ pub fn snapshot(io: &mut impl Bus) -> Option<Snapshot> {
     (first == read()).then_some(first)
 }
 
-/// Only in Totalize: the live count can carry between the two bus reads.
+/// Only in Totalize: the live count can carry between the two bus reads. Not every bit of the
+/// 64-bit count is verified, in particular the upper bits.
 pub fn total(io: &mut impl Bus) -> Option<u64> {
     let high = io.rd(0x2240);
     let low = io.rd(0x223c);

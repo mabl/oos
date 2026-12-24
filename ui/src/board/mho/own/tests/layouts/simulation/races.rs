@@ -102,7 +102,7 @@ fn edit_during_arm_prevents_counter_and_read() {
 }
 
 #[test]
-fn edit_during_poll_deselects_counter_before_playback() {
+fn edit_during_poll_selects_counter_source_zero_before_playback() {
     supersede(false);
 }
 
