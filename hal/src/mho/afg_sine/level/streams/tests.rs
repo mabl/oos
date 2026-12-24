@@ -6,7 +6,7 @@ use crate::mho::afg_sine::{Sine, Tier};
 use Channel::*;
 use Kind::*;
 
-fn row(bounds: [f64; 2], results: [f64; 2]) -> Record {
+pub(super) fn row(bounds: [f64; 2], results: [f64; 2]) -> Record {
     let mut r = [0; 56];
     r[0] = 1;
     r[4] = 1;
@@ -18,14 +18,14 @@ fn row(bounds: [f64; 2], results: [f64; 2]) -> Record {
     r
 }
 
-fn stream(rows: &[Record]) -> Vec<u8> {
+pub(super) fn stream(rows: &[Record]) -> Vec<u8> {
     let mut bytes = (rows.len() as i32).to_le_bytes().to_vec();
     bytes.push(0x81);
     bytes.extend_from_slice(rows.as_flattened());
     bytes
 }
 
-fn fixture() -> [Record; 3] {
+pub(super) fn fixture() -> [Record; 3] {
     [row([100e6, 300e6], [100e6, 300e6]), row([0.0, 200e9], [1.0, f64::NAN]), row([f64::NAN; 2], [1.0, 0.0])]
 }
 
@@ -33,7 +33,7 @@ fn carrier(channel: Channel) -> Carrier {
     Sine { channel, frequency_uhz: 100_000_000_000, phase_mdeg: 0 }.carrier(Some(Tier::Mhz50)).unwrap()
 }
 
-fn inputs(channel: Channel, bytes: &[Vec<u8>; 3]) -> [Stream<'_>; 3] {
+pub(super) fn inputs(channel: Channel, bytes: &[Vec<u8>; 3]) -> [Stream<'_>; 3] {
     std::array::from_fn(|i| Stream { channel, kind: [Ac, Flatness, Offset][i], bytes: &bytes[i] })
 }
 
@@ -60,7 +60,7 @@ fn each_low_frequency_boundary_belongs_to_the_smaller_range() {
     }
 }
 
-fn off(zone_range: [Option<(u8, u8)>; 2]) -> Snapshot {
+pub(super) fn off(zone_range: [Option<(u8, u8)>; 2]) -> Snapshot {
     Snapshot { gate_low: [true; 2], relay_zero_low: [true; 2], iq_disabled: true, zone_range }
 }
 

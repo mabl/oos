@@ -86,7 +86,7 @@ fn step_splits_after_truncation_and_phase_leaves_the_period_alone() {
 }
 
 // Independent sine series about pi, with the angle rounded before range reduction.
-fn reference(i: usize) -> i16 {
+pub(super) fn reference(i: usize) -> i16 {
     let angle = (f64::from(f32::from_bits(0x40c9_0fdb)) * i as f64 / 16384.0) as f32;
     let x = std::f64::consts::PI - f64::from(angle);
     let mut term = x;

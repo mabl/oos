@@ -1861,6 +1861,46 @@ selection even at the same range number. Both gates and both output relay drives
 disabled. These are assumptions. The comparison cannot detect changes between snapshots. It excludes
 range changes, peer repair, other loads and nonzero offsets.
 
+**Synthetic transaction (host tests only, not yet verified on hardware).** The
+[transaction model](../../hal/src/mho/afg_sine/level/streams/transaction.rs) checks one attempt on
+either channel. It compares four observations: initial state, link status, a full period and the final
+words. Both outputs stay inhibited throughout. A missing, extra, late or cancelled step discards the
+whole result. The model requires a unique attempt number, continuous writer exclusion,
+an independently dated controller session with an idle wire and empty parser and queues, and unchanged
+clock and link generations. A reply cannot supply that session evidence. All these conditions are
+synthetic inputs. No method for establishing them on the board is assumed available.
+
+The link observation is a read of indirect address 0x038 in subclass 1 through the window control word
+0x20000. That word reads back the address (bits 11:2), the start bit 29 and the direction bit 31 (1 for
+a read). Bit 30 is taken to mean that the read completed. The model requires 0xe0000038 in bits 31:29 and
+11:0. Bit 30 can persist from an earlier read. The model therefore requires initial configuration, at least 60
+window clock cycles out of reset before the request and at least 10 after the request reached the window.
+These counts are model conditions, not measured margins. In the result, bits 0 and 16 must be set. They are
+interpreted as link sync and SYSREF capture, which is not confirmed on hardware. A clock change
+invalidates the link. A link restart invalidates both channels' shared state. For the two table paths
+(G1 mode 0, G2 mode 1) the shared mode word at 0x20018 and its retained copy must both hold the value 0x10000.
+
+Each channel's frequency, phase, amplitude and offset words must match its own request and calibration, the
+peer's in every observation. Each channel must also hold the words of a plain sine: carrier gain 0x7fff
+(0x130048, generator 2: 0x230048), modulation gain 0 (+0x4c from the same base 0x130000 or 0x230000) and
+0 in the noise (+0x6c), modulation (+0x70) and square (+0x7c) controls. Comparing the whole control words
+with 0 is a conservative choice of the model. It does not show that the hardware needs every other bit
+clear. Unchanged words alone are not enough: a link set-up before the first observation
+can already have cleared generator 2's amplitude word, and an interrupted set-up can leave the carrier
+gain at 0 and the modulation gain at 0x7fff. Both channels are therefore limited to the fixed range above.
+
+The model does not check the words at 0x20030 and 0x20034, or +0x40, +0x50, +0x54 and +0x78 from each
+base, or any other generator word. A wrong value there can pass. Bit 0 of 0x20030, 0x20034 or +0x78 may
+change the output even with the three controls at 0. This is not verified on hardware.
+
+The waveform memory reads back 0. A period is therefore the observer's record of the words requested, not
+a readback from the board. The other words are supplied by the observer too. The model does not establish that
+they can be read back. At zero phase both channels have the same period, so the samples cannot show
+which channel's table was recorded.
+
+A match checks only the supplied observations. It establishes neither table delivery nor playback,
+contact position or electrical isolation. The model has no enable step.
+
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, a multiplier of the full scale: the unit's
   AC calibration coefficient for the amplitude, offset and frequency (`cal_ac_chan*.hex`), times its low- and
   high-frequency flatness factors (`cal_lfflat_chan*.hex`, `cal_hfflat_chan*.hex`; noise takes none), capped at
