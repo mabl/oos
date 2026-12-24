@@ -648,14 +648,20 @@ pub fn view_for_lanes(h: &Horizontal, layout: LaneMode, processing: Processing) 
 /// The view of `h` in `layout` with `processing`, at the stock rate where `cells` admit it, else in Normal at
 /// 500 MSa/s (`explicit_rate`, `auto_record`).
 pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: RateCells) -> Result<View, String> {
-    let lanes = layout.lanes();
     if layout == LaneMode::Quad && processing != Processing::Normal {
         return Err("the four-lane configuration covers Normal acquisition only".into());
     }
-    let (s, requested) = (h.timebase_fs, h.depth);
-    if requested != AUTO_DEPTH && !layout.supported_depth(requested) {
-        return Err(format!("the depth {} points is not covered for this lane count", depth_text(requested)));
+    if h.depth != AUTO_DEPTH && !layout.supported_depth(h.depth) {
+        return Err(format!("the depth {} points is not covered for this lane count", depth_text(h.depth)));
     }
+    geometry(h, layout, processing, cells).map(View)
+}
+
+/// The counts of `view_at` once it has admitted the layout's mode and the depth selector, with every other limit
+/// checked here. Private, and not a `View`: only `view_at` makes one that a capture takes.
+fn geometry(h: &Horizontal, layout: LaneMode, processing: Processing, cells: RateCells) -> Result<ViewFields, String> {
+    let lanes = layout.lanes();
+    let (s, requested) = (h.timebase_fs, h.depth);
     if !timebase_on_grid(s) {
         return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
     }
@@ -756,7 +762,7 @@ pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: 
     if PerLanePoints(points).aggregate(lanes).framed_bytes().read_len(frames).is_none() {
         return Err(format!("{}: a capture's frames do not fit one read", what()));
     }
-    Ok(View(ViewFields {
+    Ok(ViewFields {
         h: *h,
         processing,
         depth: d,
@@ -772,7 +778,7 @@ pub fn view_at(h: &Horizontal, layout: LaneMode, processing: Processing, cells: 
         q,
         cap,
         run_frames: frames,
-    }))
+    })
 }
 
 #[cfg(test)]
