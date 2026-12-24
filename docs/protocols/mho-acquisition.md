@@ -1548,7 +1548,7 @@ These observations cover MHO954, MHO98 and MHO934 units, including MHO934 and MH
 
   | register | changes with | observed behavior |
   |---|---|---|
-  | 0x07 | coupling, scale, 50 ohm | Bit 15 selects DC when set and AC when clear. Bit 14 is set from 1 to 50 mV/div. Bit 13 selects 50 ohm. |
+  | 0x07 | coupling, scale, 50 ohm | Bit 15 selects DC when set and AC when clear. Bit 14 is set from 1 to 50 mV/div. Bit 13 is set in the 50 ohm configuration. Which bit switches the termination is not established. |
   | 0x28 | offset, scale, bandwidth limit, 50 ohm | Offset DAC with a separate zero per channel and scale, near midscale at 0 V. |
   | 0x29 | scale, 50 ohm | Bits 9:8 select range 0 at 1 to 5 mV/div, 1 at 10 to 50 mV/div, 2 from 0.1 V/div and 3 at 50 ohm. Bits 7:6 vary with scale and bits 15:10 with unit and channel. |
   | 0x2a | scale, 50 ohm | Bits 15:12 depend on scale and can vary by channel and unit at 5 V/div. Bits 15:14 are set at 50 ohm. |
@@ -1650,7 +1650,9 @@ none of it.
   reads small blocks. OOS does not roll on the MHO900. The scan mode (ROLL off) was
   refused over the remote commands, so its words are not seen.
   The [host model](../../hal/src/mho/first_frame/tests/roll.rs) assumes analog Normal RUN at 1 M points and
-  50, 100 or 200 ms/div. Both snapshots must fit 12 bits. Only the output count (`0x11e8`) sizes the batch:
+  50, 100 or 200 ms/div. Both snapshots must fit 12 bits. That is the field width, not a fill level to expect:
+  the RT688 output FIFO is expected to hold at most 2049 units of eight bytes (unverified on hardware), and larger
+  counts in the host tests only check the decode. Only the output count (`0x11e8`) sizes the batch:
   each complete block takes 27 units of eight bytes. The display count (`0x11ec`) can differ. Each block has
   its own 16-byte prefix and 100 little-endian 16-bit words in point order across the wire lanes. The relative
   time model assigns one hundredth of a division to each block and puts zero one increment past the last point.

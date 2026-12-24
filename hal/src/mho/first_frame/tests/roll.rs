@@ -21,6 +21,7 @@ struct Plan {
 }
 
 // Keep failed reads distinct from zero. The display snapshot never contributes to the byte count.
+// The 12-bit limit checks the field width. It is not a fill level to expect.
 fn plan(
     shape: AcquisitionShape,
     processing: Processing,
@@ -90,6 +91,8 @@ fn both_snapshots_must_succeed_even_when_there_is_no_complete_block() {
         assert!(snapshot(Ok(0), bad).is_err());
         assert!(snapshot(Ok(27), bad).is_err());
     }
+    // 4095 checks the decode of the full 12-bit field in either count. The output FIFO is expected
+    // to hold at most 2049 units, which is unverified on hardware.
     for t in 0..27 {
         assert!(snapshot(Ok(t), Ok(4095)).unwrap().is_none());
     }

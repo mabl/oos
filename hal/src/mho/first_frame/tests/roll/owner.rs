@@ -182,6 +182,7 @@ fn a_missed_pulse_can_repeat_a_whole_batch_without_extending_the_previous_one() 
     let mut owner = Owner::running();
     let mut stream = &[0x35; 864][..];
     let mut latched = [0, 0];
+    // The display count 4095 checks the 12-bit decode. It is not a fill level to expect.
     for (pulse, expected) in [(Some([26, 4095]), 0), (Some([55, 1]), 1), (None, 2)] {
         // No indication of a missed pulse reaches the reader. Both banks keep their old words.
         if let Some(new) = pulse {
