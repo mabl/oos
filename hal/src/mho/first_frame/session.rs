@@ -170,6 +170,7 @@ impl Session {
             return Err("the horizontal position is not the start's 0".into());
         }
         let view = snapshot.shape.view(horizontal, Processing::Normal, snapshot.start_cells())?;
+        let view = view.full_batch(snapshot.shape.lane_mode())?;
         if view.rate == SINGLE_HIGH_RATE
             && (!start::stray::high_control(snapshot.fpga.adjust)
                 || snapshot.s1004 & spu::FILTER_FLAGS != spu::FILTER_FLAGS

@@ -97,19 +97,20 @@ fn horizontal(args: &[String]) -> Result<ff::Horizontal, String> {
             .ok_or("--depth takes the points 1000, 10000, 100000, 1000000, 10000000, 25000000, 50000000 or 100000000")?,
     };
     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-    ff::view(&h)?;
+    ff::view(&h)?.full_batch(ff::LaneMode::Single)?;
     Ok(h)
 }
 
 /// The start's view of `h` with the inputs of `shape`, its record within the unit's memory limit for the layout's wire
-/// lanes (`AcquisitionShape::depth_ceiling` of `limits`): `--check` and the start refuse a deeper one before the lock.
+/// lanes (`AcquisitionShape::depth_ceiling` of `limits`): `--check` and the start refuse a deeper one, and a shortened
+/// batch (`View::short_batch`), before the lock.
 fn start_view(
     shape: ff::AcquisitionShape,
     h: &ff::Horizontal,
     limits: &oos_hal::model::Limits,
     cells: ff::RateCells,
 ) -> Result<ff::View, String> {
-    shape.view_within(h, ff::Processing::Normal, cells, shape.depth_ceiling(limits))
+    shape.view_within(h, ff::Processing::Normal, cells, shape.depth_ceiling(limits))?.full_batch(shape.lane_mode())
 }
 
 /// The start's rate cells (`RateCells::when`, as the screen and the owner take them) and the Stray table they need:
@@ -944,6 +945,23 @@ mod tests {
         assert_eq!(start_cells(one, &high, Mode::Plan, unread).0, ff::RateCells::HIGH);
         assert_eq!(start_cells(pair, &high, Mode::Start, unread).0, ff::RateCells::STANDARD);
         assert_eq!(start_cells(one, &ff::FIRST_HORIZONTAL, Mode::Start, unread).0, ff::RateCells::STANDARD);
+    }
+
+    // Break it catches: a start at a shortened batch, which is not yet verified on hardware.
+    #[test]
+    fn the_start_refuses_a_shortened_batch_on_every_layout() {
+        let limits = oos_hal::model::Limits::standard();
+        for mask in [1, 3, 7, 15] {
+            let shape = ff::AcquisitionShape::from_mask(mask, ff::AnalogChannel::Ch1).unwrap();
+            for cells in [ff::RateCells::STANDARD, ff::RateCells::HIGH] {
+                let at = |ns: i64| {
+                    let h = ff::Horizontal { timebase_fs: ns * 1_000_000, depth: 1000, delay_fs: 0 };
+                    start_view(shape, &h, &limits, cells)
+                };
+                assert!(at(50).unwrap_err().contains("frames do not fit one read"), "{mask}");
+                assert!(at(1).is_err() && at(100).is_ok(), "{mask}");
+            }
+        }
     }
 
     // Break it catches: `--check` or the start taking a record above a lowered memory limit (an explicit depth, the

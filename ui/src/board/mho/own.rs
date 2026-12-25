@@ -356,7 +356,8 @@ fn cells_of(stray_ready: bool, w: &Wanted) -> ff::RateCells {
 }
 
 /// The horizontal setting `w` asks for, with the position in whole sample periods of its view with `cells` (the
-/// screen's binary32 seconds are not exact), which `view` covers.
+/// screen's binary32 seconds are not exact), which `view` covers. A shortened batch (`View::short_batch`) is refused
+/// here too, whatever the screen published.
 fn requested_horizontal(
     shape: ff::AcquisitionShape,
     w: &Wanted,
@@ -365,7 +366,7 @@ fn requested_horizontal(
     let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
     let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-    let dt = shape.view(&h, w.processing, cells)?.dt;
+    let dt = shape.view(&h, w.processing, cells)?.full_batch(shape.lane_mode())?.dt;
     let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
     shape.view(&h, w.processing, cells)?;
     Ok(h)

@@ -145,6 +145,7 @@ impl Start {
             let normal = |depth| {
                 let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
                 let v = shape.view(&h, ff::Processing::Normal, cells).ok()?;
+                let v = Some(v).filter(|v| !v.short_batch(lanes))?;
                 let direct = r.direct && i == r.time && depth == r.depth;
                 (v.depth <= bound && (direct || v.rate <= ff::RATE_MAX)).then_some(v)
             };

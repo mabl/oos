@@ -130,7 +130,10 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
                     let held = own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
                     let case = format!("{mask:#06b} CH{} {s} fs {d} ready {stray_ready}: {held:?}", source + 1);
                     let h = ff::Horizontal { timebase_fs: s, depth: d as u32, delay_fs: 0 };
-                    let covered = |cells| shape.view(&h, ff::Processing::Normal, cells).is_ok();
+                    let covered = |cells| {
+                        let v = shape.view(&h, ff::Processing::Normal, cells);
+                        v.is_ok_and(|v| !v.short_batch(shape.lane_mode()))
+                    };
                     let cells = ff::RateCells::when(stray_ready, true, ff::Processing::Normal);
                     let fast = d <= 1000 && s <= 50_000_000;
                     let slow = s >= 50_000_000_000_000;

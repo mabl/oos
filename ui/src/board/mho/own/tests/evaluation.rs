@@ -98,6 +98,9 @@ fn oracle(r: Settings, ctx: Snapshot<'_>) -> (usize, ff::View) {
             let first = depths.iter().find_map(|&depth| {
                 let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
                 let n = ff::view_at(&h, lanes, ff::Processing::Normal, cells).ok()?;
+                if n.depth == 1000 && timebase_fs <= 50_000_000 {
+                    return None;
+                }
                 if n.rate > 500_000_000 {
                     let original = (r.mode, r.trigger, r.source, r.time, r.depth);
                     let eligible = (AcqMode::Normal, TrigType::Edge, Some(ctx.start.trigger().index()), i, depth);

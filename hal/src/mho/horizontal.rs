@@ -20,8 +20,9 @@
 //! interpolation; Peak, High res and Average keep the windows of a whole number of samples per pixel over the screen),
 //! and the smallest exact compression divisor leaving at most 1000 points per pixel,
 //! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
-//! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. With 10k points
-//! that is 1 µs/div to 20 ms/div on one lane and from 2 µs/div on grouped inputs.
+//! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. In Normal
+//! every supported depth covers 1 ns/div to 20 ms/div; 1k from 50 ns/div down needs a shortened batch
+//! (`View::short_batch`), not yet verified on hardware: the start, the screen and the owner refuse it.
 
 use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 
@@ -609,6 +610,21 @@ impl View {
         i64::from(self.depth / 2) * self.dt - self.dt
     }
 
+    /// Whether the capture holds fewer frames than `run_frames` gives, so that they fit one read: Normal at 1k from
+    /// 50 ns/div down. Not yet verified on hardware; a caller admits such a view only where it is switched on.
+    pub fn short_batch(&self, layout: LaneMode) -> bool {
+        run_frames(self.dt, self.h.timebase_fs, self.depth, layout.lanes(), self.cap) > self.run_frames
+    }
+
+    /// This view, refused where its batch is shortened (`short_batch`).
+    pub fn full_batch(self, layout: LaneMode) -> Result<Self, String> {
+        if self.short_batch(layout) {
+            let (s, d) = (timebase_text(self.h.timebase_fs), depth_text(self.depth));
+            return Err(format!("{s} at {d} points: a capture's frames do not fit one read"));
+        }
+        Ok(self)
+    }
+
     /// Nominal interval of the transferred points; there is no interpolation or output-count rounding here.
     pub fn transfer_dt(&self) -> i64 {
         self.dt * i64::from(self.compression)
@@ -735,7 +751,17 @@ fn geometry(h: &Horizontal, layout: LaneMode, processing: Processing, cells: Rat
         allocation(d, lanes)
     };
     let cap = frame_cap(q);
-    let frames = run_frames(dt, s, d, lanes, cap);
+    let mut frames = run_frames(dt, s, d, lanes, cap);
+    // At the 1k floor the screen limit counts only visible samples, but each frame transfers
+    // the whole record. Limit the arm before sizing the quad window: one point per pixel is
+    // already the minimum. The allocation and second bank's base stay unchanged.
+    if processing == Processing::Normal && d == AUTO_POINTS_MIN && pixel_points == 1 {
+        let fit = READ_MAX / frame_bytes(d, lanes);
+        if fit == 0 {
+            return Err(format!("{}: a frame does not fit one read", what()));
+        }
+        frames = frames.min(fit as u32);
+    }
     // Four lanes can exceed the atomic DMA read limit at the ordinary
     // density. Select an exact divisor against the aggregate byte budget;
     // the record depth and window coordinates remain in native points.
@@ -947,7 +973,7 @@ mod tests {
         }
         // never fewer than 1000 points: 1k at the rate an explicit 1k gets (2 GSa/s is not admitted: 500 MSa/s)
         assert_eq!(auto(100 * US / 1000, LaneMode::Single, RateCells::STANDARD), (1000, 500_000_000));
-        assert!(view(&h(50 * US / 1000, AUTO_DEPTH, 0)).is_err(), "held as 1k is, its frames beyond one read");
+        assert_eq!(auto(50 * US / 1000, LaneMode::Single, RateCells::HIGH), (1000, RATE_MAX));
         assert_eq!(auto_depth(200 * US / 1000, LaneMode::Pair, RateCells::STANDARD), 1000);
         assert_eq!(auto_depth(500 * US, LaneMode::Single, RateCells::HIGH), 625_000);
         assert_eq!(
@@ -1075,7 +1101,6 @@ mod tests {
     #[test]
     fn what_is_not_covered_is_refused() {
         for (bad, why) in [
-            (h(50 * US / 1000, 1000, 0), "50 ns/div at 1k points: a capture's frames do not fit one read"),
             (h(200 * US, 5_000_000, 0), "the depth 5M points"),
             (h(300 * US, 10_000, 0), "300 us/div is not a time base of the 1-2-5 grid"),
             (h(0, 10_000, 0), "not a time base"),
@@ -1184,11 +1209,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_fast_normal_records_at_the_floor_need_shorter_batches() {
+        for (layout, frames, bytes) in
+            [(LaneMode::Single, 2080, 2016), (LaneMode::Pair, 1044, 4016), (LaneMode::Quad, 523, 8016)]
+        {
+            assert!(frames * bytes <= 4_194_304 && (frames + 1) * bytes > 4_194_304);
+            for ns in [1, 2, 5, 10, 20, 50] {
+                for d in [AUTO_DEPTH, 1000] {
+                    let request = h(ns * US / 1000, d, 0);
+                    for cells in [RateCells::STANDARD, RateCells::HIGH] {
+                        let v = view_at(&request, layout, Processing::Normal, cells).unwrap();
+                        assert_eq!((v.h.depth, v.depth, v.points, v.rate), (d, 1000, 1000, RATE_MAX));
+                        assert_eq!((v.memory_start, v.memory_length, v.compression), (0, 1000, 1));
+                        assert_eq!((v.pre, v.post, v.delay_limit()), (500, 500, 998_000_000));
+                        assert_eq!(v.run_frames, frames, "{layout:?} {ns} ns/div");
+                        assert!(v.short_batch(layout));
+                        assert!(v.full_batch(layout).unwrap_err().contains("frames do not fit one read"));
+                        for mode in [Processing::Peak, Processing::Average(2), Processing::HighRes(HighRes::Six)] {
+                            assert!(view_at(&request, layout, mode, cells).is_err());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Break it catches: a rate other than the stock rate where the cells admit it (every view covered before would
     // change), other than 500 MSa/s where they do not, 1 GSa/s by fallback; a record shorter than the screen, a window
-    // that does not cover it or is not centred; a setting held that an admitted rate covers (the time bases held are
-    // 1k from 50 ns/div down, the frames of a capture beyond one read, and 50 ms/div up, the record and AUTO's timeout
-    // beyond the capture's limit); a layout, a depth or the cells left out.
+    // that does not cover it or is not centred; a setting held below 50 ms/div; a layout, depth or cell left out.
     #[test]
     fn a_rate_above_those_admitted_takes_500_msas_and_the_record_covers_the_screen() {
         let ms = 1000 * US;
@@ -1199,9 +1248,12 @@ mod tests {
                 {
                     for s in timebase_grid() {
                         let v = view_at(&h(s, d, 0), layout, Processing::Normal, cells);
-                        let held = (d <= 1000 && s <= 50 * US / 1000) || s >= 50 * ms;
+                        let held = s >= 50 * ms;
                         assert_eq!(v.is_err(), held, "{} {} {layout:?} {cells:?}: {v:?}", timebase_text(s), d);
                         let Ok(v) = v else { continue };
+                        let short = d <= 1000 && s <= 50 * US / 1000;
+                        assert_eq!(v.short_batch(layout), short, "{} {d} {layout:?}", timebase_text(s));
+                        assert_eq!(v.full_batch(layout).is_err(), short);
                         // every transfer is what the read takes: its transmit count is its points
                         assert_eq!(tx8(v.points), v.points, "{s} {d} {layout:?} {cells:?}");
                         let d = v.depth;
@@ -1259,13 +1311,9 @@ mod tests {
     fn every_covered_setting_fits_the_read_the_bank_and_the_capture_limit() {
         let ms = 1000 * US;
         let covered = |d: u32| -> Vec<i64> { timebase_grid().filter(|&s| view(&h(s, d, 0)).is_ok()).collect() };
-        // the whole grid to 20 ms/div, 1k from 100 ns/div (the frames of a capture fit one read)
-        let to = |first: i64| -> Vec<i64> { timebase_grid().filter(|&s| s >= first && s <= 20 * ms).collect() };
-        assert_eq!(covered(1000), to(100_000_000));
-        for d in [10_000, 100_000, 1_000_000] {
-            assert_eq!(covered(d), to(1_000_000), "{d}");
-        }
+        let expected: Vec<_> = timebase_grid().filter(|&s| s <= 20 * ms).collect();
         for d in [1000, 10_000, 100_000, 1_000_000] {
+            assert_eq!(covered(d), expected, "{d}");
             for s in covered(d) {
                 let v = view(&h(s, d, 0)).unwrap();
                 let bytes = v.run_frames as usize * frame_bytes(v.points, LANES);

@@ -22,7 +22,7 @@ use super::adc_start::{Fpga, Shadows, UNITS};
 use super::first_frame::{
     check_settings, depth_of_text, depth_text, rate_of_text, rate_text, timebase_of_text, timebase_text,
     AcquisitionShape, Band, Coupling, Gear, Horizontal, OffsetDac, Processing, RateCells, Scope, Settings,
-    SingleChannel, Sweep, Vertical, OFFSET_DAC,
+    SingleChannel, Sweep, Vertical, View, OFFSET_DAC,
 };
 use std::path::Path;
 
@@ -128,14 +128,19 @@ pub fn serial_of(line: &str) -> Option<u64> {
     let h = Horizontal { timebase_fs: timebase_of_text(tb)?, depth: depth_of_text(depth)?, delay_fs: 0 };
     let rated = [RateCells::STANDARD, RateCells::HIGH]
         .into_iter()
-        .any(|cells| shape.view(&h, Processing::Normal, cells).is_ok_and(|v| v.rate == rate));
+        .any(|cells| start_view(shape, &h, cells).is_ok_and(|v| v.rate == rate));
     (super::first_frame::on_grid(nv) && rated && line == result_line_for(n, nv, &h, shape, rate)).then_some(n)
 }
 
 /// Whether a start covers `h` in `shape`, with or without the 1 GSa/s cell (which the start took is the snapshot's,
 /// `Session::accept_handover`).
 fn covered(shape: AcquisitionShape, h: &Horizontal) -> bool {
-    [RateCells::STANDARD, RateCells::HIGH].into_iter().any(|cells| shape.view(h, Processing::Normal, cells).is_ok())
+    [RateCells::STANDARD, RateCells::HIGH].into_iter().any(|cells| start_view(shape, h, cells).is_ok())
+}
+
+/// A start's view: Normal with a full batch (`View::full_batch`).
+fn start_view(shape: AcquisitionShape, h: &Horizontal, cells: RateCells) -> Result<View, String> {
+    shape.view(h, Processing::Normal, cells)?.full_batch(shape.lane_mode())
 }
 
 /// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
