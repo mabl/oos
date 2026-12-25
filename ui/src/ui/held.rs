@@ -453,10 +453,14 @@ mod tests {
     #[cfg(oos_board = "mho")]
     #[test]
     fn time_detail_names_the_unit_limit_that_excludes_the_fitting_record() {
-        use crate::board::mho::test_own_memory;
+        use crate::board::mho::{test_fast_1k, test_own_memory};
         let (mut ui, _, mut scpi, cv) = crate::ui::mho_band_tests::screen(0);
         test_own_memory(Some([1000; 3]));
+        test_fast_1k(true);
         q(&mut scpi, &mut ui, &cv, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8");
+        assert!(!ui.held_item(Item::HScale));
+        test_fast_1k(false);
+        ui.step(0.02);
         let reason = ui.holds.row(Item::HScale).unwrap().reason.clone();
         test_own_memory(None);
         ui.step(0.02);

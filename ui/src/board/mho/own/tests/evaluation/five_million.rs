@@ -52,6 +52,7 @@ fn a_five_million_limit_does_not_add_a_selector_or_change_calibration() {
                     memory: ceiling.points().into(),
                     seeded: true,
                     stray,
+                    fast_1k: false,
                     limits: books.each_ref().map(Option::as_ref),
                 };
                 let mut r = initial(source);
@@ -96,6 +97,7 @@ fn a_ready_single_input_skips_a_high_rate_substitute() {
             memory: 10_000_000,
             seeded: true,
             stray: true,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         let r = Settings { time: step(1e-3), depth: 10_000_000, ..initial(source) };
@@ -119,6 +121,7 @@ fn held_peak_skips_the_high_rate_record_at_the_full_ceiling() {
             memory: 100_000_000,
             seeded: true,
             stray: true,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         let r = Settings { mode: AcqMode::Peak, time: step(1e-3), depth: 10_000_000, ..initial(source) };

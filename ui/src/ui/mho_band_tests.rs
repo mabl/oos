@@ -597,6 +597,31 @@ fn time_priority_knob_walks_the_request_and_explicit_replacements_keep_single() 
 }
 
 #[test]
+fn fast_1k_knob_steps_and_an_explicit_write_keep_single() {
+    use crate::board::mho::test_own_memory;
+    let (mut ui, _, mut scpi, cv) = screen(0);
+    crate::board::mho::test_fast_1k(true);
+    test_own_memory(Some([1_000; 3]));
+    ui.m.fine_t = false;
+    scpi.exec_line(&mut ui, &cv, ":TIM:SCAL 1e-7;:ACQ:MDEP 1K");
+    crate::cmd::run(&mut ui, "knob hscale 1");
+    assert_eq!(ui.shown_rate_depth(), (500e6, 1_000));
+    scpi.exec_line(&mut ui, &cv, ":SINGLE");
+    ui.step(0.02);
+    let shot = ui.scpi_operations();
+    for command in [":ACQ:MDEP 10K", ":TIM:SCAL 5e-8", ":ACQ:MDEP 1K"] {
+        scpi.exec_line(&mut ui, &cv, command);
+        ui.step(0.02);
+        assert_eq!(shot.state(&ui), OperationState::Pending, "{command}");
+    }
+    crate::cmd::run(&mut ui, "knob hscale 1");
+    ui.step(0.02);
+    assert_eq!((tscales()[ui.m.tscale], mdepths()[ui.m.mdepth].1), (20e-9, 1_000));
+    assert_eq!(shot.state(&ui), OperationState::Cancelled);
+    test_own_memory(None);
+}
+
+#[test]
 fn rate_permission_change_without_an_edit_rearms_single_and_clears_statistics() {
     let (mut ui, shared, mut scpi, cv) = screen(0);
     crate::board::mho::test_stray_ready(false);

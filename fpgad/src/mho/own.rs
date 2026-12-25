@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(start_cells(one, &ff::FIRST_HORIZONTAL, Mode::Start, unread).0, ff::RateCells::STANDARD);
     }
 
-    // Break it catches: a start at a shortened batch, which is not yet verified on hardware.
+    // Break it catches: a start at a shortened batch, which the screen takes only where it is switched on.
     #[test]
     fn the_start_refuses_a_shortened_batch_on_every_layout() {
         let limits = oos_hal::model::Limits::standard();

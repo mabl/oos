@@ -134,6 +134,10 @@ Ask `:SYST:HELD?` for all differences. With only that holdoff limited, the answe
 `":TRIG:HOLD,5,0.99"`. In STOP this describes the next capture. The amber mark beside a
 setting stays visible after the notice expires. Focus the row to see why it is held.
 
+On the MHO900 in Normal, `:ACQ:MDEP AUTO;:TIM:SCAL 5e-8` runs with 10,000 points at 500 MSa/s, and
+`:SYST:HELD?` answers `":ACQ:MDEP,AUTO,10000"`. An [option](https://github.com/dekajoule/oos/blob/main/docs/mho.md#fast-1k-records)
+that keeps 1000 points there is off by default and not yet verified on hardware.
+
 **Channels** (`<n>` = 1 to 4):
 
 | Command | Values |

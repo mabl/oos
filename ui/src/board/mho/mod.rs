@@ -760,6 +760,28 @@ pub(crate) fn test_stray_ready(ready: bool) {
     TEST_STRAY_READY.set(ready);
 }
 
+/// Whether Normal takes 1k from 50 ns/div down in shortened batches (`View::short_batch`): `OOS_MHO_FAST_1K=1`
+/// (`own::FAST_1K`), off by default. The screen's holds, the preview and the owner judge a setting with it.
+pub(super) fn fast_1k() -> bool {
+    #[cfg(test)]
+    return TEST_FAST_1K.get();
+    #[cfg(all(not(test), target_os = "linux"))]
+    return own::FAST_1K.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(all(not(test), not(target_os = "linux")))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    // Whether this test thread has the shortened 1k batches switched on (`fast_1k`).
+    static TEST_FAST_1K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_fast_1k(on: bool) {
+    TEST_FAST_1K.set(on);
+}
+
 fn test_own_hold_get() -> Option<(u32, usize)> {
     #[cfg(test)]
     return TEST_OWN_HOLD.get();
@@ -1024,7 +1046,7 @@ fn own_target_within(
     stray_ready: bool,
     ceiling: oos_hal::mho::first_frame::DepthCeiling,
 ) -> Vec<&'static str> {
-    resolve_capture(m, limits, selection::Start { shape, ready: stray_ready, ceiling })
+    resolve_capture(m, limits, selection::Start { shape, ready: stray_ready, ceiling, fast_1k: fast_1k() })
 }
 
 /// Consume the queued requests once. Publication reads this effective model;

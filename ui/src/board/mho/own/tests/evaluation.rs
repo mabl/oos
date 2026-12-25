@@ -98,7 +98,7 @@ fn oracle(r: Settings, ctx: Snapshot<'_>) -> (usize, ff::View) {
             let first = depths.iter().find_map(|&depth| {
                 let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
                 let n = ff::view_at(&h, lanes, ff::Processing::Normal, cells).ok()?;
-                if n.depth == 1000 && timebase_fs <= 50_000_000 {
+                if n.depth == 1000 && timebase_fs <= 50_000_000 && !ctx.fast_1k {
                     return None;
                 }
                 if n.rate > 500_000_000 {
@@ -294,6 +294,7 @@ fn only_direct_normal_edge_can_select_the_high_rate() {
         memory: 10_000,
         seeded: true,
         stray: true,
+        fast_1k: false,
         limits: books.each_ref().map(Option::as_ref),
     };
     let mut outcomes = Vec::new();
@@ -335,6 +336,7 @@ fn peak_auto_sizes_the_record_before_rate_admission() {
             memory: 10_000,
             seeded: true,
             stray,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         for depth in [10_000, 0] {
@@ -363,6 +365,7 @@ fn fractional_microvolt_limits_round_towards_zero() {
         memory: 100_000_000,
         seeded: true,
         stray: false,
+        fast_1k: false,
         limits: books.each_ref().map(Option::as_ref),
     };
     for sign in [1., -1.] {
@@ -426,6 +429,7 @@ fn snapshot_matches_owner_calibration() {
             memory: 100_000_000,
             seeded: true,
             stray: false,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         let mut r = initial(source);
@@ -466,6 +470,7 @@ fn all_layouts_match_the_ranked_grid_and_owner() {
             memory: 100_000_000,
             seeded: true,
             stray: false,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         for stray in [false, true] {
@@ -478,6 +483,8 @@ fn all_layouts_match_the_ranked_grid_and_owner() {
                 ctx.memory = memory;
                 o.unit_limits.max_mem = [memory; 3];
                 for n in 0..12 {
+                    ctx.fast_1k = n / 4 % 2 == 1;
+                    mho::test_fast_1k(ctx.fast_1k);
                     let mut r = initial(source);
                     r.source = match n {
                         0 => None,
@@ -685,6 +692,7 @@ fn the_comparator_endpoints_round_inward_on_both_slopes() {
         memory: 100_000_000,
         seeded: true,
         stray: false,
+        fast_1k: false,
         limits: books.each_ref().map(Option::as_ref),
     };
     let mut r = initial(0);
@@ -713,6 +721,7 @@ fn endpoints_gaps_and_release_use_the_final_gain_and_record() {
         memory: 100_000_000,
         seeded: true,
         stray: false,
+        fast_1k: false,
         limits: books.each_ref().map(Option::as_ref),
     };
     let mut r = initial(0);
@@ -809,7 +818,18 @@ fn time_wins_without_turning_a_substitution_into_a_high_rate_request() {
             let high = stray && start.lanes() == 1;
             for memory in [1000, 9999, 10_000, 10_001, 100_000_000] {
                 o.unit_limits.max_mem = [memory; 3];
-                let ctx = Snapshot { start, memory, seeded: true, stray, limits: books.each_ref().map(Option::as_ref) };
+                let limits = books.each_ref().map(Option::as_ref);
+                let ctx = Snapshot { start, memory, seeded: true, stray, fast_1k: true, limits };
+                mho::test_fast_1k(true);
+                for (depth, t) in [0, 1000].into_iter().flat_map(|d| [1e-9, 50e-9].map(|t| (d, t))) {
+                    let r = Settings { time: step(t), depth, ..initial(source) };
+                    let got = checked(r, &ctx);
+                    verify(&o, ctx, r, &got);
+                    assert_eq!((got.effective.time, got.effective.depth), (r.time, depth), "{mask} {memory} {stray}");
+                    assert_eq!((got.plan.view.depth, got.plan.view.rate), (1000, ff::RATE_MAX));
+                }
+                mho::test_fast_1k(false);
+                let ctx = Snapshot { fast_1k: false, ..ctx };
                 for depth in [0, 1000] {
                     let r = Settings { time: step(50e-9), depth, ..initial(source) };
                     let got = checked(r, &ctx);
@@ -853,6 +873,7 @@ fn display_values_with_the_same_gain_sample_and_timer_share_a_plan() {
         memory: 100_000_000,
         seeded: true,
         stray: false,
+        fast_1k: false,
         limits: books.each_ref().map(Option::as_ref),
     };
     let mut r = initial(0);
@@ -928,6 +949,7 @@ fn legacy_commands_have_exactly_the_recorded_losses() {
             memory: 100_000_000,
             seeded: true,
             stray: false,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         let n = source + 1;
@@ -1015,6 +1037,7 @@ fn legacy_depth_and_mode_witnesses_are_still_distinct() {
                 memory: 100_000_000,
                 seeded: true,
                 stray: false,
+                fast_1k: false,
                 limits: books.each_ref().map(Option::as_ref),
             };
             // Switching away from the fixture input can restore a level
@@ -1058,6 +1081,7 @@ fn a_snapshot_change_alone_releases_the_limit_or_refuses_the_plan() {
             memory: 100_000_000,
             seeded: false,
             stray: false,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         assert!(evaluate(&r, &ctx).is_err());
@@ -1109,6 +1133,7 @@ fn average_uses_only_the_final_mode_and_drops_a_failed_candidates_cuts() {
             memory: 100_000_000,
             seeded: true,
             stray: false,
+            fast_1k: false,
             limits: books.each_ref().map(Option::as_ref),
         };
         let mut r = initial(source);

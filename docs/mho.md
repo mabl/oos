@@ -488,7 +488,15 @@ At 100 ns/div the requested 1k returns at 500 MSa/s, or 1 GSa/s on one input wit
 and Edge on that input. Writing 10k while the screen shows 10k replaces the 1k request.
 These [bench expectations](../ui/src/board/mho/own/tests/remote_holds.rs) are host-tested only.
 
-With room for only 1k, 50 ns/div moves to 100 ns/div at 500 MSa/s. If that would select
+<a id="fast-1k-records"></a>
+**Fast 1k records are off by default and not yet verified on hardware.** With `OOS_MHO_FAST_1K=1` in the
+environment of `oos-ui`, Normal keeps 1k and Auto from 1 to 50 ns/div at 500 MSa/s, also with room for only 1k,
+and limits the frames of each read. The line above then returns `5.000000E-08;1.000000E+03;5.000000E+08`. The
+record spans 2 us there, so the position range shrinks from ±9.998 us with 10k to ±998 ns. A position beyond it
+is held and returns with 10k or at a slower time base. The own start refuses these settings either way. `oos-ui`
+reads the variable once, at the hand-over.
+
+By default, with room for only 1k, 50 ns/div moves to 100 ns/div at 500 MSa/s. If that would select
 1 GSa/s by fallback, the screen takes 200 ns/div at 500 MSa/s. With one input, Stray ready
 and a 10k ceiling, a request for Average at 1 us/div and 10k falls back to Normal. The screen
 keeps 1 us/div and selects 1k at 50 MSa/s. For Peak with Auto depth at 2 us/div, the screen

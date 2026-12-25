@@ -257,6 +257,86 @@ fn time_priority_restores_the_selector_on_each_input_and_layout() {
 }
 
 #[test]
+fn fast_batches_keep_the_selector_on_each_input_and_layout() {
+    use crate::board::mho::{test_fast_1k, test_own_memory, test_stray_ready};
+    test_fast_1k(true);
+    for (mask, source) in layouts() {
+        for ready in [false, true] {
+            test_stray_ready(ready);
+            for (selector, held) in [("1K", ":ACQ:MDEP,1000,10000"), ("AUTO", ":ACQ:MDEP,AUTO,10000")] {
+                test_own_memory(None);
+                let out = HwShared::default();
+                let mut s = running(&out, mask, source, 200e-9, 10_000);
+                s.edit(":TRIG:EDGE:LEV 0");
+                let set = format!(":ACQ:MDEP {selector}");
+                let time = ":TIM:SCAL 5e-8";
+                let query = ":TIM:SCAL?;:ACQ:MDEP?;:ACQ:SRAT?;:SYST:HELD?";
+                let reply = "5.000000E-08;1.000000E+03;5.000000E+08;\"\"";
+                for (a, b) in [(time, &*set), (&*set, time)] {
+                    s.edit(":TIM:SCAL 2e-7;:ACQ:MDEP 10K");
+                    s.edit(a);
+                    assert_eq!(q(&mut s, &format!("{b};{query}")), reply);
+                    for memory in [None, Some([1_000; 3])] {
+                        test_own_memory(memory);
+                        s.ui.step(0.02);
+                        assert_eq!(q(&mut s, query), reply);
+                        let w = lock(&out).want.clone().unwrap();
+                        assert!(!w.high_rate);
+                        assert_eq!(w.depth.map(|d| d.1), (selector == "1K").then_some(1_000));
+                    }
+                    test_own_memory(None);
+                }
+                test_fast_1k(false);
+                let off = format!("5.000000E-08;1.000000E+04;5.000000E+08;\"{held}\"");
+                assert_eq!(q(&mut s, &format!("{time};{query}")), off);
+                test_fast_1k(true);
+            }
+        }
+    }
+}
+
+// The 1k record spans 2 us: a position the 10k record holds is limited to it, and returns with a longer record.
+#[test]
+fn a_fast_batch_limits_the_position_to_its_record_and_gives_it_back() {
+    crate::board::mho::test_stray_ready(false);
+    for (mask, source) in layouts() {
+        for sign in ["", "-"] {
+            let (asked, limit) = (format!("{sign}5.000000E-06"), format!("{sign}9.980000E-07"));
+            let query = ":TIM:OFFS?;:ACQ:MDEP?;:SYST:HELD?";
+            for on in [false, true] {
+                crate::board::mho::test_fast_1k(on);
+                for selector in ["1K", "AUTO"] {
+                    let depth = format!(":ACQ:MDEP {selector}");
+                    let offset = format!(":TIM:OFFS {sign}5e-6");
+                    for line in [format!("{depth};{offset}"), format!("{offset};{depth}")] {
+                        let out = HwShared::default();
+                        let mut s = running(&out, mask, source, 50e-9, 10_000);
+                        s.edit(":TRIG:EDGE:LEV 0");
+                        let reply = q(&mut s, &format!("{line};{query}"));
+                        s.ui.step(0.02);
+                        assert_eq!(q(&mut s, query), reply, "{mask:#06b} {line}");
+                        let got: Vec<_> = reply.split(';').collect();
+                        if on {
+                            assert_eq!(got[..2], [&limit, "1.000000E+03"], "{mask:#06b} {line}");
+                            assert_eq!(got[2], format!("\":TIM:OFFS,{sign}0.000005,{sign}0.000000998\""));
+                            let delay = lock(&out).want.as_ref().unwrap().delay;
+                            assert_eq!((delay * 1e9).round(), if sign.is_empty() { 998.0 } else { -998.0 });
+                        } else {
+                            assert_eq!(got[..2], [&asked, "1.000000E+04"], "{mask:#06b} {line}");
+                            assert!(!reply.contains("TIM:OFFS"), "{reply}");
+                        }
+                        let ten = format!("{asked};1.000000E+04;\"\"");
+                        assert_eq!(q(&mut s, &format!(":ACQ:MDEP 10K;{query}")), ten);
+                        let slow = q(&mut s, &format!("{depth};:TIM:SCAL 2e-6;{query}"));
+                        assert!(slow.starts_with(&asked) && slow.ends_with("\"\""), "{slow}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn time_priority_checks_peak_auto_before_testing_the_rate() {
     use crate::board::mho::test_own_memory;
     test_own_memory(Some([10_000; 3]));
@@ -776,23 +856,31 @@ fn held_depth(ready: bool) {
 fn rate_permission_when_stray_arrives_with_time_held() {
     for memory in [None, Some([1_000; 3])] {
         crate::board::mho::test_own_memory(memory);
-        held_time(memory.is_some());
+        for fast_1k in [false, true] {
+            crate::board::mho::test_fast_1k(fast_1k);
+            held_time(memory.is_some(), fast_1k);
+        }
     }
 }
 
-fn held_time(limited: bool) {
+fn held_time(limited: bool, fast_1k: bool) {
     use crate::board::mho::test_stray_ready;
     test_stray_ready(false);
     let out = HwShared::default();
     let mut s = running(&out, 1, 0, 200e-9, 1_000);
     s.edit(":TIM:SCAL 5e-8");
-    assert_eq!(tscales()[s.ui.m.tscale], if limited { 100e-9 } else { 50e-9 });
+    assert_eq!(tscales()[s.ui.m.tscale], if limited && !fast_1k { 100e-9 } else { 50e-9 });
     test_stray_ready(true);
     assert!(s.ui.own_preview().unwrap().rate <= ff::RATE_MAX as f64);
     s.ui.step(0.02);
     assert_eq!(tscales()[s.ui.requested().tscale], 50e-9);
     let record = (tscales()[s.ui.m.tscale], mdepths()[s.ui.m.mdepth].1);
-    assert_eq!(record, if limited { (200e-9, 1_000) } else { (50e-9, 10_000) });
+    let expected = match (fast_1k, limited) {
+        (true, _) => (50e-9, 1_000),
+        (false, true) => (200e-9, 1_000),
+        (false, false) => (50e-9, 10_000),
+    };
+    assert_eq!(record, expected);
     assert!(!s.ui.m.bw_held);
     s.edit(":TIM:SCAL 1e-7;:ACQ:MDEP 1K");
     assert!(s.ui.m.bw_held);
@@ -873,9 +961,10 @@ fn rate_permission_follows_the_requested_source_at_each_hand_over() {
 
 #[test]
 fn a_held_source_borrows_only_the_time_at_a_1k_ceiling() {
-    use crate::board::mho::{test_own_memory, test_stray_ready};
+    use crate::board::mho::{test_fast_1k, test_own_memory, test_stray_ready};
     test_own_memory(Some([1_000; 3]));
-    for source in 0..4 {
+    for (source, fast_1k) in (0..4).flat_map(|c| [(c, false), (c, true)]) {
+        test_fast_1k(fast_1k);
         let out = HwShared::default();
         let mut s = running(&out, 1 << source, source, 100e-9, 1_000);
         s.edit(&format!(":TRIG:EDGE:SOUR CHAN{}", (source + 1) % 4 + 1));
@@ -883,7 +972,12 @@ fn a_held_source_borrows_only_the_time_at_a_1k_ceiling() {
             test_stray_ready(ready);
             s.ui.step(0.02);
             assert_eq!(tscales()[s.ui.requested().tscale], 100e-9);
-            assert_eq!(tscales()[s.ui.m.tscale], if ready { 200e-9 } else { 100e-9 });
+            let near = if fast_1k { 50e-9 } else { 200e-9 };
+            assert_eq!(tscales()[s.ui.m.tscale], if ready { near } else { 100e-9 });
+            let row = if fast_1k { ":TIM:SCAL,0.0000001,0.00000005" } else { ":TIM:SCAL,0.0000001,0.0000002" };
+            let rows = q(&mut s, ":SYST:HELD?");
+            assert_eq!(rows.contains(row), ready, "{rows}");
+            assert_eq!(rows.contains(":TIM:SCAL"), ready, "{rows}");
             assert!(!s.ui.m.bw_held);
         }
         s.edit(&format!(":TRIG:EDGE:SOUR CHAN{}", source + 1));

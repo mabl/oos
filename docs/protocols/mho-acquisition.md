@@ -691,7 +691,8 @@ before the next step and after publication. These results still need a unit chec
 limit replaces the request. A relative adjustment starts from the request.
 
 From 2 us/div and 1k, `:TIM:MAIN:SCAL 2e-8;:ACQ:MDEP 10K`
-holds 1k to 10k at 20 ns/div and 500 MSa/s, then makes 10k explicit. Time base and depth can arrive in either
+holds 1k to 10k at 20 ns/div and 500 MSa/s, then makes 10k explicit. With [fast 1k records](../mho.md#fast-1k-records)
+switched on, the first setting keeps 1k. Time base and depth can arrive in either
 order: `:TIM:MAIN:SCAL 1e-6;:ACQ:MDEP 1K` and
 `:ACQ:MDEP 1K;:TIM:MAIN:SCAL 1e-6` both take 1 us/div at 1k and 50 MSa/s, as the stock system does, and from CH1+CH4
 at 10M and 5 ms/div `:TIM:MAIN:SCAL 0.0002` keeps 200 us/div at 500 MSa/s, where the stock system runs 2 GSa/s (on an
@@ -816,8 +817,14 @@ that covers the screen, wider than it where the stock rate leaves a fraction of 
 in Peak, High res and Average a whole number of samples per pixel over the screen; the record's span and AUTO's timeout
 within half the 2 s a capture may wait (so 20 ms/div at most; the Roll and Scan modes start at 50 and 200 ms/div);
 one read of the stream (4 MiB) for a capture's frames; the position within `trunc(D/2) * dt - dt` of the record centre.
-In Normal that is every depth from 1 ns/div to 20 ms/div, with 1k from 100 ns/div (1k from 50 ns/div down holds a
-capture's frames beyond one read); Auto likewise. Host-tested only, and new on the hardware until the unit check: the
+In Normal that is every depth from 1 ns/div to 20 ms/div, with 1k from 100 ns/div; Auto likewise. At 1k from
+50 ns/div down the ordinary frame count does not fit one read: the screen spans only part of the record, but each
+frame transfers all 1000 points per lane. The start always refuses these settings, and so do the screen and the
+owner by default. With `OOS_MHO_FAST_1K=1` (off by default, not yet verified on hardware) the screen and the owner
+take them, and the RUN count is limited before the arm to `floor(4194304 / (16 + 2000 * lanes))` frames, the 16-byte
+prefix of each frame included: 2080, 1044 or 523 frames on one, two or four wire lanes. The bank size, and with it
+the second bank's base, stays the same. Single still arms one frame. Host-tested only,
+and new on the hardware until the unit check: the
 windows wider than the screen at the stock rate (1k at 500 ns/div, 10k at 5 us/div, 100k at 50 us/div, all at
 125 MSa/s; 1k at 1 us/div and 5 us/div have the plan of 2 us/div and 10 us/div, no new FPGA words) and the 500 MSa/s
 windows where the stock rate is higher (every depth from 1 ns/div to the time base where the stock rate falls to
@@ -840,7 +847,8 @@ back is the same request and keeps a pending Single and its `*OPC?` (the build's
 the requested time base first. Auto uses its prepared size, including the 1k floor. If the record does
 not fit, the screen tries both shorter and longer selectors within the lane and unit limits. It uses
 Normal coverage with the candidate mode's rate cells and picks the closest depth in points, smaller
-on a tie. At 50 ns/div, 1k and Auto both take 10k at 500 MSa/s where 10k fits. Only when no depth
+on a tie. At 50 ns/div, 1k and Auto both take 10k at 500 MSa/s where 10k fits; with `OOS_MHO_FAST_1K=1` (off by
+default, not yet verified on hardware) both keep 1k. Only when no depth
 fits does the screen move to the nearest covered time base by ratio, faster on a tie, and select
 depth there. A substitute cannot select 1 GSa/s. The screen keeps both requests for the next edit
 or change of limits. An explicit write replaces that request even if it matches the displayed value.
@@ -1249,7 +1257,8 @@ write cannot turn a rejected Average into a request for Normal. At 2 ms/div, 25M
 to Normal still takes 10M at 500 MSa/s. The screen checks substitutions with the owner's rate cells.
 Where that record would run at 1 GSa/s, it chooses the closest safe depth in points at the same time base,
 preferring the shorter record on a tie. With one input at 1 us/div, 10k becomes 1k at 50 MSa/s. If only
-1k fits in memory, 100 ns/div moves to 200 ns/div at 500 MSa/s.
+1k fits in memory, 100 ns/div moves to 200 ns/div at 500 MSa/s, or with `OOS_MHO_FAST_1K=1` (off by default, not
+yet verified on hardware) to 50 ns/div, the faster of two equally near steps.
 
 The published request authorizes 1 GSa/s only when the screen selects that rate. The preview and
 owner both check this permission and Stray readiness. A new Stray table cannot promote an earlier

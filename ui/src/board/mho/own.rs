@@ -61,6 +61,7 @@ mod overload;
 /// Whether this thread drives the board: the screen's settings are then held to what it covers (`Mho::hold_to`).
 pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static COUNTER: AtomicBool = AtomicBool::new(false);
+pub(super) static FAST_1K: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_READY: AtomicBool = AtomicBool::new(false);
 pub(super) static STRAY_UNCORRECTED: AtomicBool = AtomicBool::new(false);
 /// Published together only after a successful hand-over. The last setup flush can follow retirement.
@@ -357,7 +358,7 @@ fn cells_of(stray_ready: bool, w: &Wanted) -> ff::RateCells {
 
 /// The horizontal setting `w` asks for, with the position in whole sample periods of its view with `cells` (the
 /// screen's binary32 seconds are not exact), which `view` covers. A shortened batch (`View::short_batch`) is refused
-/// here too, whatever the screen published.
+/// here too unless it is switched on (`fast_1k`), whatever the screen published.
 fn requested_horizontal(
     shape: ff::AcquisitionShape,
     w: &Wanted,
@@ -366,7 +367,11 @@ fn requested_horizontal(
     let timebase_fs = w.timebase_fs.ok_or("the time base is not a step of the 1-2-5 grid")?;
     let depth = w.depth.unwrap_or(ff::AUTO_DEPTH);
     let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
-    let dt = shape.view(&h, w.processing, cells)?.full_batch(shape.lane_mode())?.dt;
+    let mut v = shape.view(&h, w.processing, cells)?;
+    if !super::fast_1k() {
+        v = v.full_batch(shape.lane_mode())?;
+    }
+    let dt = v.dt;
     let h = ff::Horizontal { delay_fs: super::whole_samples(w.delay_fs, dt), ..h };
     shape.view(&h, w.processing, cells)?;
     Ok(h)
@@ -1658,6 +1663,7 @@ fn run(out: &HwShared, take_lock: impl FnOnce() -> Result<oos_hal::mho::lock::Lo
     STRAY_UNCORRECTED.store(own.interleave_uncorrected(), Ordering::Relaxed);
     let observer = overload::Observer::start();
     let rt688 = counter::supported(&own.average_unit);
+    FAST_1K.store(std::env::var("OOS_MHO_FAST_1K").as_deref() == Ok("1"), Ordering::Release);
     COUNTER.store(rt688 && std::env::var("OOS_MHO_COUNTER").as_deref() == Ok("1"), Ordering::Release);
     if !ready(out) {
         observer.end();

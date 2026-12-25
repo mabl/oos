@@ -22,7 +22,8 @@
 //! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
 //! of the card-to-host stream (`READ_MAX`), and the trigger point within the record. In Normal
 //! every supported depth covers 1 ns/div to 20 ms/div; 1k from 50 ns/div down needs a shortened batch
-//! (`View::short_batch`), not yet verified on hardware: the start, the screen and the owner refuse it.
+//! (`View::short_batch`), not yet verified on hardware: the start refuses it, and the screen takes it only where
+//! switched on.
 
 use super::first_frame::{CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
 

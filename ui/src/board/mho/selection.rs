@@ -53,12 +53,15 @@ pub(crate) struct Start {
     pub shape: ff::AcquisitionShape,
     pub ceiling: ff::DepthCeiling,
     pub ready: bool,
+    /// Whether shortened 1k batches are switched on (`fast_1k`).
+    pub fast_1k: bool,
 }
 
 impl Start {
     pub fn current() -> Option<Self> {
         let (shape, _) = super::own_started()?;
-        Some(Self { shape, ceiling: super::own_ceiling(shape), ready: super::stray_ready() })
+        let (ceiling, ready) = (super::own_ceiling(shape), super::stray_ready());
+        Some(Self { shape, ceiling, ready, fast_1k: super::fast_1k() })
     }
 }
 

@@ -73,6 +73,8 @@ fn a_window_of_the_500_msas_fallback_draws_the_trigger_at_zero() {
     const US: i64 = 1_000_000_000;
     for (mask, source, shape) in layouts() {
         let cells = [
+            (US / 1000, 1000),
+            (US / 20, 1000),
             (200 * US, 10_000_000),
             (US, 10_000),
             (US / 5, 10_000),
@@ -87,6 +89,34 @@ fn a_window_of_the_500_msas_fallback_draws_the_trigger_at_zero() {
             assert_eq!(v.rate, ff::RATE_MAX, "{mask:#06b} {s} {d}");
             let (t, within) = drawn_crossing(&v, shape, source);
             assert!(t.abs() <= within * (1.0 + 1e-6), "{mask:#06b} CH{} {s} fs {d}: the edge at {t} s", source + 1);
+        }
+    }
+}
+
+// Break it catches: the owner taking a shortened batch because the screen published it.
+#[test]
+fn the_owner_refuses_a_published_fast_batch_while_they_are_off() {
+    use crate::board::mho::test_fast_1k;
+    for (mask, source, _) in layouts() {
+        for depth in [0, 1000] {
+            test_fast_1k(true);
+            let out = HwShared::default();
+            let _screen = super::remote_holds::running(&out, mask, source, 50e-9, depth);
+            let want = lock(&out).want.clone().unwrap();
+            assert_eq!((want.tdiv, want.depth.map(|d| d.1)), (f64::from(50e-9f32), (depth != 0).then_some(1000)));
+            let mut o = super::native_record::owner(mask);
+            let before = o.view;
+            let mut b = Board { mask: Some(mask), ready: 1, ..Default::default() };
+            test_fast_1k(false);
+            for _ in 0..2 {
+                assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "{mask:#06b} CH{}", source + 1);
+            }
+            assert_eq!(o.view, before);
+            assert!(writes(&b, 0x4014).is_empty() && writes(&b, 0x4018).is_empty() && b.reads.is_empty());
+            assert!(!writes(&b, 0x4004).iter().any(|v| v & ff::SCU_RUN != 0));
+            assert!(lock(&out).status.contains("frames do not fit one read"), "{}", lock(&out).status);
+            test_fast_1k(true);
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         }
     }
 }
@@ -108,7 +138,7 @@ fn gaps_take_the_nearest_time_base_by_ratio_and_the_faster_on_a_tie() {
 
 // Break it catches: the screen moving a time base that an admitted rate covers (stock's, or 500 MSa/s where stock's is
 // above those admitted), with or without the 1 GSa/s cell's Stray table, at any depth of the layout; a time base
-// kept that no view covers. At 50 ns/div and below, 10k replaces 1k and Auto's floor. Only the ends
+// kept that no view covers. At 50 ns/div and below, 10k replaces 1k and Auto's floor by default. Only the ends
 // outside 1 ns/div to 20 ms/div move. Every layout and input, Normal and an edge trigger.
 #[test]
 fn the_screen_keeps_every_time_base_but_the_held_ends() {
@@ -118,7 +148,8 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
     let mut kept = 0;
     for (mask, source, shape) in layouts() {
         let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
-        for stray_ready in [false, true] {
+        for (stray_ready, fast_1k) in [(false, false), (false, true), (true, false), (true, true)] {
+            crate::board::mho::test_fast_1k(fast_1k);
             for (k, &(_, d)) in depths.iter().enumerate() {
                 if d != 0 && !shape.lane_mode().supported_depth(d as u32) {
                     continue;
@@ -128,19 +159,21 @@ fn the_screen_keeps_every_time_base_but_the_held_ends() {
                     let mut m = Model { tscale: i, mdepth: k, ..Model::default() };
                     m.set_trigger_wave(WaveId::Ch(source), false);
                     let held = own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
-                    let case = format!("{mask:#06b} CH{} {s} fs {d} ready {stray_ready}: {held:?}", source + 1);
+                    let case =
+                        format!("{mask:#06b} CH{} {s} fs {d} ready {stray_ready} {fast_1k}: {held:?}", source + 1);
                     let h = ff::Horizontal { timebase_fs: s, depth: d as u32, delay_fs: 0 };
                     let covered = |cells| {
                         let v = shape.view(&h, ff::Processing::Normal, cells);
-                        v.is_ok_and(|v| !v.short_batch(shape.lane_mode()))
+                        v.is_ok_and(|v| fast_1k || !v.short_batch(shape.lane_mode()))
                     };
                     let cells = ff::RateCells::when(stray_ready, true, ff::Processing::Normal);
                     let fast = d <= 1000 && s <= 50_000_000;
+                    let held = fast && !fast_1k;
                     let slow = s >= 50_000_000_000_000;
-                    assert_eq!(covered(cells), s >= ff::TIMEBASE_MIN_FS && !fast && !slow, "{case}");
+                    assert_eq!(covered(cells), s >= ff::TIMEBASE_MIN_FS && !held && !slow, "{case}");
                     assert_eq!(covered(cells), covered(ff::RateCells::STANDARD), "{case}");
                     let actual = (ts[m.tscale], depths[m.mdepth].1, m.trig_src);
-                    assert_eq!(actual, (t.clamp(1e-9, 20e-3), if fast { 10_000 } else { d }, source), "{case}");
+                    assert_eq!(actual, (t.clamp(1e-9, 20e-3), if held { 10_000 } else { d }, source), "{case}");
                     if fast || slow || t < 1e-9 {
                         assert!(!m.bw_held, "{case}");
                     }
@@ -161,7 +194,9 @@ fn a_held_trigger_cannot_select_one_gsas_by_fallback() {
     let k = crate::model::mdepths().iter().position(|d| d.1 == 1000).unwrap();
     for (mask, source, shape) in layouts() {
         let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
-        for trig_type in [TrigType::Slope, TrigType::Edge, TrigType::Pulse] {
+        let types = [TrigType::Slope, TrigType::Edge, TrigType::Pulse];
+        for (trig_type, fast_1k) in types.into_iter().flat_map(|t| [(t, false), (t, true)]) {
+            crate::board::mho::test_fast_1k(fast_1k);
             let mut m = Model {
                 tscale: ts.iter().position(|&s| s == 50e-9).unwrap(),
                 mdepth: k,
@@ -172,12 +207,16 @@ fn a_held_trigger_cannot_select_one_gsas_by_fallback() {
             };
             m.set_trigger_wave(WaveId::Ch(source), false);
             let held = own_target_within(&mut m, [None; 4], shape, true, ceiling);
-            let case = format!("{mask:#06b} CH{} {trig_type:?}: {held:?}", source + 1);
+            let case = format!("{mask:#06b} CH{} {trig_type:?} {fast_1k}: {held:?}", source + 1);
             let pulse = trig_type == TrigType::Pulse;
             assert_eq!(m.trig_type, if pulse { TrigType::Pulse } else { TrigType::Edge }, "{case}");
             assert_eq!(held.contains(&"the trigger type"), trig_type == TrigType::Slope, "{case}");
             let depth = crate::model::mdepths()[m.mdepth].1 as u32;
-            assert_eq!((m.trig_src, depth, m.acq), (source, 10_000, AcqMode::Normal), "{case}");
+            assert_eq!(
+                (m.trig_src, depth, m.acq),
+                (source, if fast_1k { 1000 } else { 10_000 }, AcqMode::Normal),
+                "{case}"
+            );
             let timebase_fs = ff::timebase_key(ts[m.tscale] as f64).unwrap();
             let h = ff::Horizontal { timebase_fs, depth, delay_fs: 0 };
             let cells = ff::RateCells::when(true, !pulse, ff::Processing::Normal);
@@ -196,7 +235,9 @@ fn a_substituted_source_at_the_1k_ceiling_uses_a_covered_standard_rate() {
     test_own_seeded();
     for (mask, source, shape) in layouts().filter(|(mask, _, _)| mask.count_ones() == 1) {
         let ceiling = ff::DepthCeiling::new(shape.lane_mode(), 1_000);
-        for requested in [None, Some((source + 1) % 4)] {
+        let sources = [None, Some((source + 1) % 4)];
+        for (requested, fast_1k) in sources.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+            crate::board::mho::test_fast_1k(fast_1k);
             let mut m = Model {
                 tscale: tscales().iter().position(|&s| s == 100e-9).unwrap(),
                 mdepth: crate::model::mdepths().iter().position(|d| d.1 == 1_000).unwrap(),
@@ -210,7 +251,7 @@ fn a_substituted_source_at_the_1k_ceiling_uses_a_covered_standard_rate() {
             let view = preview(shape, &Mho.want(&m), ceiling, true).unwrap();
             assert_eq!(view.rate, ff::RATE_MAX);
             assert_eq!(view.h.depth, 1_000);
-            assert_eq!(tscales()[m.tscale], 200e-9);
+            assert_eq!(tscales()[m.tscale], if fast_1k { 50e-9 } else { 200e-9 }, "the faster of two equally near");
             assert_eq!((m.trig_src, m.trig_la), (source, None));
             assert!(own_target_within(&mut m, [None; 4], shape, true, ceiling).is_empty());
         }
@@ -230,7 +271,8 @@ fn a_second_look_of_the_holds_changes_nothing() {
     let mut looked = 0;
     for (_, source, shape) in layouts() {
         let ceiling = shape.depth_ceiling(&oos_hal::model::Limits::standard());
-        for stray_ready in [false, true] {
+        for (stray_ready, fast_1k) in [(false, false), (true, false), (true, true)] {
+            crate::board::mho::test_fast_1k(fast_1k);
             for acq in [AcqMode::Normal, AcqMode::Peak, AcqMode::HiRes, AcqMode::Average] {
                 for trig_type in [TrigType::Edge, TrigType::Pulse, TrigType::Slope] {
                     for k in 0..depths.len() {
@@ -241,7 +283,7 @@ fn a_second_look_of_the_holds_changes_nothing() {
                             let once = m.clone();
                             let again = own_target_within(&mut m, [None; 4], shape, stray_ready, ceiling);
                             let case = format!(
-                                "{:#06b} CH{} ready {stray_ready} {acq:?} {trig_type:?} {} at {} s/div",
+                                "{:#06b} CH{} ready {stray_ready} {fast_1k} {acq:?} {trig_type:?} {} at {} s/div",
                                 shape.mask(),
                                 source + 1,
                                 depths[k].1,

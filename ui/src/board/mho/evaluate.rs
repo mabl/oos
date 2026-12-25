@@ -17,6 +17,7 @@ pub(crate) struct Snapshot<'a> {
     pub memory: u64,
     pub seeded: bool,
     pub stray: bool,
+    pub fast_1k: bool,
     pub limits: [Option<&'a OffsetLimits>; 4],
 }
 
@@ -79,6 +80,7 @@ impl Snapshot<'_> {
             shape: self.start,
             ceiling: ff::DepthCeiling::new(self.start.lane_mode(), self.memory),
             ready: self.stray,
+            fast_1k: self.fast_1k,
         };
         let r = Record { time: m.time, depth: m.depth, edge: m.trigger == TrigType::Edge, direct: direct_normal_edge };
         let mode = super::record::processing(m.mode, m.count, m.eight);

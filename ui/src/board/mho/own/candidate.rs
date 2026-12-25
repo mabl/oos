@@ -266,6 +266,7 @@ impl Start {
             memory: owner.unit_limits.mem(shape.lanes() as usize, false),
             seeded: true,
             stray: false,
+            fast_1k: crate::board::mho::fast_1k(),
             limits: limits.each_ref().map(Option::as_ref),
         };
         let mut evaluated = evaluate(&m, &ctx)?;

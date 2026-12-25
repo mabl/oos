@@ -138,7 +138,7 @@ fn covered(shape: AcquisitionShape, h: &Horizontal) -> bool {
     [RateCells::STANDARD, RateCells::HIGH].into_iter().any(|cells| start_view(shape, h, cells).is_ok())
 }
 
-/// A start's view: Normal with a full batch (`View::full_batch`).
+/// A start's view: Normal with a full batch, whatever the screen's switches are (`View::full_batch`).
 fn start_view(shape: AcquisitionShape, h: &Horizontal, cells: RateCells) -> Result<View, String> {
     shape.view(h, Processing::Normal, cells)?.full_batch(shape.lane_mode())
 }

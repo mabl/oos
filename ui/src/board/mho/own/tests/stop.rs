@@ -1071,13 +1071,16 @@ fn a_query_after_a_setting_states_the_request_the_step_publishes() {
 fn a_query_in_the_editing_line_states_the_held_request() {
     use crate::model::AcqMode;
     const PAIR: u32 = 0b1001;
-    for (mask, edit, want) in [
-        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (500e6, 1_000_000)),
-        (PAIR, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e6, 1_000_000)),
-        (1, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
-        (PAIR, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
-        (PAIR, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (250e6, 50_000_000)),
+    for (mask, fast_1k, edit, want) in [
+        (PAIR, false, ":ACQ:MDEP AUTO;:ACQ:TYPE AVER", (500e6, 1_000_000)),
+        (PAIR, false, ":ACQ:MDEP AUTO;:ACQ:TYPE HRES", (500e6, 1_000_000)),
+        (1, false, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
+        (PAIR, false, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 10_000)),
+        (1, true, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 1000)),
+        (PAIR, true, ":ACQ:MDEP 1K;:TIM:SCAL 5e-8", (500e6, 1000)),
+        (PAIR, false, ":ACQ:MDEP 100M;:TIM:SCAL 2e-2", (250e6, 50_000_000)),
     ] {
+        crate::board::mho::test_fast_1k(fast_1k);
         crate::board::mho::test_own_hold(mask, 0);
         let shape = crate::board::mho::own_shape(mask, 0);
         let out: HwShared = Default::default();

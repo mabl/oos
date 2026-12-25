@@ -18,6 +18,7 @@ reverse gave 200 ns/div. On CH1+CH4, starting at 5 ms/div and 10M, 200 us/div th
 the reverse gave 200 us/div. Both orders now keep the time base. The old direction effect at 5 us/div belongs
 to earlier builds too. The host test at `hal/src/mho/horizontal.rs:1167-1176` checks every Normal grid point:
 only 1k (including Auto at its floor) at 50 ns/div and faster, and all depths from 50 ms/div up, fail.
+The first group is refused by default. `OOS_MHO_FAST_1K=1`, not yet verified on hardware, admits it.
 
 Evidence: NixOOS `docs/bringup.md`, Acquisition, unit 2, curated build `d031b24` (2026-12-18, lines 242-255)
 and time-base build `96691d2` (2026-12-19, lines 276-300). The following inventory is of the fork at `30a05e16`.
@@ -126,7 +127,8 @@ its own front-end offset table with the effective input scale and probe. Remove 
    Auto's 1k floor. Only if no depth fits, choose the nearest covered time base by absolute log ratio, faster
    on a tie, repeat depth selection there and name the time-base hold. Today 50 ms/div gives 20 ms/div.
    A ceiling allowing only 1k can still force a slower step at the fast end: 100 ns/div with standard cells,
-   or 200 ns/div if 100 ns/div would select 1 GSa/s by fallback. Those reasons go away as the
+   or 200 ns/div if 100 ns/div would select 1 GSa/s by fallback. With `OOS_MHO_FAST_1K=1` (off by default,
+   ADR 0010) 1k stays at 50 ns/div and faster, in batches shortened to one read. Those reasons go away as the
    capture deadline and batch size limits are removed. If no safe view exists, refuse acquisition.
 5. Test the requested mode on that time base, applying Average's provisional bound only to its candidate.
    If unsupported, discard the entire candidate and compute once from the original requests in Normal,
