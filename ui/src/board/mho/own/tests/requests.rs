@@ -439,28 +439,42 @@ fn no_layout_arms_before_the_screen_holds_the_starts_settings() {
 #[test]
 fn a_capture_read_across_stop_and_run_is_not_a_record_of_the_new_run() {
     for kind in [Kind::Edge, Kind::Pulse] {
-        let out: HwShared = Default::default();
-        let s = screen(&out, kind, false);
-        let mut o = owner(kind);
-        let mut b = Board { ready: 1, ..Default::default() };
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
-        s.borrow_mut().ui.step(0.02);
-        assert_eq!(s.borrow().ui.counts.records, 1, "{kind:?}: one accepted trace");
-        let edit = s.clone();
-        b.after_read = Some(Box::new(move || {
-            let mut screen = edit.borrow_mut();
-            screen.edit(":STOP");
-            screen.edit(":RUN");
-        }));
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Rearm, "{kind:?}");
-        let mut screen = s.borrow_mut();
-        screen.ui.step(0.02);
-        assert_eq!(screen.ui.counts.records, 1, "{kind:?}: nothing of the run before");
-        drop(screen);
-        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{kind:?}");
-        s.borrow_mut().ui.step(0.02);
-        assert_eq!(s.borrow().ui.counts.records, 2, "{kind:?}: the new run's capture");
+        for setup in [None, Some(":ACQ:MDEP AUTO;:TIM:SCAL 1e-9"), Some(":TIM:SCAL 5e-8;:ACQ:MDEP 1K")] {
+            crate::board::mho::test_fast_1k(setup.is_some());
+            read_across_stop_and_run(kind, setup);
+        }
     }
+}
+
+fn read_across_stop_and_run(kind: Kind, setup: Option<&str>) {
+    let out: HwShared = Default::default();
+    let s = screen(&out, kind, false);
+    if let Some(line) = setup {
+        s.borrow_mut().edit(line);
+    }
+    let mut o = owner(kind);
+    let mut b = Board { ready: 1, ..Default::default() };
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+    if setup.is_some() {
+        assert_eq!((o.view.depth, o.view.rate, o.view.run_frames), (1000, ff::RATE_MAX, 2080));
+        assert_eq!(o.session.pulse_active(), matches!(kind, Kind::Pulse));
+    }
+    s.borrow_mut().ui.step(0.02);
+    assert_eq!(s.borrow().ui.counts.records, 1, "{kind:?}: one accepted trace");
+    let edit = s.clone();
+    b.after_read = Some(Box::new(move || {
+        let mut screen = edit.borrow_mut();
+        screen.edit(":STOP");
+        screen.edit(":RUN");
+    }));
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Rearm, "{kind:?}");
+    let mut screen = s.borrow_mut();
+    screen.ui.step(0.02);
+    assert_eq!(screen.ui.counts.records, 1, "{kind:?}: nothing of the run before");
+    drop(screen);
+    assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "{kind:?}");
+    s.borrow_mut().ui.step(0.02);
+    assert_eq!(s.borrow().ui.counts.records, 2, "{kind:?}: the new run's capture");
 }
 
 // Break it catches: the edge slope, which a pulse trigger does not use, changing the request: a waiting pulse capture

@@ -93,6 +93,60 @@ fn a_window_of_the_500_msas_fallback_draws_the_trigger_at_zero() {
     }
 }
 
+#[test]
+fn fast_batches_reject_an_overrun_before_playback_and_a_short_read_before_publication() {
+    crate::board::mho::test_fast_1k(true);
+    for (mask, limit) in [(1, 2080), (3, 1044), (7, 523), (15, 523)] {
+        for overrun in [false, true] {
+            let out = HwShared::default();
+            let _screen = super::remote_holds::running(&out, mask, 0, 1e-9, 0);
+            let mut o = super::native_record::owner(mask);
+            let mut b = Board { mask: Some(mask), ready: limit + u32::from(overrun), short: 1, ..Default::default() };
+            let error = o.pass(&mut b, &out, &mut ok).unwrap_err();
+            assert_eq!(o.seq, 0);
+            assert!(lock(&out).queue.is_empty());
+            if overrun {
+                assert!(error.contains("outside the armed range"), "{error}");
+                assert!(b.reads.is_empty());
+            } else {
+                let bytes = limit as usize * ff::frame_bytes(1000, o.scope().shape.lanes());
+                assert!(error.contains(&format!("returned {} bytes", bytes - 1)), "{error}");
+                assert_eq!(b.reads, [bytes]);
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_batches_arm_both_banks_and_read_only_the_ready_prefix() {
+    crate::board::mho::test_fast_1k(true);
+    for (mask, source, shape) in layouts() {
+        let (limit, bank) = match shape.lane_mode() {
+            ff::LaneMode::Single => (2080, 245_760),
+            ff::LaneMode::Pair => (1044, 122_880),
+            ff::LaneMode::Quad => (523, 61_440),
+        };
+        let bytes = 16 + 2000 * shape.lanes() as usize;
+        assert!(bytes * limit as usize <= ff::READ_MAX && bytes * (limit + 1) as usize > ff::READ_MAX);
+        let out = HwShared::default();
+        let mut s = super::remote_holds::running(&out, mask, source, 50e-9, 1000);
+        let mut o = super::native_record::owner(mask);
+        for (base, count, ready) in [(0, limit, 3), (bank, limit, limit), (0, 1, 1)] {
+            if count == 1 {
+                s.edit(":SINGLE");
+            }
+            let mut b = Board { mask: Some(mask), ready, ..Default::default() };
+            assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(ready));
+            assert_eq!(writes(&b, 0x4014), [base, base]);
+            assert_eq!(writes(&b, 0x4018), [base + count - 1, base + ready - 1]);
+            assert_eq!(b.reads, [ready as usize * bytes]);
+            let g = lock(&out);
+            assert!(g.mho_raw.record.is_none(), "the whole record is already in the frame");
+            assert_eq!((g.frame.ch[source].len(), g.frame.pre, g.frame.dt), (1000, 500, 2e-9));
+        }
+    }
+}
+
 // Break it catches: the owner taking a shortened batch because the screen published it.
 #[test]
 fn the_owner_refuses_a_published_fast_batch_while_they_are_off() {
